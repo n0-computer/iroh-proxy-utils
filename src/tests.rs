@@ -32,7 +32,7 @@ use crate::{
         RequestHandler, SrcAddr,
         opts::{RequestHandlerChain, StaticForwardProxy, StaticReverseProxy},
     },
-    upstream::{AcceptAll, AuthError, AuthHandler, UpstreamMetrics, UpstreamProxy},
+    upstream::{AcceptAll, AuthError, AuthHandler, Resolved, UpstreamMetrics, UpstreamProxy},
     util::Prebuffered,
 };
 
@@ -280,10 +280,13 @@ impl AuthHandler for AllowEndpoints {
     async fn authorize(
         &self,
         remote_id: EndpointId,
-        _req: &HttpProxyRequest,
-    ) -> Result<(), AuthError> {
+        req: &HttpProxyRequest,
+    ) -> Result<Resolved, AuthError> {
         if self.0.contains(&remote_id) {
-            Ok(())
+            req.kind
+                .authority()
+                .map(Resolved::Forward)
+                .map_err(|_| AuthError::BadRequest)
         } else {
             Err(AuthError::Forbidden)
         }
@@ -298,7 +301,7 @@ impl AuthHandler for AllowAuthorities {
         &self,
         _remote_id: EndpointId,
         req: &HttpProxyRequest,
-    ) -> Result<(), AuthError> {
+    ) -> Result<Resolved, AuthError> {
         let target = match &req.kind {
             HttpProxyRequestKind::Tunnel { target } => target.to_string(),
             HttpProxyRequestKind::Absolute { target, .. } => Authority::from_absolute_uri(target)
@@ -308,7 +311,10 @@ impl AuthHandler for AllowAuthorities {
         let allowed = self.0.contains(&target);
         debug!(?allowed, ?target, list=?self.0, "AllowAuthorities::authorize");
         if allowed {
-            Ok(())
+            req.kind
+                .authority()
+                .map(Resolved::Forward)
+                .map_err(|_| AuthError::BadRequest)
         } else {
             Err(AuthError::Forbidden)
         }

@@ -197,7 +197,7 @@ impl UpstreamProxy {
         downstream_recv.discard(request_len);
 
         debug!(?req, "handle request");
-        let req = req
+        let mut req = req
             .try_into_proxy_request()
             .context("Received origin-form request but expected proxy request")?;
 
@@ -205,11 +205,12 @@ impl UpstreamProxy {
         let req_metrics = metrics.get_or_insert(id);
         req_metrics.bytes_to_origin.inc_by(request_len as u64);
 
-        match auth.authorize(remote_id, &req).await {
-            Ok(()) => {
+        let resolved = match auth.authorize(remote_id, &req).await {
+            Ok(resolved) => {
                 metrics.requests_accepted.inc();
                 req_metrics.requests_accepted.inc();
                 debug!("request is authorized, continue");
+                resolved
             }
             Err(reason) => {
                 metrics.requests_denied.inc();
@@ -224,6 +225,19 @@ impl UpstreamProxy {
                 return Ok(());
             }
         };
+
+        match resolved {
+            Resolved::Respond(response) => {
+                write_bytes_response(response, &mut downstream_send).await?;
+                downstream_send.finish().anyerr()?;
+                metrics.requests_completed.inc();
+                req_metrics.requests_completed.inc();
+                return Ok(());
+            }
+            Resolved::Forward(authority) => {
+                req.set_target_authority(authority)?;
+            }
+        }
 
         match req.kind {
             HttpProxyRequestKind::Tunnel { target: authority } => {
@@ -433,6 +447,36 @@ impl UpstreamProxy {
         debug!(to_origin, from_origin, "upgrade connection finished");
         Ok(())
     }
+}
+
+/// Writes an in-memory HTTP response to the downstream stream.
+///
+/// Adds a `content-length` header when the response does not already carry one.
+async fn write_bytes_response(
+    response: http::Response<bytes::Bytes>,
+    send: &mut SendStream,
+) -> Result<()> {
+    let (parts, body) = response.into_parts();
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\n",
+        parts.status.as_u16(),
+        parts.status.canonical_reason().unwrap_or("")
+    );
+    let mut has_content_length = false;
+    for (name, value) in parts.headers.iter() {
+        has_content_length |= name == http::header::CONTENT_LENGTH;
+        head.push_str(name.as_str());
+        head.push_str(": ");
+        head.push_str(value.to_str().unwrap_or_default());
+        head.push_str("\r\n");
+    }
+    if !has_content_length {
+        head.push_str(&format!("content-length: {}\r\n", body.len()));
+    }
+    head.push_str("\r\n");
+    send.write_all(head.as_bytes()).await.anyerr()?;
+    send.write_all(&body).await.anyerr()?;
+    Ok(())
 }
 
 async fn forward_reqwest_response(

@@ -1,10 +1,31 @@
 use std::future::Future;
 
+use bytes::Bytes;
 use dynosaur::dynosaur;
+use http::Response;
 use iroh::EndpointId;
 use n0_error::StackError;
 
-use crate::parse::HttpProxyRequest;
+use crate::{Authority, parse::HttpProxyRequest};
+
+/// Outcome of resolving an authorized proxy request.
+///
+/// Returned by [`AuthHandler::authorize`] to decide how the upstream proxy
+/// handles a request once it has passed authorization.
+pub enum Resolved {
+    /// Forwards the request to this origin authority.
+    ///
+    /// The request target is rewritten to `authority`, then handled through the
+    /// normal CONNECT tunnel or absolute-form forwarding paths. Use this to
+    /// route a request to a different origin than the one named in the request.
+    Forward(Authority),
+    /// Serves this response directly, without contacting any origin.
+    ///
+    /// Use this to answer a proxied request with locally generated content, such
+    /// as a static file or a status page. A `content-length` header is added if
+    /// the response does not already carry one.
+    Respond(Response<Bytes>),
+}
 
 /// Authorization failure reasons.
 ///
@@ -29,14 +50,16 @@ pub enum AuthError {
 /// upstream proxy. Authorization decisions can be based on the remote endpoint
 /// identity, request target, headers, or any other criteria.
 pub trait AuthHandler: Send + Sync {
-    /// Checks if the request from `remote_id` should be authorized.
+    /// Resolves how to handle the request from `remote_id`.
     ///
-    /// Returns `Ok(())` to allow the request, or an [`AuthError`] to reject it.
+    /// Returns a [`Resolved`] decision (forward to an origin, or respond
+    /// directly) to allow the request, or an [`AuthError`] to reject it with a
+    /// 403 Forbidden response.
     fn authorize<'a>(
         &'a self,
         remote_id: EndpointId,
         req: &'a HttpProxyRequest,
-    ) -> impl Future<Output = Result<(), AuthError>> + Send + 'a;
+    ) -> impl Future<Output = Result<Resolved, AuthError>> + Send + 'a;
 }
 
 /// Authorization handler that rejects all requests with 403 Forbidden.
@@ -48,7 +71,7 @@ impl AuthHandler for DenyAll {
         &'a self,
         _remote_id: EndpointId,
         _req: &'a HttpProxyRequest,
-    ) -> Result<(), AuthError> {
+    ) -> Result<Resolved, AuthError> {
         Err(AuthError::Forbidden)
     }
 }
@@ -63,8 +86,11 @@ impl AuthHandler for AcceptAll {
     async fn authorize<'a>(
         &'a self,
         _remote_id: EndpointId,
-        _req: &'a HttpProxyRequest,
-    ) -> Result<(), AuthError> {
-        Ok(())
+        req: &'a HttpProxyRequest,
+    ) -> Result<Resolved, AuthError> {
+        req.kind
+            .authority()
+            .map(Resolved::Forward)
+            .map_err(|_| AuthError::BadRequest)
     }
 }
