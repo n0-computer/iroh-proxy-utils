@@ -8,11 +8,11 @@ use n0_error::StackError;
 
 use crate::{Authority, parse::HttpProxyRequest};
 
-/// Outcome of resolving an authorized proxy request.
+/// Outcome of resolving a proxy request.
 ///
-/// Returned by [`AuthHandler::authorize`] to decide how the upstream proxy
-/// handles a request once it has passed authorization.
-pub enum Resolved {
+/// Returned by [`OriginResolver::resolve`] to decide how the upstream proxy handles a
+/// request once the resolver has accepted it.
+pub enum Resolution {
     /// Forwards the request to this origin authority.
     ///
     /// The request target is rewritten to `authority`, then handled through the
@@ -27,70 +27,70 @@ pub enum Resolved {
     Respond(Response<Bytes>),
 }
 
-/// Authorization failure reasons.
+/// Reasons a request was rejected.
 ///
-/// Returned by [`AuthHandler::authorize`] to indicate why a request was rejected.
+/// Returned by [`OriginResolver::resolve`] to indicate why a request was rejected.
 /// The upstream proxy responds with 403 Forbidden for all variants.
 #[derive(StackError)]
-pub enum AuthError {
+pub enum Rejection {
     /// Credentials are malformed or failed validation.
     InvalidCredentials,
     /// Credentials were valid but have expired.
     TokenExpired,
-    /// Authorization denied for this request.
+    /// The resolver denied this request.
     Forbidden,
     /// Request is invalid for the authentication scheme.
     BadRequest,
 }
 
-#[dynosaur(pub(crate) DynAuthHandler = dyn(box) AuthHandler)]
-/// Authorizes proxy requests from remote endpoints.
+#[dynosaur(pub(crate) DynOriginResolver = dyn(box) OriginResolver)]
+/// Resolves how to handle proxy requests from remote endpoints.
 ///
 /// Implement this trait to control which requests are allowed through the
-/// upstream proxy. Authorization decisions can be based on the remote endpoint
-/// identity, request target, headers, or any other criteria.
-pub trait AuthHandler: Send + Sync {
+/// upstream proxy and where they go. Decisions can be based on the remote
+/// endpoint identity, request target, headers, or any other criteria.
+pub trait OriginResolver: Send + Sync {
     /// Resolves how to handle the request from `remote_id`.
     ///
-    /// Returns a [`Resolved`] decision (forward to an origin, or respond
-    /// directly) to allow the request, or an [`AuthError`] to reject it with a
+    /// Returns a [`Resolution`] decision (forward to an origin, or respond
+    /// directly) to allow the request, or a [`Rejection`] to reject it with a
     /// 403 Forbidden response.
-    fn authorize<'a>(
+    fn resolve<'a>(
         &'a self,
         remote_id: EndpointId,
         req: &'a HttpProxyRequest,
-    ) -> impl Future<Output = Result<Resolved, AuthError>> + Send + 'a;
+    ) -> impl Future<Output = Result<Resolution, Rejection>> + Send + 'a;
 }
 
-/// Authorization handler that rejects all requests with 403 Forbidden.
+/// An origin resolver that rejects all requests with 403 Forbidden.
 #[derive(Debug, Default)]
 pub struct DenyAll;
 
-impl AuthHandler for DenyAll {
-    async fn authorize<'a>(
+impl OriginResolver for DenyAll {
+    async fn resolve<'a>(
         &'a self,
         _remote_id: EndpointId,
         _req: &'a HttpProxyRequest,
-    ) -> Result<Resolved, AuthError> {
-        Err(AuthError::Forbidden)
+    ) -> Result<Resolution, Rejection> {
+        Err(Rejection::Forbidden)
     }
 }
 
-/// Authorization handler that accepts all requests unconditionally.
+/// An origin resolver that forwards every request to the authority it names.
 ///
-/// Suitable for testing or when authorization is handled elsewhere.
+/// Suitable for testing or when access control is handled elsewhere.
 #[derive(Debug, Default)]
 pub struct AcceptAll;
 
-impl AuthHandler for AcceptAll {
-    async fn authorize<'a>(
+impl OriginResolver for AcceptAll {
+    async fn resolve<'a>(
         &'a self,
         _remote_id: EndpointId,
         req: &'a HttpProxyRequest,
-    ) -> Result<Resolved, AuthError> {
+    ) -> Result<Resolution, Rejection> {
         req.kind
             .authority()
-            .map(Resolved::Forward)
-            .map_err(|_| AuthError::BadRequest)
+            .map(Resolution::Forward)
+            .map_err(|_| Rejection::BadRequest)
     }
 }

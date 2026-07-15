@@ -33,10 +33,10 @@ use crate::{
     },
 };
 
-mod auth;
 mod metrics;
-pub use auth::*;
+mod resolver;
 pub use metrics::*;
+pub use resolver::*;
 
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -55,9 +55,9 @@ const SUPPORTED_UPGRADE_PROTOCOLS: &[&str] = &["websocket"];
 /// - **Absolute-form requests**: Forwards HTTP requests to origin servers using
 ///   reqwest, with hop-by-hop header filtering per RFC 9110.
 ///
-/// # Authorization
+/// # Resolution
 ///
-/// All requests pass through an [`AuthHandler`] before processing. Unauthorized
+/// All requests pass through an [`OriginResolver`] before processing. Rejected
 /// requests receive a 403 Forbidden response.
 ///
 /// # Usage
@@ -72,8 +72,8 @@ const SUPPORTED_UPGRADE_PROTOCOLS: &[&str] = &["websocket"];
 /// ```
 #[derive(derive_more::Debug)]
 pub struct UpstreamProxy {
-    #[debug("Arc<dyn AuthHandler>")]
-    auth: Arc<DynAuthHandler<'static>>,
+    #[debug("Arc<dyn OriginResolver>")]
+    auth: Arc<DynOriginResolver<'static>>,
     conn_id: Arc<AtomicU64>,
     shutdown: CancellationToken,
     tasks: TaskTracker,
@@ -112,10 +112,10 @@ impl ProtocolHandler for UpstreamProxy {
 }
 
 impl UpstreamProxy {
-    /// Creates a new upstream proxy with the provided authorization handler.
-    pub fn new(auth: impl AuthHandler + 'static) -> Result<Self> {
+    /// Creates a new upstream proxy with the provided resolver.
+    pub fn new(auth: impl OriginResolver + 'static) -> Result<Self> {
         Ok(Self {
-            auth: DynAuthHandler::new_arc(auth),
+            auth: DynOriginResolver::new_arc(auth),
             conn_id: Default::default(),
             shutdown: CancellationToken::new(),
             tasks: TaskTracker::new(),
@@ -185,7 +185,7 @@ impl UpstreamProxy {
     }
 
     async fn handle_remote_streams(
-        auth: Arc<DynAuthHandler<'static>>,
+        auth: Arc<DynOriginResolver<'static>>,
         remote_id: EndpointId,
         mut downstream_send: SendStream,
         downstream_recv: RecvStream,
@@ -205,17 +205,17 @@ impl UpstreamProxy {
         let req_metrics = metrics.get_or_insert(id);
         req_metrics.bytes_to_origin.inc_by(request_len as u64);
 
-        let resolved = match auth.authorize(remote_id, &req).await {
+        let resolved = match auth.resolve(remote_id, &req).await {
             Ok(resolved) => {
                 metrics.requests_accepted.inc();
                 req_metrics.requests_accepted.inc();
-                debug!("request is authorized, continue");
+                debug!("request resolved, continue");
                 resolved
             }
             Err(reason) => {
                 metrics.requests_denied.inc();
                 req_metrics.requests_denied.inc();
-                debug!(?reason, "request is not authorized, abort");
+                debug!(?reason, "request rejected, abort");
                 HttpResponse::new(StatusCode::FORBIDDEN)
                     .no_body()
                     .write(&mut downstream_send, true)
@@ -227,14 +227,14 @@ impl UpstreamProxy {
         };
 
         match resolved {
-            Resolved::Respond(response) => {
+            Resolution::Respond(response) => {
                 write_bytes_response(response, &mut downstream_send).await?;
                 downstream_send.finish().anyerr()?;
                 metrics.requests_completed.inc();
                 req_metrics.requests_completed.inc();
                 return Ok(());
             }
-            Resolved::Forward(authority) => {
+            Resolution::Forward(authority) => {
                 req.set_target_authority(authority)?;
             }
         }

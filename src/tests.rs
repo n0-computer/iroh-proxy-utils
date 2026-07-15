@@ -32,7 +32,7 @@ use crate::{
         RequestHandler, SrcAddr,
         opts::{RequestHandlerChain, StaticForwardProxy, StaticReverseProxy},
     },
-    upstream::{AcceptAll, AuthError, AuthHandler, Resolved, UpstreamMetrics, UpstreamProxy},
+    upstream::{AcceptAll, OriginResolver, Rejection, Resolution, UpstreamMetrics, UpstreamProxy},
     util::Prebuffered,
 };
 
@@ -61,7 +61,7 @@ async fn spawn_upstream_proxy_with_metrics() -> Result<(Router, EndpointId, Arc<
 
 /// Spawns an upstream iroh proxy with a custom auth handler.
 async fn spawn_upstream_proxy_with_auth(
-    auth: impl AuthHandler + 'static,
+    auth: impl OriginResolver + 'static,
 ) -> Result<(Router, EndpointId, Arc<UpstreamMetrics>)> {
     let endpoint = bind_endpoint().await?;
     let upstream_proxy = UpstreamProxy::new(auth)?;
@@ -276,19 +276,19 @@ impl RequestHandler for SubdomainRouter {
 /// Auth handler that allows only specific endpoint IDs.
 struct AllowEndpoints(Vec<EndpointId>);
 
-impl AuthHandler for AllowEndpoints {
-    async fn authorize(
+impl OriginResolver for AllowEndpoints {
+    async fn resolve(
         &self,
         remote_id: EndpointId,
         req: &HttpProxyRequest,
-    ) -> Result<Resolved, AuthError> {
+    ) -> Result<Resolution, Rejection> {
         if self.0.contains(&remote_id) {
             req.kind
                 .authority()
-                .map(Resolved::Forward)
-                .map_err(|_| AuthError::BadRequest)
+                .map(Resolution::Forward)
+                .map_err(|_| Rejection::BadRequest)
         } else {
-            Err(AuthError::Forbidden)
+            Err(Rejection::Forbidden)
         }
     }
 }
@@ -296,12 +296,12 @@ impl AuthHandler for AllowEndpoints {
 /// Auth handler that allows only specific target authorities.
 struct AllowAuthorities(Vec<String>);
 
-impl AuthHandler for AllowAuthorities {
-    async fn authorize(
+impl OriginResolver for AllowAuthorities {
+    async fn resolve(
         &self,
         _remote_id: EndpointId,
         req: &HttpProxyRequest,
-    ) -> Result<Resolved, AuthError> {
+    ) -> Result<Resolution, Rejection> {
         let target = match &req.kind {
             HttpProxyRequestKind::Tunnel { target } => target.to_string(),
             HttpProxyRequestKind::Absolute { target, .. } => Authority::from_absolute_uri(target)
@@ -309,14 +309,14 @@ impl AuthHandler for AllowAuthorities {
                 .unwrap_or_default(),
         };
         let allowed = self.0.contains(&target);
-        debug!(?allowed, ?target, list=?self.0, "AllowAuthorities::authorize");
+        debug!(?allowed, ?target, list=?self.0, "AllowAuthorities::resolve");
         if allowed {
             req.kind
                 .authority()
-                .map(Resolved::Forward)
-                .map_err(|_| AuthError::BadRequest)
+                .map(Resolution::Forward)
+                .map_err(|_| Rejection::BadRequest)
         } else {
-            Err(AuthError::Forbidden)
+            Err(Rejection::Forbidden)
         }
     }
 }

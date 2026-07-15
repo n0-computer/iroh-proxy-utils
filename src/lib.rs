@@ -2,7 +2,7 @@
 //!
 //! This crate provides building blocks for HTTP proxies that bridge TCP traffic over
 //! iroh's peer-to-peer QUIC connections. It supports both forward and reverse proxy
-//! modes, with pluggable request routing and authorization.
+//! modes, with pluggable request routing and resolution.
 //!
 //! # Architecture
 //!
