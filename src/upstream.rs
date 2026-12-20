@@ -1,4 +1,6 @@
 use std::{
+    io,
+    str::FromStr,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -6,14 +8,18 @@ use std::{
     time::Duration,
 };
 
-use http::{StatusCode, Version};
+use bytes::Bytes;
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version, header};
 use iroh::{
     EndpointId,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
     protocol::{AcceptError, ProtocolHandler},
 };
 use n0_error::{Result, StackResultExt, StdResultExt};
-use n0_future::stream::StreamExt;
+use n0_future::{
+    Stream,
+    stream::{self, StreamExt},
+};
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
     net::TcpStream,
@@ -22,15 +28,9 @@ use tokio_util::{future::FutureExt, sync::CancellationToken, task::TaskTracker};
 use tracing::{Instrument, debug, error_span, instrument, warn};
 
 use crate::{
-    Authority, HEADER_SECTION_MAX_LENGTH, HttpResponse,
-    parse::{
-        HttpProxyRequestKind, HttpRequest, absolute_target_to_origin_form,
-        filter_hop_by_hop_headers,
-    },
-    util::{
-        Prebuffered, StreamEvent, TrackedRead, TrackedStream, TrackedWrite, forward_bidi, nores,
-        recv_to_stream,
-    },
+    Authority, HttpResponse,
+    parse::{HttpProxyRequestKind, HttpRequest},
+    util::{HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedRead, TrackedWrite, forward_bidi},
 };
 
 mod metrics;
@@ -42,6 +42,18 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Supported HTTP upgrade protocols. Only these will be forwarded with upgrade support.
 const SUPPORTED_UPGRADE_PROTOCOLS: &[&str] = &["websocket"];
+
+/// Hop-by-hop headers that MUST NOT be forwarded by proxies per RFC 9110 Section 7.6.1.
+const HOP_BY_HOP_HEADERS: &[HeaderName] = &[
+    header::CONNECTION,
+    header::PROXY_AUTHENTICATE,
+    header::PROXY_AUTHORIZATION,
+    header::TE,
+    header::TRAILER,
+    header::TRANSFER_ENCODING,
+];
+
+const ALLOWED_CONNECTION_HEADERS: &[HeaderName; 1] = &[header::UPGRADE];
 
 /// Proxy that receives iroh streams and forwards them to origin servers.
 ///
@@ -246,7 +258,7 @@ impl UpstreamProxy {
         match req.kind {
             HttpProxyRequestKind::Tunnel { target: authority } => {
                 debug!(%authority, "tunnel request: connecting to origin");
-                match TcpStream::connect(authority.to_addr()).await {
+                match TcpStream::connect(authority.to_string()).await {
                     Err(err) => {
                         warn!("Failed to connect to origin server: {err:#}");
                         metrics.requests_failed.inc();
@@ -342,9 +354,10 @@ impl UpstreamProxy {
                     let body = {
                         let req_metrics = req_metrics.clone();
                         let body = recv_to_stream(downstream_recv);
-                        let body = TrackedStream::new(body, move |ev| match ev {
-                            StreamEvent::Data(n) => nores(req_metrics.bytes_to_origin.inc_by(n)),
-                            _ => {}
+                        let body = body.inspect(move |res| {
+                            if let Ok(bytes) = res {
+                                req_metrics.bytes_to_origin.inc_by(bytes.len() as u64);
+                            }
                         });
                         reqwest::Body::wrap_stream(body)
                     };
@@ -409,7 +422,7 @@ impl UpstreamProxy {
         req_metrics: Arc<TargetMetrics>,
     ) -> Result<()> {
         // Connect to origin
-        let origin = match TcpStream::connect(authority.to_addr()).await {
+        let origin = match TcpStream::connect(authority.to_string()).await {
             Ok(stream) => stream,
             Err(err) => {
                 warn!("Failed to connect to origin for upgrade: {err:#}");
@@ -537,4 +550,68 @@ async fn write_response(
     }
     send.write_all(b"\r\n").await.anyerr()?;
     Ok(())
+}
+
+/// Removes hop-by-hop headers from a HeaderMap per RFC 9110 Section 7.6.1.
+///
+/// This removes:
+/// - Connection and headers listed in the Connection header value
+/// - Proxy-Authenticate, Proxy-Authorization
+/// - TE, Trailer, Transfer-Encoding, Upgrade
+/// - Keep-Alive
+fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
+    // First, collect any header names listed in the Connection header
+    let connection_headers = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .filter_map(|name| name.trim().parse::<HeaderName>().ok());
+
+    let (connection_keep, connection_remove): (Vec<_>, Vec<_>) =
+        connection_headers.partition(|h| ALLOWED_CONNECTION_HEADERS.contains(h));
+
+    // Remove the standard hop-by-hop headers
+    for name in HOP_BY_HOP_HEADERS {
+        headers.remove(name);
+    }
+
+    // Remove any headers that were listed in the Connection header
+    for name in connection_remove {
+        headers.remove(&name);
+    }
+
+    if !connection_keep.is_empty() {
+        if let Ok(value) = HeaderValue::from_str(&connection_keep.join(", ")) {
+            headers.insert(header::CONNECTION, value);
+        }
+    }
+}
+
+/// Converts an absolute-form request target to origin-form (path and optional query only).
+/// Per RFC 9110, requests to an origin server use origin-form.
+fn absolute_target_to_origin_form(target: &Uri) -> Result<Uri> {
+    let path_and_query = target.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+    Uri::from_str(path_and_query).std_context("invalid path_and_query")
+}
+
+// Converts a [`Prebuffered`] recv stream into a stream of [`Bytes`].
+fn recv_to_stream(
+    recv: Prebuffered<RecvStream>,
+) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
+    let (init, recv) = recv.into_parts();
+    stream::unfold((Some(init), recv), async |(mut init, mut recv)| {
+        let item: io::Result<Bytes> = if let Some(init) = init.take() {
+            Ok(init)
+        } else {
+            match recv.read_chunk(8192).await {
+                Err(err) => Err(err.into()),
+                Ok(None) => {
+                    return None;
+                }
+                Ok(Some(chunk)) => Ok(chunk),
+            }
+        };
+        Some((item, (None, recv)))
+    })
 }

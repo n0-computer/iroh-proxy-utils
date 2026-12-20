@@ -1,20 +1,23 @@
 use std::{
     io,
     pin::Pin,
-    task::{Context, Poll, ready},
+    task::{Context, Poll},
 };
 
-use bytes::Bytes;
-use iroh::endpoint::RecvStream;
 use n0_error::{Result, StackResultExt};
-use n0_future::{Stream, stream};
-use pin_project::{pin_project, pinned_drop};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tracing::trace;
 
-pub(crate) use self::prebuffered::{Prebufferable, Prebuffered};
+pub(crate) use self::prebuffered::Prebuffered;
+use crate::traits::Prebufferable;
 
 mod prebuffered;
+
+/// Maximum bytes to buffer when reading HTTP header sections.
+///
+/// Requests or responses with header sections exceeding this limit are rejected
+/// to prevent memory exhaustion attacks.
+pub(crate) const HEADER_SECTION_MAX_LENGTH: usize = 8192;
 
 /// Bidirectionally forward data from a quinn stream and an arbitrary tokio
 /// reader/writer pair.
@@ -44,102 +47,6 @@ pub(crate) async fn forward_bidi(
     let r1 = r1.context("failed to copy down-to-up")?;
     let r2 = r2.context("failed to copy up-to-down")?;
     Ok((r1, r2))
-}
-
-// Converts a [`Prebuffered`] recv stream into a stream of [`Bytes`].
-pub(crate) fn recv_to_stream(
-    recv: Prebuffered<RecvStream>,
-) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
-    let (init, recv) = recv.into_parts();
-    stream::unfold((Some(init), recv), async |(mut init, mut recv)| {
-        let item: io::Result<Bytes> = if let Some(init) = init.take() {
-            Ok(init)
-        } else {
-            match recv.read_chunk(8192).await {
-                Err(err) => Err(err.into()),
-                Ok(None) => {
-                    return None;
-                }
-                Ok(Some(chunk)) => Ok(chunk),
-            }
-        };
-        Some((item, (None, recv)))
-    })
-}
-
-#[pin_project(PinnedDrop)]
-#[derive(Debug)]
-pub struct TrackedStream<S, F>
-where
-    F: for<'a> Fn(StreamEvent<'a>) + Unpin + Send + 'static,
-{
-    #[pin]
-    inner: S,
-    on_event: Option<F>,
-}
-
-#[derive(Debug)]
-pub enum StreamEvent<'a> {
-    Data(u64),
-    Done(Result<(), &'a io::Error>),
-}
-
-impl<S, F> TrackedStream<S, F>
-where
-    S: Stream<Item = Result<Bytes, io::Error>> + Send,
-    F: for<'a> Fn(StreamEvent<'a>) + Unpin + Send + 'static,
-{
-    pub fn new(inner: S, on_event: F) -> Self {
-        Self {
-            inner,
-            on_event: Some(on_event),
-        }
-    }
-}
-
-#[pinned_drop]
-impl<S, F> PinnedDrop for TrackedStream<S, F>
-where
-    F: for<'a> Fn(StreamEvent<'a>) + Unpin + Send + 'static,
-{
-    fn drop(self: Pin<&mut Self>) {
-        if let Some(f) = self.project().on_event.take() {
-            f(StreamEvent::Done(Ok(())));
-        }
-    }
-}
-
-impl<S, F> Stream for TrackedStream<S, F>
-where
-    S: Stream<Item = Result<Bytes, io::Error>> + Send,
-    F: for<'a> Fn(StreamEvent<'a>) + Unpin + Send + 'static,
-{
-    type Item = S::Item;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.project();
-
-        match ready!(this.inner.poll_next(cx)) {
-            None => {
-                if let Some(f) = this.on_event.take() {
-                    f(StreamEvent::Done(Ok(())));
-                }
-                Poll::Ready(None)
-            }
-            Some(Ok(bytes)) => {
-                if let Some(f) = this.on_event.as_ref() {
-                    f(StreamEvent::Data(bytes.len() as u64));
-                }
-                Poll::Ready(Some(Ok(bytes)))
-            }
-            Some(Err(e)) => {
-                if let Some(f) = this.on_event.take() {
-                    f(StreamEvent::Done(Err(&e)));
-                }
-                Poll::Ready(Some(Err(e)))
-            }
-        }
-    }
 }
 
 /// Tracks bytes read and reports them via `inc`.
@@ -285,5 +192,3 @@ macro_rules! inc_by_delta {
         }
     }};
 }
-
-pub(crate) fn nores<T>(_r: T) {}

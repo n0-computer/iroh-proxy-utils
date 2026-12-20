@@ -28,19 +28,15 @@
 /// Downstream proxying from TCP clients to iroh endpoints.
 pub mod downstream;
 mod parse;
+mod traits;
 /// Upstream proxying from iroh streams to TCP origins.
 pub mod upstream;
 mod util;
 
 pub use parse::{
     Authority, HttpProxyRequest, HttpProxyRequestKind, HttpRequest, HttpRequestKind, HttpResponse,
+    SrcAddr,
 };
-
-/// Maximum bytes to buffer when reading HTTP header sections.
-///
-/// Requests or responses with header sections exceeding this limit are rejected
-/// to prevent memory exhaustion attacks.
-pub(crate) const HEADER_SECTION_MAX_LENGTH: usize = 8192;
 
 /// HTTP header for routing requests to specific iroh endpoints.
 ///

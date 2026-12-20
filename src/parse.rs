@@ -1,68 +1,17 @@
 use std::{net::SocketAddr, str::FromStr};
 
 use http::{
-    HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version,
+    HeaderMap, HeaderValue, Method, StatusCode, Version,
     header::{self, AsHeaderName, InvalidHeaderValue},
     uri::{Scheme, Uri},
 };
 use n0_error::{Result, StackResultExt, StdResultExt, anyerr, ensure_any};
-use tokio::io::{self, AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{self, AsyncWrite, AsyncWriteExt};
 
-use crate::{
-    downstream::SrcAddr,
-    util::{Prebufferable, Prebuffered},
-};
-
-/// Hop-by-hop headers that MUST NOT be forwarded by proxies per RFC 9110 Section 7.6.1.
-const HOP_BY_HOP_HEADERS: &[HeaderName] = &[
-    header::CONNECTION,
-    header::PROXY_AUTHENTICATE,
-    header::PROXY_AUTHORIZATION,
-    header::TE,
-    header::TRAILER,
-    header::TRANSFER_ENCODING,
-];
+use crate::traits::Prebufferable;
 
 const X_FORWARDED_FOR: &str = "x-forwarded-for";
 const X_FORWARDED_HOST: &str = "x-forwarded-host";
-
-const ALLOWED_CONNECTION_HEADERS: &[HeaderName; 1] = &[header::UPGRADE];
-
-/// Removes hop-by-hop headers from a HeaderMap per RFC 9110 Section 7.6.1.
-///
-/// This removes:
-/// - Connection and headers listed in the Connection header value
-/// - Proxy-Authenticate, Proxy-Authorization
-/// - TE, Trailer, Transfer-Encoding, Upgrade
-/// - Keep-Alive
-pub fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
-    // First, collect any header names listed in the Connection header
-    let connection_headers = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|s| s.split(','))
-        .filter_map(|name| name.trim().parse::<HeaderName>().ok());
-
-    let (connection_keep, connection_remove): (Vec<_>, Vec<_>) =
-        connection_headers.partition(|h| ALLOWED_CONNECTION_HEADERS.contains(h));
-
-    // Remove the standard hop-by-hop headers
-    for name in HOP_BY_HOP_HEADERS {
-        headers.remove(name);
-    }
-
-    // Remove any headers that were listed in the Connection header
-    for name in connection_remove {
-        headers.remove(&name);
-    }
-
-    if !connection_keep.is_empty() {
-        if let Ok(value) = HeaderValue::from_str(&connection_keep.join(", ")) {
-            headers.insert(header::CONNECTION, value);
-        }
-    }
-}
 
 /// Host and port extracted from HTTP request targets (RFC 9110 §7.2).
 ///
@@ -149,22 +98,11 @@ impl Authority {
         Self::from_absolute_uri(&Uri::from_str(s).std_context("Invalid authority string")?)
     }
 
-    pub(super) fn to_addr(&self) -> String {
-        format!("{}:{}", self.host, self.port)
-    }
-
     pub(crate) fn to_connect_request(&self) -> String {
         let host = &self.host;
         let port = &self.port;
         format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n")
     }
-}
-
-/// Converts an absolute-form request target to origin-form (path and optional query only).
-/// Per RFC 9110, requests to an origin server use origin-form.
-pub(crate) fn absolute_target_to_origin_form(target: &Uri) -> Result<Uri> {
-    let path_and_query = target.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
-    Uri::from_str(path_and_query).std_context("invalid path_and_query")
 }
 
 /// Parsed HTTP request with method, URI, headers, and version.
@@ -238,7 +176,7 @@ impl HttpRequest {
     /// Does not remove the header section from `reader`.
     /// Returns the length of the header section and the request.
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit.
-    pub async fn peek(reader: &mut Prebuffered<impl AsyncRead + Unpin>) -> Result<(usize, Self)> {
+    pub async fn peek(reader: &mut impl Prebufferable) -> Result<(usize, Self)> {
         while !reader.is_full() {
             reader.buffer_more().await?;
             if let Some(request) = Self::parse_with_len(reader.buffer())? {
@@ -256,7 +194,7 @@ impl HttpRequest {
     ///
     /// Removes the header section from `reader`.
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit.
-    pub async fn read(reader: &mut Prebuffered<impl AsyncRead + Unpin>) -> Result<Self> {
+    pub async fn read(reader: &mut impl Prebufferable) -> Result<Self> {
         let (len, response) = Self::peek(reader).await?;
         reader.discard(len);
         Ok(response)
@@ -608,7 +546,9 @@ impl HttpResponse {
         }
         Ok(())
     }
+}
 
+impl HttpResponse {
     /// Returns the reason phrase, falling back to the canonical phrase for the status code.
     pub fn reason(&self) -> &str {
         self.reason
@@ -694,4 +634,16 @@ impl HttpResponse {
         reader.discard(len);
         Ok(response)
     }
+}
+
+/// Source address for downstream client streams.
+#[derive(derive_more::From, Debug, Clone, derive_more::Display)]
+pub enum SrcAddr {
+    /// TCP source address
+    #[display("{_0}")]
+    Tcp(SocketAddr),
+    /// UDS source address
+    #[cfg(unix)]
+    #[display("Unix({_0:?})")]
+    Unix(std::os::unix::net::SocketAddr),
 }
