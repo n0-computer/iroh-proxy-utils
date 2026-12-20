@@ -2,7 +2,7 @@ use std::future::Future;
 
 use bytes::Bytes;
 use dynosaur::dynosaur;
-use http::Response;
+use http::{HeaderValue, Response};
 use iroh::EndpointId;
 use n0_error::StackError;
 
@@ -18,7 +18,17 @@ pub enum Resolution {
     /// The request target is rewritten to `authority`, then handled through the
     /// normal CONNECT tunnel or absolute-form forwarding paths. Use this to
     /// route a request to a different origin than the one named in the request.
+    /// The origin receives its own authority as `Host`.
     Forward(Authority),
+    /// Forwards the request to `origin` like [`Resolution::Forward`], with `host` as its `Host`.
+    ///
+    /// Use this for an origin that serves a name other than its own authority.
+    ForwardWithHost {
+        /// Origin the request goes to.
+        origin: Authority,
+        /// `Host` header the origin receives.
+        host: HeaderValue,
+    },
     /// Serves this response directly, without contacting any origin.
     ///
     /// Use this to answer a proxied request with locally generated content, such

@@ -321,6 +321,27 @@ impl OriginResolver for AllowAuthorities {
     }
 }
 
+/// Origin resolver that sends every request to one origin.
+struct Remap {
+    origin: Authority,
+    host: Option<http::HeaderValue>,
+}
+
+impl OriginResolver for Remap {
+    async fn resolve(
+        &self,
+        _remote_id: EndpointId,
+        _req: &HttpProxyRequest,
+    ) -> Result<Resolution, Rejection> {
+        let origin = self.origin.clone();
+        let resolution = match self.host.clone() {
+            Some(host) => Resolution::ForwardWithHost { origin, host },
+            None => Resolution::Forward(origin),
+        };
+        Ok(resolution)
+    }
+}
+
 // -- Tests --
 
 /// TCP mode: downstream proxy tunnels raw TCP to a fixed upstream destination.
@@ -1749,6 +1770,65 @@ async fn test_redirects_are_passed_on() -> Result {
     Ok(())
 }
 
+/// A remapped request reaches the origin with the `Host` the resolver chose.
+#[tokio::test]
+#[traced_test]
+async fn test_remapped_requests_get_the_origin_host() -> Result {
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task = AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_host(listener)));
+    let origin = Authority::from_authority_str(&origin_addr.to_string())?;
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let site = Authority::new("site.example".to_owned(), 80);
+    for (host, expected) in [
+        (None, origin_addr.to_string()),
+        (Some("public.example"), "public.example".to_owned()),
+    ] {
+        let host = host.map(http::HeaderValue::from_static);
+        let origin = origin.clone();
+        let (router, upstream_id, _) =
+            spawn_upstream_proxy_with_auth(Remap { origin, host }).await?;
+        let destination = EndpointAuthority::new(upstream_id, site.clone());
+        let request = http::Request::get("/")
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .anyerr()?;
+        let response = proxy.send_request(&destination, request).await.anyerr()?;
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .anyerr()?
+            .to_bytes();
+        assert_eq!(&body[..], expected.as_bytes());
+        router.shutdown().await.anyerr()?;
+    }
+    Ok(())
+}
+
+/// Redirects to the origin's authority are mapped back to the requested authority.
+#[tokio::test]
+#[traced_test]
+async fn test_redirects_to_the_origin_are_mapped_back() -> Result {
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task =
+        AbortOnDropHandle::new(tokio::spawn(origin_server::run_redirect_to_host(listener)));
+    let origin = Authority::from_authority_str(&origin_addr.to_string())?;
+    let (router, upstream_id, _) =
+        spawn_upstream_proxy_with_auth(Remap { origin, host: None }).await?;
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let site = Authority::new("site.example".to_owned(), 80);
+    let destination = EndpointAuthority::new(upstream_id, site);
+    let request = http::Request::get("/moved")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .anyerr()?;
+    let response = proxy.send_request(&destination, request).await.anyerr()?;
+    assert_eq!(
+        response.headers()[http::header::LOCATION],
+        "http://site.example/landed?a#b"
+    );
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// The default port stays out of the rewritten target and `Host`.
 #[test]
 fn test_absolute_authority_omits_default_port() -> Result {
@@ -1803,6 +1883,49 @@ mod origin_server {
                 };
                 let _ = http1::Builder::new()
                     .serve_connection(io, service_fn(handler))
+                    .await;
+            });
+        }
+    }
+
+    /// Returns the request's `Host` as response body.
+    pub(super) async fn run_echo_host(listener: TcpListener) {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::task::spawn(async move {
+                let handler = |req: Request<hyper::body::Incoming>| async move {
+                    let host = req.headers()[http::header::HOST].as_bytes().to_vec();
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(host))))
+                };
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service_fn(handler))
+                    .await;
+            });
+        }
+    }
+
+    /// Redirects every request to `/landed?a#b` on the request's `Host`.
+    pub(super) async fn run_redirect_to_host(listener: TcpListener) {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::task::spawn(async move {
+                let handler = |req: Request<hyper::body::Incoming>| async move {
+                    let host = req.headers()[http::header::HOST].to_str().unwrap();
+                    let location = format!("http://{host}/landed?a#b");
+                    let mut res = Response::new(Empty::<Bytes>::new());
+                    *res.status_mut() = http::StatusCode::FOUND;
+                    res.headers_mut().insert(
+                        http::header::LOCATION,
+                        HeaderValue::from_str(&location).unwrap(),
+                    );
+                    Ok::<_, Infallible>(res)
+                };
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service_fn(handler))
                     .await;
             });
         }

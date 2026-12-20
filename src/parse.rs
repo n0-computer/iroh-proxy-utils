@@ -100,6 +100,14 @@ impl Authority {
         Self::from_absolute_uri(&Uri::from_str(s).std_context("Invalid authority string")?)
     }
 
+    /// Returns the authority of an `http` URL, without the default port.
+    pub(crate) fn to_http_authority(&self) -> String {
+        match self.port {
+            80 => self.host.clone(),
+            _ => self.to_string(),
+        }
+    }
+
     #[cfg(feature = "downstream")]
     pub(crate) fn to_connect_request(&self) -> String {
         let host = &self.host;
@@ -358,12 +366,7 @@ impl HttpRequest {
     /// Used by reverse proxies to transform origin-form requests.
     pub fn set_absolute_http_authority(&mut self, authority: Authority) -> Result<&mut Self> {
         let mut parts = self.uri.clone().into_parts();
-        // The default port stays implicit, so `Host` names the host alone.
-        let authority = match authority.port {
-            80 => authority.host,
-            _ => authority.to_string(),
-        };
-        parts.authority = Some(authority.parse().anyerr()?);
+        parts.authority = Some(authority.to_http_authority().parse().anyerr()?);
         parts.scheme = Some(Scheme::HTTP);
         let uri = Uri::from_parts(parts).anyerr()?;
         self.set_target(uri).anyerr()?;
@@ -471,8 +474,9 @@ impl HttpProxyRequest {
     /// Rewrites the request target to point at `authority`.
     ///
     /// Preserves the method and, for absolute-form targets, the path and query.
-    /// Used by resolvers to redirect a forwarded request to a different origin
-    /// than the one named in the request.
+    /// An absolute-form target also gets `authority` as its `Host`. Used by
+    /// resolvers to redirect a forwarded request to a different origin than the
+    /// one named in the request.
     ///
     /// # Errors
     ///
@@ -481,13 +485,16 @@ impl HttpProxyRequest {
         match &mut self.kind {
             HttpProxyRequestKind::Tunnel { target } => *target = authority,
             HttpProxyRequestKind::Absolute { target, .. } => {
+                let host = authority.to_http_authority();
                 let mut parts = target.clone().into_parts();
-                parts.authority = Some(authority.to_string().parse().anyerr()?);
+                parts.authority = Some(host.parse().anyerr()?);
                 parts.scheme.get_or_insert(Scheme::HTTP);
                 if parts.path_and_query.is_none() {
                     parts.path_and_query = Some(http::uri::PathAndQuery::from_static("/"));
                 }
                 *target = Uri::from_parts(parts).anyerr()?;
+                let host = HeaderValue::from_str(&host).anyerr()?;
+                self.headers.insert(header::HOST, host);
             }
         }
         Ok(())

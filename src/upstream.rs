@@ -9,7 +9,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version, header};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version, header, uri::Scheme};
 use iroh::{
     EndpointId,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
@@ -217,8 +217,8 @@ impl UpstreamProxy {
             .try_into_proxy_request()
             .context("Received origin-form request but expected proxy request")?;
 
-        let id = req.kind.authority()?;
-        let req_metrics = metrics.get_or_insert(id);
+        let requested = req.kind.authority()?;
+        let req_metrics = metrics.get_or_insert(requested.clone());
         req_metrics.bytes_to_origin.inc_by(request_len as u64);
 
         let resolved = match auth.resolve(remote_id, &req).await {
@@ -242,7 +242,7 @@ impl UpstreamProxy {
             }
         };
 
-        match resolved {
+        let origin = match resolved {
             Resolution::Respond(response) => {
                 write_bytes_response(response, &mut downstream_send).await?;
                 downstream_send.finish().anyerr()?;
@@ -250,10 +250,16 @@ impl UpstreamProxy {
                 req_metrics.requests_completed.inc();
                 return Ok(());
             }
-            Resolution::Forward(authority) => {
-                req.set_target_authority(authority)?;
+            Resolution::Forward(origin) => {
+                req.set_target_authority(origin.clone())?;
+                origin
             }
-        }
+            Resolution::ForwardWithHost { origin, host } => {
+                req.set_target_authority(origin.clone())?;
+                req.headers.insert(header::HOST, host);
+                origin
+            }
+        };
 
         match req.kind {
             HttpProxyRequestKind::Tunnel { target: authority } => {
@@ -383,6 +389,7 @@ impl UpstreamProxy {
                         }
                     };
                     filter_hop_by_hop_headers(response.headers_mut());
+                    map_location(response.headers_mut(), &origin, &requested);
                     debug!(?response, "received response from origin");
                     let res = forward_reqwest_response(
                         response,
@@ -585,6 +592,35 @@ fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
         if let Ok(value) = HeaderValue::from_str(&connection_keep.join(", ")) {
             headers.insert(header::CONNECTION, value);
         }
+    }
+}
+
+/// Maps a `Location` naming `origin` back to `requested`, as nginx's `proxy_redirect default` does.
+fn map_location(headers: &mut HeaderMap<HeaderValue>, origin: &Authority, requested: &Authority) {
+    let Some(location) = headers
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return;
+    };
+    let (location, fragment) = match location.split_once('#') {
+        Some((location, fragment)) => (location, format!("#{fragment}")),
+        None => (location, String::new()),
+    };
+    let Ok(uri) = Uri::from_str(location) else {
+        return;
+    };
+    let names_origin = uri.scheme() == Some(&Scheme::HTTP)
+        && Authority::from_absolute_uri(&uri).is_ok_and(|authority| {
+            authority.host.eq_ignore_ascii_case(&origin.host) && authority.port == origin.port
+        });
+    if !names_origin {
+        return;
+    }
+    let path = uri.path_and_query().map_or("/", |path| path.as_str());
+    let mapped = format!("http://{}{path}{fragment}", requested.to_http_authority());
+    if let Ok(mapped) = HeaderValue::try_from(mapped) {
+        headers.insert(header::LOCATION, mapped);
     }
 }
 
