@@ -5,7 +5,7 @@ use http::{Method, StatusCode, Version, header};
 use http_body_util::{BodyExt, Empty, StreamBody, combinators::BoxBody};
 use hyper::{
     Request, Response,
-    body::{Frame, Incoming},
+    body::{Body, Frame, Incoming},
     service::service_fn,
 };
 use hyper_util::{
@@ -281,6 +281,44 @@ impl DownstreamProxy {
         Ok((conn, send, recv))
     }
 
+    /// Sends `request` to `destination` over iroh and returns the upstream's response.
+    ///
+    /// The request target is rewritten to absolute form for the destination's
+    /// authority, and the original `Host` moves to `X-Forwarded-Host`. A
+    /// request upgrading its connection, such as a WebSocket handshake, is
+    /// joined with the upstream once the upgrade is accepted. CONNECT requests
+    /// are refused, see [`Self::create_tunnel`] for tunnels.
+    pub async fn send_request<B>(
+        &self,
+        destination: &EndpointAuthority,
+        mut request: Request<B>,
+    ) -> Result<Response<HyperBody>, ProxyError>
+    where
+        B: Body<Data = Bytes> + Send + 'static,
+        B::Error: std::error::Error + Send + Sync + 'static,
+    {
+        if request.method() == Method::CONNECT {
+            return Err(Deny::bad_request(anyerr!("CONNECT requests are not supported")).into());
+        }
+        let original_version = request.version();
+        let is_h2_extended_connect = convert_h2_extended_connect_to_upgrade(&mut request);
+        let is_upgrade = request.headers().contains_key(header::UPGRADE);
+        let upgrade = is_upgrade.then(|| hyper::upgrade::on(&mut request));
+        let (parts, body) = request.into_parts();
+        let mut request = HttpRequest::from_parts(parts);
+        request
+            .set_absolute_http_authority(destination.authority.clone())
+            .map_err(|err| ProxyError::new(Some(StatusCode::BAD_REQUEST), err))?;
+        self.count_accepted(original_version, false, is_h2_extended_connect, is_upgrade);
+        let flags = RequestFlags {
+            is_connect: false,
+            is_h2_extended_connect,
+            is_upgrade,
+        };
+        self.forward_request(destination.endpoint_id, request, body, upgrade, flags)
+            .await
+    }
+
     async fn handle_hyper_request(
         &self,
         src_addr: SrcAddr,
@@ -302,8 +340,6 @@ impl DownstreamProxy {
         let (parts, body) = request.into_parts();
         let mut request = HttpRequest::from_parts(parts);
 
-        let metrics = self.metrics.clone();
-
         let destination = match opts
             .request_handler
             .handle_request(src_addr, &mut request)
@@ -311,12 +347,34 @@ impl DownstreamProxy {
         {
             Ok(destination) => destination,
             Err(deny) => {
-                metrics.requests_denied.inc();
+                self.metrics.requests_denied.inc();
                 return Err(ProxyError::from(deny));
             }
         };
 
-        // track metrics.
+        self.count_accepted(
+            original_version,
+            is_connect,
+            is_h2_extended_connect,
+            is_upgrade,
+        );
+        let flags = RequestFlags {
+            is_connect,
+            is_h2_extended_connect,
+            is_upgrade,
+        };
+        self.forward_request(destination, request, body, upgrade, flags)
+            .await
+    }
+
+    fn count_accepted(
+        &self,
+        original_version: Version,
+        is_connect: bool,
+        is_h2_extended_connect: bool,
+        is_upgrade: bool,
+    ) {
+        let metrics = &self.metrics;
         metrics.requests_accepted.inc();
         if original_version == Version::HTTP_2 {
             metrics.requests_accepted_h2.inc();
@@ -336,6 +394,27 @@ impl DownstreamProxy {
                 metrics.requests_accepted_h1_upgrade.inc();
             }
         }
+    }
+
+    /// Writes `request` to a new stream to `destination` and reads the response.
+    async fn forward_request<B>(
+        &self,
+        destination: EndpointId,
+        mut request: HttpRequest,
+        body: B,
+        upgrade: Option<hyper::upgrade::OnUpgrade>,
+        flags: RequestFlags,
+    ) -> Result<Response<HyperBody>, ProxyError>
+    where
+        B: Body<Data = Bytes> + Send + 'static,
+        B::Error: std::error::Error + Send + Sync + 'static,
+    {
+        let RequestFlags {
+            is_connect,
+            is_h2_extended_connect,
+            is_upgrade,
+        } = flags;
+        let metrics = self.metrics.clone();
 
         // We always forward as HTTP/1.1.
         request.version = Version::HTTP_11;
@@ -420,7 +499,7 @@ impl DownstreamProxy {
     }
 }
 
-fn convert_h2_extended_connect_to_upgrade(request: &mut Request<Incoming>) -> bool {
+fn convert_h2_extended_connect_to_upgrade<B>(request: &mut Request<B>) -> bool {
     if request.version() != Version::HTTP_2 {
         return false;
     }
@@ -576,7 +655,16 @@ impl ProxyError {
     }
 }
 
-type HyperBody = BoxBody<Bytes, io::Error>;
+/// Body of responses returned by [`DownstreamProxy::send_request`].
+pub type HyperBody = BoxBody<Bytes, io::Error>;
+
+/// Kind of a request being forwarded, for logs and the upgrade handling.
+#[derive(Debug, Clone, Copy)]
+struct RequestFlags {
+    is_connect: bool,
+    is_h2_extended_connect: bool,
+    is_upgrade: bool,
+}
 
 fn response_to_hyper<R>(
     response: HttpResponse,
@@ -606,11 +694,13 @@ where
         .map_err(|err| ProxyError::bad_gateway(anyerr!(err)))
 }
 
-async fn forward_hyper_body_and_finish<F, G: Unpin>(
-    body: Incoming,
+async fn forward_hyper_body_and_finish<B, F, G: Unpin>(
+    body: B,
     mut send: TrackedWrite<SendStream, F, G>,
 ) -> Result<()>
 where
+    B: Body<Data = Bytes>,
+    B::Error: std::error::Error + Send + Sync + 'static,
     F: Fn(u64) + Unpin + Send + 'static,
 {
     forward_hyper_body(body, &mut send).await?;
@@ -620,10 +710,12 @@ where
 
 /// Forwards hyper body to send stream without finishing.
 /// Used for upgrade requests where we may need to continue using the stream.
-async fn forward_hyper_body(
-    mut body: Incoming,
-    send: &mut (impl AsyncWrite + Unpin),
-) -> Result<()> {
+async fn forward_hyper_body<B>(body: B, send: &mut (impl AsyncWrite + Unpin)) -> Result<()>
+where
+    B: Body<Data = Bytes>,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let mut body = std::pin::pin!(body);
     while let Some(frame) = body.frame().await {
         let frame = frame.anyerr()?;
         // TODO: Add support for trailers.

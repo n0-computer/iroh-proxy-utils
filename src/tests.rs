@@ -1697,6 +1697,58 @@ async fn test_uds_http2_reverse() -> Result<()> {
     Ok(())
 }
 
+/// `send_request` forwards an origin-form request with its body to the destination.
+#[tokio::test]
+#[traced_test]
+async fn test_send_request() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    for _ in 0..2 {
+        let request = http::Request::post("/send/path")
+            .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                b"hello",
+            )))
+            .anyerr()?;
+        let response = proxy.send_request(&destination, request).await.anyerr()?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .anyerr()?
+            .to_bytes();
+        assert_eq!(&body[..], b"origin POST /send/path: hello");
+    }
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// Redirects from the origin reach the client instead of being followed upstream.
+#[tokio::test]
+#[traced_test]
+async fn test_redirects_are_passed_on() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task = AbortOnDropHandle::new(tokio::spawn(origin_server::run_redirect(listener)));
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let request = http::Request::get("/moved")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .anyerr()?;
+    let response = proxy.send_request(&destination, request).await.anyerr()?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[http::header::LOCATION], "/landed");
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 mod origin_server {
     use std::{convert::Infallible, sync::Arc};
 
@@ -1735,6 +1787,27 @@ mod origin_server {
                 };
                 let _ = http1::Builder::new()
                     .serve_connection(io, service_fn(handler))
+                    .await;
+            });
+        }
+    }
+
+    /// Redirects every request to `/landed`.
+    pub(super) async fn run_redirect(listener: TcpListener) {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::task::spawn(async move {
+                let handler = |_req: Request<hyper::body::Incoming>| async {
+                    let mut res = Response::new(Empty::<Bytes>::new());
+                    *res.status_mut() = http::StatusCode::FOUND;
+                    res.headers_mut()
+                        .insert(http::header::LOCATION, HeaderValue::from_static("/landed"));
+                    Ok::<_, Infallible>(res)
+                };
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service_fn(handler))
                     .await;
             });
         }
