@@ -417,7 +417,12 @@ impl HttpRequest {
     /// Used by reverse proxies to transform origin-form requests.
     pub fn set_absolute_http_authority(&mut self, authority: Authority) -> Result<&mut Self> {
         let mut parts = self.uri.clone().into_parts();
-        parts.authority = Some(authority.to_string().parse().anyerr()?);
+        // The default port stays implicit, so `Host` names the host alone.
+        let authority = match authority.port {
+            80 => authority.host,
+            _ => authority.to_string(),
+        };
+        parts.authority = Some(authority.parse().anyerr()?);
         parts.scheme = Some(Scheme::HTTP);
         let uri = Uri::from_parts(parts).anyerr()?;
         self.set_target(uri).anyerr()?;

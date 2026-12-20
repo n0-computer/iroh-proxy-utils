@@ -1749,6 +1749,22 @@ async fn test_redirects_are_passed_on() -> Result {
     Ok(())
 }
 
+/// The default port stays out of the rewritten target and `Host`.
+#[test]
+fn test_absolute_authority_omits_default_port() -> Result {
+    for (port, target, host) in [
+        (80, "http://example.com/path", "example.com"),
+        (8080, "http://example.com:8080/path", "example.com:8080"),
+    ] {
+        let (parts, ()) = http::Request::get("/path").body(()).anyerr()?.into_parts();
+        let mut req = HttpRequest::from_parts(parts);
+        req.set_absolute_http_authority(Authority::new("example.com".to_owned(), port))?;
+        assert_eq!(req.uri.to_string(), target);
+        assert_eq!(req.headers[http::header::HOST], host);
+    }
+    Ok(())
+}
+
 mod origin_server {
     use std::{convert::Infallible, sync::Arc};
 
