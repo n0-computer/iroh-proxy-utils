@@ -288,6 +288,14 @@ impl DownstreamProxy {
     /// request upgrading its connection, such as a WebSocket handshake, is
     /// joined with the upstream once the upgrade is accepted. CONNECT requests
     /// are refused, see [`Self::create_tunnel`] for tunnels.
+    ///
+    /// The upstream's own refusals, such as 403 Forbidden from its resolver,
+    /// arrive as responses.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the destination cannot be reached or sends no valid response
+    /// head. [`ProxyError::response_status`] gives the status for the client.
     pub async fn send_request<B>(
         &self,
         destination: &EndpointAuthority,
@@ -367,6 +375,7 @@ impl DownstreamProxy {
             .await
     }
 
+    /// Counts an accepted request in the metrics.
     fn count_accepted(
         &self,
         original_version: Version,
