@@ -24,13 +24,21 @@
 //! # Example
 //!
 //! See the `examples/` directory for complete usage examples.
+//!
+//! # Features
+//!
+//! - `downstream` (default): [`downstream::DownstreamProxy`].
+//! - `upstream` (default): [`upstream::UpstreamProxy`], with `reqwest` for origin requests.
 
 /// Downstream proxying from TCP clients to iroh endpoints.
+#[cfg(feature = "downstream")]
 pub mod downstream;
 mod parse;
 mod traits;
 /// Upstream proxying from iroh streams to TCP origins.
+#[cfg(feature = "upstream")]
 pub mod upstream;
+#[cfg(any(feature = "downstream", feature = "upstream"))]
 mod util;
 
 pub use parse::{
@@ -50,5 +58,5 @@ pub const IROH_DESTINATION_HEADER: &str = "Iroh-Destination";
 /// compatible QUIC connections.
 pub const ALPN: &[u8] = b"iroh-http-proxy/1";
 
-#[cfg(test)]
+#[cfg(all(test, feature = "downstream", feature = "upstream"))]
 mod tests;

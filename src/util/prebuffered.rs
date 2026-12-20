@@ -9,7 +9,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{BufMut, BytesMut};
 use tokio::io::{self, AsyncRead, AsyncReadExt, ReadBuf};
 
 use crate::traits::Prebufferable;
@@ -97,7 +97,8 @@ impl<R: AsyncRead + Unpin> Prebuffered<R> {
     }
 
     /// Returns the buffer and the inner reader.
-    pub(crate) fn into_parts(self) -> (Bytes, R) {
+    #[cfg(feature = "upstream")]
+    pub(crate) fn into_parts(self) -> (bytes::Bytes, R) {
         (self.buf.freeze(), self.inner)
     }
 }

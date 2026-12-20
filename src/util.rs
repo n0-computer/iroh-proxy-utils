@@ -71,6 +71,7 @@ impl<R: AsyncRead + Unpin, F: Fn(u64) + Unpin, G: Unpin> TrackedRead<R, F, G> {
     //     (self.inner, self.inc)
     // }
 
+    #[cfg(feature = "downstream")]
     pub(crate) fn with_guard<GG>(self, guard: GG) -> TrackedRead<R, F, GG> {
         TrackedRead {
             inner: self.inner,
@@ -147,6 +148,7 @@ impl<W: AsyncWrite + Unpin, F: Fn(u64) + Unpin, G: Unpin> TrackedWrite<W, F, G> 
         self.inner
     }
 
+    #[cfg(feature = "downstream")]
     pub(crate) fn with_guard<GG>(self, guard: GG) -> TrackedWrite<W, F, GG> {
         TrackedWrite {
             inner: self.inner,

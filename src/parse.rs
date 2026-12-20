@@ -6,7 +6,9 @@ use http::{
     uri::{Scheme, Uri},
 };
 use n0_error::{Result, StackResultExt, StdResultExt, anyerr, ensure_any};
-use tokio::io::{self, AsyncWrite, AsyncWriteExt};
+use tokio::io;
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::traits::Prebufferable;
 
@@ -98,6 +100,7 @@ impl Authority {
         Self::from_absolute_uri(&Uri::from_str(s).std_context("Invalid authority string")?)
     }
 
+    #[cfg(feature = "downstream")]
     pub(crate) fn to_connect_request(&self) -> String {
         let host = &self.host;
         let port = &self.port;
@@ -367,6 +370,7 @@ impl HttpRequest {
         Ok(self)
     }
 
+    #[cfg(any(feature = "downstream", feature = "upstream"))]
     pub(crate) async fn write(
         &self,
         writer: &mut (impl AsyncWrite + Send + Unpin),
@@ -504,6 +508,7 @@ pub struct HttpResponse {
     pub headers: HeaderMap<http::HeaderValue>,
 }
 
+#[cfg(feature = "upstream")]
 impl HttpResponse {
     pub(crate) fn new(status: StatusCode) -> Self {
         Self {
