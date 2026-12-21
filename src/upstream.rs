@@ -111,7 +111,7 @@ type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
 ///
 /// Origins are plain HTTP unless the resolver returns one
 /// [with TLS](Origin::with_tls), and TLS is off until
-/// [`Self::with_origin_tls`] of the `origin-tls` feature enables it. A TLS
+/// `with_origin_tls` of the `origin-tls` feature enables it. A TLS
 /// origin while TLS is off, or an `https` target forwarded to a plain origin,
 /// answers 502 Bad Gateway.
 ///

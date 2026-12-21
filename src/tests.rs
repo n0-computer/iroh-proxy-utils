@@ -2468,6 +2468,7 @@ async fn test_rejections_answer_with_their_status() -> Result {
 async fn forwarded_headers_at_origin(
     policy: impl FnOnce(EndpointId) -> ForwardedHeaders,
     origin: impl FnOnce(Origin) -> Origin,
+    downstream: impl FnOnce(DownstreamProxy) -> DownstreamProxy,
 ) -> Result<(EndpointId, HashMap<String, String>)> {
     let listener = TcpListener::bind("localhost:0").await?;
     let origin_addr = listener.local_addr()?;
@@ -2475,7 +2476,7 @@ async fn forwarded_headers_at_origin(
         AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_headers(listener)));
     let endpoint = bind_endpoint().await?;
     let downstream_id = endpoint.id();
-    let proxy = DownstreamProxy::new(endpoint, Default::default());
+    let proxy = downstream(DownstreamProxy::new(endpoint, Default::default()));
     let origin = origin(Origin::new(Authority::from_authority_str(
         &origin_addr.to_string(),
     )?));
@@ -2522,6 +2523,7 @@ async fn test_forwarded_headers_are_replaced_by_default() -> Result {
     let (id, headers) = forwarded_headers_at_origin(
         |_| ForwardedHeaders::default(),
         |origin| origin.with_header(proto, https),
+        |proxy| proxy,
     )
     .await?;
     assert_pseudonym(&headers["x-forwarded-for"], id)?;
@@ -2535,8 +2537,12 @@ async fn test_forwarded_headers_are_replaced_by_default() -> Result {
 #[tokio::test]
 #[traced_test]
 async fn test_forwarded_headers_pass_through() -> Result {
-    let (_, headers) =
-        forwarded_headers_at_origin(|_| ForwardedHeaders::PassThrough, |origin| origin).await?;
+    let (_, headers) = forwarded_headers_at_origin(
+        |_| ForwardedHeaders::PassThrough,
+        |origin| origin,
+        |proxy| proxy,
+    )
+    .await?;
     assert_eq!(headers["x-forwarded-for"], "127.0.0.1");
     assert_eq!(headers["forwarded"], "for=127.0.0.1");
     assert_eq!(headers["x-forwarded-proto"], "http");
@@ -2548,9 +2554,12 @@ async fn test_forwarded_headers_pass_through() -> Result {
 #[tokio::test]
 #[traced_test]
 async fn test_trusted_endpoints_keep_forwarded_headers() -> Result {
-    let (id, headers) =
-        forwarded_headers_at_origin(|id| ForwardedHeaders::Trust([id].into()), |origin| origin)
-            .await?;
+    let (id, headers) = forwarded_headers_at_origin(
+        |id| ForwardedHeaders::Trust([id].into()),
+        |origin| origin,
+        |proxy| proxy,
+    )
+    .await?;
     let (client, peer) = headers["x-forwarded-for"]
         .split_once(", ")
         .expect("pseudonym appended");
@@ -2563,6 +2572,21 @@ async fn test_trusted_endpoints_keep_forwarded_headers() -> Result {
     assert_eq!(headers["x-forwarded-proto"], "http");
     assert_eq!(headers["x-forwarded-host"], "visitor.example");
     assert_eq!(headers["x-real-ip"], "127.0.0.1");
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_downstream_forwarded_host_setting() -> Result {
+    for (is_enabled, host) in [(true, Some("visitor.example")), (false, None)] {
+        let (_, headers) = forwarded_headers_at_origin(
+            |_| ForwardedHeaders::PassThrough,
+            |origin| origin,
+            |proxy| proxy.with_forwarded_host(is_enabled),
+        )
+        .await?;
+        assert_eq!(headers.get("x-forwarded-host").map(String::as_str), host);
+    }
     Ok(())
 }
 
