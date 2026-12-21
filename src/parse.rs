@@ -173,11 +173,7 @@ impl HttpRequest {
         let method = method_str.parse().std_context("Invalid HTTP method")?;
         let path = req.path.context("Missing request target")?;
         let uri = Uri::from_str(path).std_context("Invalid request target")?;
-        let headers = HeaderMap::from_iter(req.headers.iter_mut().flat_map(|h| {
-            let value = HeaderValue::from_bytes(h.value).ok()?;
-            let name = http::HeaderName::from_bytes(h.name.as_bytes()).ok()?;
-            Some((name, value))
-        }));
+        let headers = to_header_map(req.headers);
         let version = if req.version == Some(1) {
             http::Version::HTTP_11
         } else {
@@ -410,14 +406,7 @@ impl HttpRequest {
             writer.write_all(s.as_bytes()).await?;
         }
         writer.write_all(b" HTTP/1.1\r\n").await?;
-        for (key, value) in headers.iter() {
-            writer.write_all(key.as_str().as_bytes()).await?;
-            writer.write_all(b": ").await?;
-            writer.write_all(value.as_bytes()).await?;
-            writer.write_all(b"\r\n").await?;
-        }
-        writer.write_all(b"\r\n").await?;
-        Ok(())
+        write_header_section(writer, headers).await
     }
 }
 
@@ -560,19 +549,9 @@ impl HttpResponse {
     pub(crate) async fn write(
         &self,
         writer: &mut (impl AsyncWrite + Send + Unpin),
-        finalize: bool,
     ) -> io::Result<()> {
         writer.write_all(self.status_line().as_bytes()).await?;
-        for (key, value) in self.headers.iter() {
-            writer.write_all(key.as_str().as_bytes()).await?;
-            writer.write_all(b": ").await?;
-            writer.write_all(value.as_bytes()).await?;
-            writer.write_all(b"\r\n").await?;
-        }
-        if finalize {
-            writer.write_all(b"\r\n").await?;
-        }
-        Ok(())
+        write_header_section(writer, &self.headers).await
     }
 }
 
@@ -587,14 +566,7 @@ impl HttpResponse {
 
     /// Formats an HTTP/1.1 status line (e.g., `HTTP/1.1 200 OK\r\n`).
     pub fn status_line(&self) -> String {
-        format!(
-            "HTTP/1.1 {} {}\r\n",
-            self.status.as_u16(),
-            self.reason
-                .as_deref()
-                .or(self.status.canonical_reason())
-                .unwrap_or("")
-        )
+        format!("HTTP/1.1 {} {}\r\n", self.status.as_u16(), self.reason())
     }
 
     /// Parses a response from a buffer and returns `None` when incomplete.
@@ -615,11 +587,7 @@ impl HttpResponse {
                 let status =
                     StatusCode::from_u16(code).std_context("Invalid response status code")?;
                 let reason = res.reason.map(ToOwned::to_owned);
-                let headers = HeaderMap::from_iter(res.headers.iter().flat_map(|h| {
-                    let value = HeaderValue::from_bytes(h.value).ok()?;
-                    let name = http::HeaderName::from_bytes(h.name.as_bytes()).ok()?;
-                    Some((name, value))
-                }));
+                let headers = to_header_map(res.headers);
                 Ok(Some((
                     header_len,
                     HttpResponse {
@@ -675,6 +643,30 @@ pub enum SrcAddr {
     #[cfg(unix)]
     #[display("Unix({_0:?})")]
     Unix(std::os::unix::net::SocketAddr),
+}
+
+/// Returns the header map of parsed `headers`, without those that are not valid fields.
+fn to_header_map(headers: &[httparse::Header]) -> HeaderMap {
+    HeaderMap::from_iter(headers.iter().flat_map(|h| {
+        let value = HeaderValue::from_bytes(h.value).ok()?;
+        let name = http::HeaderName::from_bytes(h.name.as_bytes()).ok()?;
+        Some((name, value))
+    }))
+}
+
+/// Writes `headers` and the empty line ending a header section.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+async fn write_header_section(
+    writer: &mut (impl AsyncWrite + Send + Unpin),
+    headers: &HeaderMap,
+) -> io::Result<()> {
+    for (name, value) in headers {
+        writer.write_all(name.as_str().as_bytes()).await?;
+        writer.write_all(b": ").await?;
+        writer.write_all(value.as_bytes()).await?;
+        writer.write_all(b"\r\n").await?;
+    }
+    writer.write_all(b"\r\n").await
 }
 
 /// Adds `context` to an `httparse` error, with too many headers as a head over the limit.

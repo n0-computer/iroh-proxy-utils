@@ -400,7 +400,7 @@ impl UpstreamProxy {
                     Ok(tcp_stream) => {
                         debug!(%authority, "connected to origin");
                         HttpResponse::with_reason(StatusCode::OK, "Connection Established")
-                            .write(&mut downstream_send, true)
+                            .write(&mut downstream_send)
                             .await
                             .context("Failed to write CONNECT response to downstream")?;
                         let (mut origin_recv, mut origin_send) = tcp_stream.into_split();
@@ -682,7 +682,7 @@ async fn forward_response(
         head.headers
             .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
         head.headers.insert(header::UPGRADE, protocol);
-        head.write(&mut tracked, true).await?;
+        head.write(&mut tracked).await?;
         let upgraded = on_upgrade.await.std_context("Origin upgrade failed")?;
         let (mut origin_recv, mut origin_send) = tokio::io::split(TokioIo::new(upgraded));
         let mut recv = TrackedRead::new(recv, |d| {
@@ -693,7 +693,7 @@ async fn forward_response(
         debug!(to_origin, from_origin, "upgrade connection finished");
         return Ok(());
     }
-    head.write(&mut tracked, true).await?;
+    head.write(&mut tracked).await?;
     let result = async {
         let mut total = 0;
         loop {
@@ -738,7 +738,7 @@ async fn respond_and_finish(
         .insert(PROXY_STATUS, error.header_value(PROXY_NAME));
     response
         .no_body()
-        .write(send, true)
+        .write(send)
         .await
         .inspect_err(|err| warn!("Failed to write response to downstream: {err:#}"))
         .ok();
