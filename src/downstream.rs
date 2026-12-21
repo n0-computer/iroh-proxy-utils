@@ -453,15 +453,18 @@ impl DownstreamProxy {
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let RequestFlags {
+            original_version,
             is_connect,
             is_h2_extended_connect,
             is_upgrade,
-            ..
         } = flags;
         let metrics = self.metrics.clone();
 
         // We always forward as HTTP/1.1.
         request.version = Version::HTTP_11;
+        if original_version == Version::HTTP_2 {
+            join_cookies(&mut request.headers);
+        }
         // Now we shouldn't mutate the request anymore.
         let request = request;
 
@@ -597,6 +600,21 @@ fn mark_body_framing(headers: &mut HeaderMap, body: &impl Body) {
                 HeaderValue::from_static("chunked"),
             );
         }
+    }
+}
+
+/// Joins the `cookie` fields of an HTTP/2 request for HTTP/1.1, per RFC 9113 Section 8.2.3.
+fn join_cookies(headers: &mut http::HeaderMap) {
+    let cookies: Vec<&[u8]> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    if cookies.len() < 2 {
+        return;
+    }
+    if let Ok(joined) = HeaderValue::from_bytes(&cookies.join(&b"; "[..])) {
+        headers.insert(header::COOKIE, joined);
     }
 }
 

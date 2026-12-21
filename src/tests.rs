@@ -2158,6 +2158,52 @@ async fn test_h2_extended_connect_refused_by_origin() -> Result {
 
 #[tokio::test]
 #[traced_test]
+async fn test_downstream_joins_h2_cookies() -> Result {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Empty};
+    use hyper::Request;
+    use hyper_util::rt::TokioIo;
+
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = stream.read(&mut buf).await.unwrap();
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n");
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&buf[..n]).await.unwrap();
+    }));
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
+
+    let stream = TcpStream::connect(proxy_addr).await?;
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .anyerr()?;
+    let _conn_task = AbortOnDropHandle::new(tokio::spawn(conn));
+    let req = Request::builder()
+        .uri(format!("http://{proxy_addr}/"))
+        .header(http::header::COOKIE, "a=1")
+        .header(http::header::COOKIE, "b=2")
+        .body(Empty::<Bytes>::new())
+        .anyerr()?;
+    let res = sender.send_request(req).await.anyerr()?;
+    let body = res.into_body().collect().await.anyerr()?.to_bytes();
+    assert!(String::from_utf8_lossy(&body).contains("cookie: a=1; b=2\r\n"));
+
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_websocket_h2_reverse() -> Result {
     use bytes::Bytes;
     use fastwebsockets::{FragmentCollector, Frame, OpCode, handshake};
