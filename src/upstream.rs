@@ -40,7 +40,7 @@ use tracing::{Instrument, debug, error_span, instrument, warn};
 use crate::{
     Authority, HttpResponse,
     parse::{HttpProxyRequestKind, HttpRequest},
-    proxy_status::{PROXY_STATUS, ProxyErrorType},
+    proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
     util::{
         HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedRead, TrackedWrite, finish_or_reset,
         forward_bidi,
@@ -68,9 +68,6 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Default time an origin may take for a response head once it has the request.
 const RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// The name of the upstream proxy in `Proxy-Status`, an sf-token per RFC 8941 Section 3.3.4.
-pub const PROXY_NAME: &str = "iroh-proxy-upstream";
 
 /// Supported HTTP upgrade protocols. Only these will be forwarded with upgrade support.
 const SUPPORTED_UPGRADE_PROTOCOLS: &[&str] = &["websocket"];
@@ -741,7 +738,7 @@ async fn respond_and_finish(
 ) -> Result<()> {
     response
         .headers
-        .insert(PROXY_STATUS, error.header_value(PROXY_NAME));
+        .insert(PROXY_STATUS, error.header_value(UPSTREAM_PROXY_NAME));
     response
         .no_body()
         .write(send, true)

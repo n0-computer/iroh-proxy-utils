@@ -30,7 +30,7 @@ pub enum Resolution {
     /// the response does not already carry one. Envoy calls this a direct response.
     ///
     /// No `Proxy-Status` is added, so set one naming
-    /// [`PROXY_NAME`](super::PROXY_NAME) if wanted.
+    /// [`UPSTREAM_PROXY_NAME`](crate::UPSTREAM_PROXY_NAME) if wanted.
     Respond(Response<Bytes>),
 }
 

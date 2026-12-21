@@ -49,7 +49,6 @@
 #[cfg(feature = "downstream")]
 pub mod downstream;
 mod parse;
-#[cfg(any(feature = "downstream", feature = "upstream"))]
 mod proxy_status;
 mod traits;
 /// Upstream proxying from iroh streams to TCP origins.
@@ -62,6 +61,7 @@ pub use parse::{
     Authority, HttpProxyRequest, HttpProxyRequestKind, HttpRequest, HttpRequestKind, HttpResponse,
     SrcAddr,
 };
+pub use proxy_status::{DOWNSTREAM_PROXY_NAME, UPSTREAM_PROXY_NAME};
 
 /// HTTP header for routing requests to specific iroh endpoints.
 ///
