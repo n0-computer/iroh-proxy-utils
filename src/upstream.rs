@@ -255,6 +255,14 @@ impl UpstreamProxy {
         }
 
         let requested = req.kind.authority()?;
+        let scheme = match &req.kind {
+            HttpProxyRequestKind::Absolute { target, .. } => target.scheme().cloned(),
+            HttpProxyRequestKind::Tunnel { .. } => None,
+        }
+        .unwrap_or(Scheme::HTTP);
+        // A proxy replaces `Host` with the target's authority (RFC 9112 Section 3.2.2).
+        let host = HeaderValue::try_from(requested.to_uri_authority(&scheme)).anyerr()?;
+        req.headers.insert(header::HOST, host);
         let resolved = match auth.resolve(remote_id, &req).await {
             Ok(resolved) => {
                 metrics.requests_accepted.inc();
@@ -278,7 +286,7 @@ impl UpstreamProxy {
             }
             Resolution::Forward(origin) => {
                 req.set_target_authority(origin.authority().clone())?;
-                origin.set_host(&mut req.headers).anyerr()?;
+                origin.set_host(&scheme, &mut req.headers).anyerr()?;
                 origin
             }
         };
@@ -368,6 +376,7 @@ impl UpstreamProxy {
                     };
                     match Self::handle_upgrade_request(
                         authority,
+                        &scheme,
                         &requested,
                         request,
                         downstream_recv,
@@ -421,7 +430,12 @@ impl UpstreamProxy {
                         }
                     };
                     filter_hop_by_hop_headers(response.headers_mut());
-                    rewrite_redirect(response.headers_mut(), origin.authority(), &requested);
+                    rewrite_redirect(
+                        response.headers_mut(),
+                        origin.authority(),
+                        &scheme,
+                        &requested,
+                    );
                     debug!(?response, "received response from origin");
                     let res = forward_reqwest_response(
                         response,
@@ -455,6 +469,7 @@ impl UpstreamProxy {
     /// (path + query only); `authority` is used for the TCP connection.
     async fn handle_upgrade_request(
         authority: Authority,
+        scheme: &Scheme,
         requested: &Authority,
         request: HttpRequest,
         mut downstream_recv: Prebuffered<RecvStream>,
@@ -497,7 +512,7 @@ impl UpstreamProxy {
                 .flatten()
                 .unwrap_or(0);
             filter_hop_by_hop_headers(&mut response.headers);
-            rewrite_redirect(&mut response.headers, &authority, requested);
+            rewrite_redirect(&mut response.headers, &authority, scheme, requested);
             response
                 .headers
                 .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
@@ -678,11 +693,12 @@ fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
 
 /// Maps a `Location` naming `origin` back to `requested`, as nginx's `proxy_redirect default` does.
 ///
-/// Both `http` and `https` URLs of the origin map to `http` URLs of the
+/// Both `http` and `https` URLs of the origin map to `scheme` URLs of the
 /// authority the downstream proxy asked for.
 fn rewrite_redirect(
     headers: &mut HeaderMap<HeaderValue>,
     origin: &Authority,
+    scheme: &Scheme,
     requested: &Authority,
 ) {
     let Some(location) = headers
@@ -707,7 +723,10 @@ fn rewrite_redirect(
         return;
     }
     let path = uri.path_and_query().map_or("/", |path| path.as_str());
-    let mapped = format!("http://{}{path}{fragment}", requested.to_http_authority());
+    let mapped = format!(
+        "{scheme}://{}{path}{fragment}",
+        requested.to_uri_authority(scheme)
+    );
     if let Ok(mapped) = HeaderValue::try_from(mapped) {
         headers.insert(header::LOCATION, mapped);
     }
