@@ -100,7 +100,7 @@ impl Origin {
     ///
     /// CONNECT tunnels stay plain TCP, since their client brings its own TLS.
     ///
-    /// [`UpstreamProxy::with_origin_tls`]: crate::upstream::UpstreamProxy::with_origin_tls
+    /// [`UpstreamProxy::with_origin_tls`]: crate::upstream::UpstreamProxy#tls
     pub fn with_tls(mut self) -> Self {
         self.is_tls = true;
         self
