@@ -40,12 +40,7 @@
 #[cfg(feature = "downstream")]
 pub mod downstream;
 mod parse;
-// Each proxy generates only some of the error types.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
-#[cfg_attr(
-    not(all(feature = "downstream", feature = "upstream")),
-    allow(dead_code)
-)]
 mod proxy_status;
 mod traits;
 /// Upstream proxying from iroh streams to TCP origins.

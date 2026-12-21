@@ -11,16 +11,23 @@ pub(crate) const PROXY_STATUS: HeaderName = HeaderName::from_static("proxy-statu
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[display(rename_all = "snake_case")]
 pub(crate) enum ProxyErrorType {
+    #[cfg(feature = "upstream")]
     ConnectionRefused,
+    #[cfg(feature = "downstream")]
     ConnectionTerminated,
     ConnectionTimeout,
+    #[cfg(feature = "upstream")]
     DestinationIpUnroutable,
     DestinationUnavailable,
+    #[cfg(feature = "upstream")]
     HttpProtocolError,
     HttpRequestDenied,
     HttpRequestError,
+    #[cfg(feature = "upstream")]
     HttpResponseTimeout,
+    #[cfg(feature = "upstream")]
     ProxyConfigurationError,
+    #[cfg(feature = "downstream")]
     ProxyInternalError,
     #[cfg(feature = "origin-tls")]
     TlsCertificateError,
