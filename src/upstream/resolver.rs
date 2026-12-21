@@ -9,11 +9,7 @@ use http::{
 use iroh::EndpointId;
 use n0_error::StackError;
 
-use crate::{Authority, HttpProxyRequestKind, parse::HttpProxyRequest};
-
-const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
-
-const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+use crate::{Authority, HttpProxyRequestKind, parse::HttpProxyRequest, upstream::ForwardedHeaders};
 
 /// Outcome of resolving a proxy request.
 ///
@@ -148,7 +144,8 @@ impl Origin {
 
     /// Declares that clients reach the origin at `scheme://authority`.
     ///
-    /// Requests carry the URL in `X-Forwarded-Proto` and `X-Forwarded-Host`.
+    /// Requests carry the URL in `X-Forwarded-Proto` and `X-Forwarded-Host`,
+    /// and as `proto` and `host` in the upstream's `Forwarded` element.
     /// Redirects naming the origin or the URL map to the URL, including an
     /// `http` redirect to an `https` URL on default ports.
     pub fn with_public_url(mut self, scheme: Scheme, authority: Authority) -> Self {
@@ -192,8 +189,12 @@ impl Origin {
         }
     }
 
-    /// Sets the `Host` and headers the origin receives in `headers`.
-    pub(crate) fn set_headers(&self, headers: &mut HeaderMap) -> Result<(), InvalidHeaderValue> {
+    /// Sets the `Host` and headers the origin receives in `headers`, after the `forwarded` policy.
+    pub(crate) fn set_headers(
+        &self,
+        headers: &mut HeaderMap,
+        forwarded: &ForwardedHeaders,
+    ) -> Result<(), InvalidHeaderValue> {
         let host = match &self.host {
             HostRewrite::Origin => Some(HeaderValue::try_from(
                 self.authority.to_uri_authority(&self.scheme()),
@@ -206,9 +207,7 @@ impl Origin {
             headers.insert(header::HOST, host);
         }
         if let Some((scheme, authority)) = &self.public_url {
-            let host = HeaderValue::try_from(authority.to_uri_authority(scheme))?;
-            headers.insert(X_FORWARDED_HOST, host);
-            headers.insert(X_FORWARDED_PROTO, HeaderValue::from_str(scheme.as_str())?);
+            forwarded.set_public_url(headers, scheme, authority)?;
         }
         for (name, value) in &self.headers {
             headers.insert(name, value.clone());

@@ -1,9 +1,15 @@
 use std::{collections::BTreeSet, net::Ipv6Addr};
 
-use http::{HeaderMap, HeaderName, HeaderValue, header, header::InvalidHeaderValue};
+use http::{HeaderMap, HeaderName, HeaderValue, header, header::InvalidHeaderValue, uri::Scheme};
 use iroh::EndpointId;
 
+use crate::Authority;
+
 const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+
+const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+
+const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 
 /// Client address headers removed along with `Forwarded` and `X-Forwarded-*`.
 const CLIENT_HEADERS: [HeaderName; 3] = [
@@ -57,6 +63,28 @@ impl ForwardedHeaders {
         append_to_list(headers, X_FORWARDED_FOR, &pseudonym(remote_id).to_string())?;
         append_to_list(headers, header::FORWARDED, &format!("for=\"_{remote_id}\""))
     }
+
+    /// Sets `scheme://authority` as the forwarded host and proto in `headers`, after [`Self::apply`].
+    ///
+    /// `Forwarded` gets them in the element holding the pseudonym, or in a new
+    /// element if this policy adds none.
+    pub(crate) fn set_public_url(
+        &self,
+        headers: &mut HeaderMap,
+        scheme: &Scheme,
+        authority: &Authority,
+    ) -> Result<(), InvalidHeaderValue> {
+        let host = authority.to_uri_authority(scheme);
+        let proto = scheme.as_str();
+        headers.insert(X_FORWARDED_HOST, HeaderValue::try_from(&host)?);
+        headers.insert(X_FORWARDED_PROTO, HeaderValue::try_from(proto)?);
+        let params = format!("host={};proto={}", to_value(&host), to_value(proto));
+        let separator = match self {
+            Self::Replace | Self::Trust(_) => ";",
+            Self::Strip | Self::PassThrough => ", ",
+        };
+        append(headers, header::FORWARDED, separator, &params)
+    }
 }
 
 /// Returns the address in `100::/64` standing for `endpoint_id`.
@@ -87,12 +115,38 @@ fn append_to_list(
     name: HeaderName,
     value: &str,
 ) -> Result<(), InvalidHeaderValue> {
-    let mut joined = Vec::new();
-    for prior in headers.get_all(&name) {
-        joined.extend_from_slice(prior.as_bytes());
-        joined.extend_from_slice(b", ");
+    append(headers, name, ", ", value)
+}
+
+/// Appends `value` to the field lines of `name` after `separator`, as a single field line.
+fn append(
+    headers: &mut HeaderMap,
+    name: HeaderName,
+    separator: &str,
+    value: &str,
+) -> Result<(), InvalidHeaderValue> {
+    let prior: Vec<&[u8]> = headers
+        .get_all(&name)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    let mut joined = prior.join(&b", "[..]);
+    if !joined.is_empty() {
+        joined.extend_from_slice(separator.as_bytes());
     }
     joined.extend_from_slice(value.as_bytes());
     headers.insert(name, HeaderValue::from_bytes(&joined)?);
     Ok(())
+}
+
+/// Returns `value` as an RFC 7239 value, a token or else a quoted-string.
+fn to_value(value: &str) -> String {
+    let is_token = !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+    match is_token {
+        true => value.to_owned(),
+        false => format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")),
+    }
 }

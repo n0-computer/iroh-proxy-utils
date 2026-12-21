@@ -373,7 +373,9 @@ impl UpstreamProxy {
             }
             Resolution::Forward(origin) => {
                 req.set_target(origin.scheme(), origin.authority().clone())?;
-                origin.set_headers(&mut req.headers).anyerr()?;
+                origin
+                    .set_headers(&mut req.headers, forwarded_headers)
+                    .anyerr()?;
                 origin
             }
         };

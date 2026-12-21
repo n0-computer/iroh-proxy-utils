@@ -2712,6 +2712,27 @@ async fn test_public_url_sets_forwarded_host_and_proto() -> Result {
     assert_eq!(headers["x-forwarded-host"], "public.example:8443");
     assert_eq!(headers["x-forwarded-proto"], "https");
     assert_eq!(headers["x-forwarded-for"], "127.0.0.1");
+    assert_eq!(
+        headers["forwarded"],
+        "for=127.0.0.1, host=\"public.example:8443\";proto=https"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_public_url_joins_the_element_of_the_pseudonym() -> Result {
+    let public = Authority::new("public.example".to_owned(), 443);
+    let (id, headers) = forwarded_headers_at_origin(
+        |_| ForwardedHeaders::default(),
+        |origin| origin.with_public_url(Scheme::HTTPS, public),
+    )
+    .await?;
+    assert_eq!(
+        headers["forwarded"],
+        format!("for=\"_{id}\";host=public.example;proto=https")
+    );
+    assert_eq!(headers["x-forwarded-host"], "public.example");
     Ok(())
 }
 
