@@ -43,8 +43,10 @@ use crate::{
     },
 };
 
+mod forwarded;
 mod metrics;
 mod resolver;
+pub use forwarded::ForwardedHeaders;
 pub use metrics::*;
 pub use resolver::*;
 
@@ -103,7 +105,9 @@ type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
 /// # Resolution
 ///
 /// All requests pass through an [`OriginResolver`] before processing. Rejected
-/// requests receive the status of their [`Rejection`].
+/// requests receive the status of their [`Rejection`]. Forwarded headers such
+/// as `X-Forwarded-For` follow [`ForwardedHeaders`], set with
+/// [`Self::with_forwarded_headers`].
 ///
 /// # Usage
 ///
@@ -122,9 +126,9 @@ pub struct UpstreamProxy {
     conn_id: Arc<AtomicU64>,
     shutdown: CancellationToken,
     tasks: TaskTracker,
-    http_client: Client<HttpConnector, RequestBody>,
+    http_client: OriginClient,
     metrics: Arc<UpstreamMetrics>,
-    timeouts: ResponseTimeouts,
+    forwarded_headers: Arc<ForwardedHeaders>,
 }
 
 impl ProtocolHandler for UpstreamProxy {
@@ -168,14 +172,15 @@ impl UpstreamProxy {
             conn_id: Default::default(),
             shutdown: CancellationToken::new(),
             tasks: TaskTracker::new(),
-            http_client: Client::builder(TokioExecutor::new())
-                .pool_timer(TokioTimer::new())
-                .build(connector),
-            metrics: Default::default(),
-            timeouts: ResponseTimeouts {
-                head: Some(RESPONSE_HEAD_TIMEOUT),
-                body: None,
+            http_client: OriginClient {
+                client: Client::builder(TokioExecutor::new())
+                    .pool_timer(TokioTimer::new())
+                    .build(connector),
+                head_timeout: Some(RESPONSE_HEAD_TIMEOUT),
+                body_timeout: None,
             },
+            metrics: Default::default(),
+            forwarded_headers: Default::default(),
         })
     }
 
@@ -183,7 +188,7 @@ impl UpstreamProxy {
     ///
     /// `None` waits forever, as a long poll may need.
     pub fn with_response_head_timeout(mut self, timeout: Option<Duration>) -> Self {
-        self.timeouts.head = timeout;
+        self.http_client.head_timeout = timeout;
         self
     }
 
@@ -192,7 +197,13 @@ impl UpstreamProxy {
     /// The stream to the downstream is reset when the limit passes, as nginx's
     /// `proxy_read_timeout` does.
     pub fn with_response_body_timeout(mut self, timeout: Option<Duration>) -> Self {
-        self.timeouts.body = timeout;
+        self.http_client.body_timeout = timeout;
+        self
+    }
+
+    /// Sets the handling of forwarded headers, [`ForwardedHeaders::Replace`] by default.
+    pub fn with_forwarded_headers(mut self, policy: ForwardedHeaders) -> Self {
+        self.forwarded_headers = Arc::new(policy);
         self
     }
 
@@ -229,7 +240,7 @@ impl UpstreamProxy {
             let shutdown = self.shutdown.clone();
             let http_client = self.http_client.clone();
             let metrics = self.metrics.clone();
-            let timeouts = self.timeouts;
+            let forwarded_headers = self.forwarded_headers.clone();
             self.tasks.spawn(
                 // We don't actually shutdown the stream task. If it didn't end by the time we stop waiting at shutdown,
                 // the connection will be closed, which causes the task to finish.
@@ -241,7 +252,7 @@ impl UpstreamProxy {
                         recv,
                         http_client,
                         metrics,
-                        timeouts,
+                        &forwarded_headers,
                     )
                     .await
                     {
@@ -263,9 +274,9 @@ impl UpstreamProxy {
         remote_id: EndpointId,
         mut downstream_send: SendStream,
         downstream_recv: RecvStream,
-        http_client: Client<HttpConnector, RequestBody>,
+        http_client: OriginClient,
         metrics: Arc<UpstreamMetrics>,
-        timeouts: ResponseTimeouts,
+        forwarded_headers: &ForwardedHeaders,
     ) -> Result<()> {
         let mut downstream_recv = Prebuffered::new(downstream_recv, HEADER_SECTION_MAX_LENGTH);
         let peeked = HttpRequest::peek(&mut downstream_recv)
@@ -306,6 +317,9 @@ impl UpstreamProxy {
         // A proxy replaces `Host` with the target's authority (RFC 9112 Section 3.2.2).
         let host = HeaderValue::try_from(requested.to_uri_authority(&scheme)).anyerr()?;
         req.headers.insert(header::HOST, host);
+        forwarded_headers
+            .apply(remote_id, &mut req.headers)
+            .anyerr()?;
         let resolved = match auth.resolve(remote_id, &req).await {
             Ok(resolved) => {
                 metrics.requests_accepted.inc();
@@ -329,7 +343,7 @@ impl UpstreamProxy {
             }
             Resolution::Forward(origin) => {
                 req.set_target_authority(origin.authority().clone())?;
-                origin.set_host(&scheme, &mut req.headers).anyerr()?;
+                origin.set_headers(&scheme, &mut req.headers).anyerr()?;
                 origin
             }
         };
@@ -440,13 +454,13 @@ impl UpstreamProxy {
 
                 let silence = async {
                     is_sent.await.ok();
-                    match timeouts.head {
+                    match http_client.head_timeout {
                         Some(timeout) => tokio::time::sleep(timeout).await,
                         None => std::future::pending().await,
                     }
                 };
                 let response = tokio::select! {
-                    response = http_client.request(request) => response.anyerr(),
+                    response = http_client.client.request(request) => response.anyerr(),
                     () = silence => Err(anyerr!("Timed out waiting for the origin's response head")),
                 };
                 let mut response = match response {
@@ -468,7 +482,7 @@ impl UpstreamProxy {
                     response,
                     upgrade,
                     &mut downstream_send,
-                    timeouts.body,
+                    http_client.body_timeout,
                     &req_metrics,
                 )
                 .await;
@@ -489,11 +503,12 @@ impl UpstreamProxy {
     }
 }
 
-/// Limits on how long an origin may stay silent while a response is due.
-#[derive(Debug, Clone, Copy)]
-struct ResponseTimeouts {
-    head: Option<Duration>,
-    body: Option<Duration>,
+/// A pooled client for origins, with the time an origin may stay silent while a response is due.
+#[derive(Debug, Clone)]
+struct OriginClient {
+    client: Client<HttpConnector, RequestBody>,
+    head_timeout: Option<Duration>,
+    body_timeout: Option<Duration>,
 }
 
 /// Opens a TCP connection to `authority`, failing after [`CONNECT_TIMEOUT`].
