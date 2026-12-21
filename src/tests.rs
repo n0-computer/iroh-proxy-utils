@@ -821,6 +821,50 @@ async fn test_request_head_limits() -> Result {
     Ok(())
 }
 
+/// Writes `head` on a new stream to the upstream proxy and returns the response status.
+async fn send_raw_to_upstream(upstream_id: EndpointId, head: &str) -> Result<StatusCode> {
+    let endpoint = bind_endpoint().await?;
+    let connection = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
+    let (mut send, recv) = connection.open_bi().await.anyerr()?;
+    send.write_all(head.as_bytes()).await.anyerr()?;
+    send.finish().anyerr()?;
+    let response = HttpResponse::read(&mut Prebuffered::new(recv, 8192)).await?;
+    Ok(response.status)
+}
+
+/// Ambiguous `Content-Length` framing gets 400, identical duplicates pass.
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_checks_content_length() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
+    for (framing, expected) in [
+        ("Content-Length: 5\r\n", StatusCode::OK),
+        ("Content-Length: 5\r\nContent-Length: 5\r\n", StatusCode::OK),
+        ("Content-Length: 5, 5\r\n", StatusCode::OK),
+        (
+            "Content-Length: 5\r\nContent-Length: 6\r\n",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("Content-Length: +5\r\n", StatusCode::BAD_REQUEST),
+        (
+            "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let head = format!(
+            "POST http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n{framing}\r\nhello"
+        );
+        assert_eq!(
+            send_raw_to_upstream(upstream_id, &head).await?,
+            expected,
+            "{framing}"
+        );
+    }
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// Origin-form request to forward-only proxy returns 400.
 #[tokio::test]
 #[traced_test]

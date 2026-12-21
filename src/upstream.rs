@@ -15,7 +15,7 @@ use iroh::{
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
     protocol::{AcceptError, ProtocolHandler},
 };
-use n0_error::{Result, StackResultExt, StdResultExt};
+use n0_error::{Result, StackResultExt, StdResultExt, ensure_any};
 use n0_future::{
     Stream,
     stream::{self, StreamExt},
@@ -233,12 +233,8 @@ impl UpstreamProxy {
                     .downcast_ref::<io::Error>()
                     .is_some_and(|err| err.kind() == io::ErrorKind::OutOfMemory);
                 if is_too_large {
-                    HttpResponse::new(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
-                        .no_body()
-                        .write(&mut downstream_send, true)
-                        .await
-                        .ok();
-                    downstream_send.finish().anyerr()?;
+                    let response = HttpResponse::new(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+                    respond_and_finish(&mut downstream_send, response).await?;
                 }
                 return Err(err);
             }
@@ -249,6 +245,11 @@ impl UpstreamProxy {
         let mut req = req
             .try_into_proxy_request()
             .context("Received origin-form request but expected proxy request")?;
+        if let Err(err) = check_content_length(&mut req.headers) {
+            debug!("bad request framing: {err:#}");
+            let response = HttpResponse::new(StatusCode::BAD_REQUEST);
+            return respond_and_finish(&mut downstream_send, response).await;
+        }
 
         let requested = req.kind.authority()?;
         let resolved = match auth.resolve(remote_id, &req).await {
@@ -260,13 +261,8 @@ impl UpstreamProxy {
             Err(reason) => {
                 metrics.requests_denied.inc();
                 debug!(?reason, "request rejected, abort");
-                HttpResponse::new(reason.status())
-                    .no_body()
-                    .write(&mut downstream_send, true)
-                    .await
-                    .ok();
-                downstream_send.finish().anyerr()?;
-                return Ok(());
+                let response = HttpResponse::new(reason.status());
+                return respond_and_finish(&mut downstream_send, response).await;
             }
         };
 
@@ -569,13 +565,48 @@ async fn forward_reqwest_response(
 }
 
 async fn error_response_and_finish(mut send: SendStream) -> Result<(), n0_error::AnyError> {
-    HttpResponse::with_reason(StatusCode::BAD_GATEWAY, "Origin Is Unreachable")
+    let response = HttpResponse::with_reason(StatusCode::BAD_GATEWAY, "Origin Is Unreachable");
+    respond_and_finish(&mut send, response).await
+}
+
+/// Writes `response` without a body and finishes the stream.
+async fn respond_and_finish(send: &mut SendStream, response: HttpResponse) -> Result<()> {
+    response
         .no_body()
-        .write(&mut send, true)
+        .write(send, true)
         .await
-        .inspect_err(|err| warn!("Failed to write error response to downstream: {err:#}"))
+        .inspect_err(|err| warn!("Failed to write response to downstream: {err:#}"))
         .ok();
     send.finish().anyerr()?;
+    Ok(())
+}
+
+/// Collapses `Content-Length` to a single value and refuses ambiguous framing, per RFC 9112 Section 6.3.
+fn check_content_length(headers: &mut HeaderMap<HeaderValue>) -> Result<()> {
+    let mut length = None;
+    for value in headers.get_all(header::CONTENT_LENGTH) {
+        let value = value.to_str().std_context("Invalid Content-Length")?;
+        for part in value.split(',').map(str::trim) {
+            ensure_any!(
+                !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()),
+                "Invalid Content-Length"
+            );
+            let part: u64 = part.parse().std_context("Invalid Content-Length")?;
+            ensure_any!(
+                length.is_none_or(|length| length == part),
+                "Conflicting Content-Length values"
+            );
+            length = Some(part);
+        }
+    }
+    let Some(length) = length else {
+        return Ok(());
+    };
+    ensure_any!(
+        !headers.contains_key(header::TRANSFER_ENCODING),
+        "Content-Length with Transfer-Encoding"
+    );
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
     Ok(())
 }
 
