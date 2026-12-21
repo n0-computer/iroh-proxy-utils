@@ -26,12 +26,16 @@ jobs:
         run: cargo test --locked --workspace
 
       - name: Clippy check
-        run: cargo clippy --workspace --all-targets --lib --bins --tests --benches --examples
+        run: cargo clippy --locked --workspace --all-targets --lib --bins --tests --benches --examples
 
       - name: "Cargo fmt"
         run: cargo make format-check
 
+      - name: Check Cargo.lock is unchanged
+        # cargo make takes no --locked, assert the lockfile instead.
+        run: git diff --exit-code Cargo.lock
+
       - name: Docs
         env:
           RUSTDOCFLAGS: --cfg docsrs
-        run: cargo doc --workspace --all-features --no-deps --document-private-items
+        run: cargo doc --locked --workspace --all-features --no-deps --document-private-items
