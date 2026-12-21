@@ -1,4 +1,4 @@
-use std::future::Future;
+use std::{future::Future, net::SocketAddr};
 
 use bytes::Bytes;
 use dynosaur::dynosaur;
@@ -51,6 +51,18 @@ impl From<Origin> for Resolution {
 /// let authority = Authority::new("localhost".to_owned(), 3000);
 /// let origin = Origin::new(authority).with_host(HeaderValue::from_static("site.example"));
 /// assert_eq!(origin.authority().port, 3000);
+/// ```
+///
+/// A resolver filtering by address looks the name up itself and forwards to the
+/// address it checked, so the upstream connects without another lookup:
+///
+/// ```
+/// # use iroh_proxy_utils::{Authority, upstream::Origin};
+/// # async fn resolve(requested: Authority) -> Option<Origin> {
+/// let mut addrs = tokio::net::lookup_host(requested.to_string()).await.ok()?;
+/// let addr = addrs.find(|addr| !addr.ip().is_loopback())?;
+/// Some(Origin::from(addr).preserve_host())
+/// # }
 /// ```
 #[derive(Debug, Clone)]
 pub struct Origin {
@@ -139,6 +151,12 @@ impl Origin {
 impl From<Authority> for Origin {
     fn from(authority: Authority) -> Self {
         Self::new(authority)
+    }
+}
+
+impl From<SocketAddr> for Origin {
+    fn from(addr: SocketAddr) -> Self {
+        Self::new(Authority::new(addr.ip().to_string(), addr.port()))
     }
 }
 

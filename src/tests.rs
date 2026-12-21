@@ -2140,6 +2140,30 @@ async fn test_preserved_host_is_the_request_target() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_origin_at_an_address_receives_the_requested_host() -> Result {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task = AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_host(listener)));
+    let origin = Origin::from(origin_addr).preserve_host();
+    let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let site = Authority::new("site.example".to_owned(), 80);
+    let destination = EndpointAuthority::new(upstream_id, site);
+    let request = http::Request::get("/")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .anyerr()?;
+    let response = proxy.send_request(&destination, request).await.anyerr()?;
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .anyerr()?
+        .to_bytes();
+    assert_eq!(&body[..], b"site.example");
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// Redirects to the origin's authority are mapped back to the requested authority.
 #[tokio::test]
 #[traced_test]
