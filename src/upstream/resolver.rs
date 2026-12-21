@@ -2,7 +2,9 @@ use std::future::Future;
 
 use bytes::Bytes;
 use dynosaur::dynosaur;
-use http::{HeaderMap, HeaderValue, Response, StatusCode, header, header::InvalidHeaderValue};
+use http::{
+    HeaderMap, HeaderName, HeaderValue, Response, StatusCode, header, header::InvalidHeaderValue,
+};
 use iroh::EndpointId;
 use n0_error::StackError;
 
@@ -34,7 +36,7 @@ impl From<Origin> for Resolution {
     }
 }
 
-/// The origin server a request is forwarded to, and the `Host` it receives.
+/// The origin server a request is forwarded to, and the `Host` and headers it receives.
 ///
 /// A redirect from the origin to its own authority is mapped back to the
 /// authority of the request, as nginx's `proxy_redirect default` does.
@@ -53,6 +55,7 @@ impl From<Origin> for Resolution {
 pub struct Origin {
     authority: Authority,
     host: HostRewrite,
+    headers: HeaderMap,
 }
 
 /// The `Host` an origin receives.
@@ -74,6 +77,7 @@ impl Origin {
         Self {
             authority,
             host: HostRewrite::Origin,
+            headers: HeaderMap::new(),
         }
     }
 
@@ -91,19 +95,35 @@ impl Origin {
         self
     }
 
+    /// Sets `name` to `value` on each request, replacing the request's own.
+    ///
+    /// Use it for headers the origin trusts, such as `X-Forwarded-Proto`,
+    /// since [`ForwardedHeaders`] removes those of the remote endpoint.
+    ///
+    /// [`ForwardedHeaders`]: crate::upstream::ForwardedHeaders
+    pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
+        self.headers.insert(name, value);
+        self
+    }
+
     /// Returns the authority of the origin server.
     pub fn authority(&self) -> &Authority {
         &self.authority
     }
 
-    /// Sets the `Host` the origin receives in `headers`.
-    pub(crate) fn set_host(&self, headers: &mut HeaderMap) -> Result<(), InvalidHeaderValue> {
+    /// Sets the `Host` and headers the origin receives in `headers`.
+    pub(crate) fn set_headers(&self, headers: &mut HeaderMap) -> Result<(), InvalidHeaderValue> {
         let host = match &self.host {
-            HostRewrite::Origin => HeaderValue::try_from(self.authority.to_http_authority())?,
-            HostRewrite::Preserve => return Ok(()),
-            HostRewrite::Literal(host) => host.clone(),
+            HostRewrite::Origin => Some(HeaderValue::try_from(self.authority.to_http_authority())?),
+            HostRewrite::Preserve => None,
+            HostRewrite::Literal(host) => Some(host.clone()),
         };
-        headers.insert(header::HOST, host);
+        if let Some(host) = host {
+            headers.insert(header::HOST, host);
+        }
+        for (name, value) in &self.headers {
+            headers.insert(name, value.clone());
+        }
         Ok(())
     }
 }

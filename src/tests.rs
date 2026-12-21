@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{Ipv6Addr, SocketAddr},
     str::FromStr,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -32,7 +32,8 @@ use crate::{
         opts::{RequestHandlerChain, StaticForwardProxy, StaticReverseProxy},
     },
     upstream::{
-        AcceptAll, Origin, OriginResolver, Rejection, Resolution, UpstreamMetrics, UpstreamProxy,
+        AcceptAll, ForwardedHeaders, Origin, OriginResolver, Rejection, Resolution,
+        UpstreamMetrics, UpstreamProxy,
     },
     util::Prebuffered,
 };
@@ -2109,6 +2110,108 @@ async fn test_rejections_answer_with_their_status() -> Result {
     Ok(())
 }
 
+/// Returns the headers an origin gets for a request with forwarded headers, under `policy`.
+async fn forwarded_headers_at_origin(
+    policy: impl FnOnce(EndpointId) -> ForwardedHeaders,
+    origin: impl FnOnce(Origin) -> Origin,
+) -> Result<(EndpointId, HashMap<String, String>)> {
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task =
+        AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_headers(listener)));
+    let endpoint = bind_endpoint().await?;
+    let downstream_id = endpoint.id();
+    let proxy = DownstreamProxy::new(endpoint, Default::default());
+    let origin = origin(Origin::new(Authority::from_authority_str(
+        &origin_addr.to_string(),
+    )?));
+    let upstream = UpstreamProxy::new(Remap(origin))?.with_forwarded_headers(policy(downstream_id));
+    let router = Router::builder(bind_endpoint().await?)
+        .accept(ALPN, upstream)
+        .spawn();
+    let site = Authority::new("site.example".to_owned(), 80);
+    let destination = EndpointAuthority::new(router.endpoint().id(), site);
+    let request = http::Request::get("/")
+        .header(http::header::HOST, "visitor.example")
+        .header("x-forwarded-for", "127.0.0.1")
+        .header("x-forwarded-proto", "http")
+        .header("x-real-ip", "127.0.0.1")
+        .header("forwarded", "for=127.0.0.1")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .anyerr()?;
+    let response = proxy.send_request(&destination, request).await.anyerr()?;
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .anyerr()?
+        .to_bytes();
+    let headers = String::from_utf8_lossy(&body)
+        .lines()
+        .filter_map(|line| line.split_once(": "))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    router.shutdown().await.anyerr()?;
+    Ok((downstream_id, headers))
+}
+
+fn assert_pseudonym(value: &str, endpoint_id: EndpointId) -> Result {
+    let octets = value.parse::<Ipv6Addr>().anyerr()?.octets();
+    assert_eq!(octets[..8], [1, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(octets[8..], endpoint_id.as_bytes()[..8]);
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_forwarded_headers_are_replaced_by_default() -> Result {
+    let proto = http::HeaderName::from_static("x-forwarded-proto");
+    let https = http::HeaderValue::from_static("https");
+    let (id, headers) = forwarded_headers_at_origin(
+        |_| ForwardedHeaders::default(),
+        |origin| origin.with_header(proto, https),
+    )
+    .await?;
+    assert_pseudonym(&headers["x-forwarded-for"], id)?;
+    assert_eq!(headers["forwarded"], format!("for=\"_{id}\""));
+    assert_eq!(headers["x-forwarded-proto"], "https");
+    assert!(!headers.contains_key("x-forwarded-host"));
+    assert!(!headers.contains_key("x-real-ip"));
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_forwarded_headers_pass_through() -> Result {
+    let (_, headers) =
+        forwarded_headers_at_origin(|_| ForwardedHeaders::PassThrough, |origin| origin).await?;
+    assert_eq!(headers["x-forwarded-for"], "127.0.0.1");
+    assert_eq!(headers["forwarded"], "for=127.0.0.1");
+    assert_eq!(headers["x-forwarded-proto"], "http");
+    assert_eq!(headers["x-forwarded-host"], "visitor.example");
+    assert_eq!(headers["x-real-ip"], "127.0.0.1");
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_trusted_endpoints_keep_forwarded_headers() -> Result {
+    let (id, headers) =
+        forwarded_headers_at_origin(|id| ForwardedHeaders::Trust([id].into()), |origin| origin)
+            .await?;
+    let (client, peer) = headers["x-forwarded-for"]
+        .split_once(", ")
+        .expect("pseudonym appended");
+    assert_eq!(client, "127.0.0.1");
+    assert_pseudonym(peer, id)?;
+    assert_eq!(
+        headers["forwarded"],
+        format!("for=127.0.0.1, for=\"_{id}\"")
+    );
+    assert_eq!(headers["x-forwarded-proto"], "http");
+    assert_eq!(headers["x-forwarded-host"], "visitor.example");
+    assert_eq!(headers["x-real-ip"], "127.0.0.1");
+    Ok(())
+}
+
 /// The default port stays out of the rewritten target and `Host`.
 #[test]
 fn test_absolute_authority_omits_default_port() -> Result {
@@ -2178,6 +2281,28 @@ mod origin_server {
                 let handler = |req: Request<hyper::body::Incoming>| async move {
                     let host = req.headers()[http::header::HOST].as_bytes().to_vec();
                     Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(host))))
+                };
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service_fn(handler))
+                    .await;
+            });
+        }
+    }
+
+    /// Returns the request's headers as `name: value` lines.
+    pub(super) async fn run_echo_headers(listener: TcpListener) {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::task::spawn(async move {
+                let handler = |req: Request<hyper::body::Incoming>| async move {
+                    let lines: String = req
+                        .headers()
+                        .iter()
+                        .map(|(name, value)| format!("{name}: {}\n", value.to_str().unwrap()))
+                        .collect();
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(lines))))
                 };
                 let _ = http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), service_fn(handler))
