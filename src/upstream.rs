@@ -15,7 +15,6 @@ use hyper::{
     body::{Frame, Incoming},
     ext::ReasonPhrase,
 };
-use hyper_rustls::HttpsConnector;
 use hyper_util::{
     client::legacy::{
         Client, ResponseFuture,
@@ -50,10 +49,12 @@ use crate::{
 mod forwarded;
 mod metrics;
 mod resolver;
+#[cfg(feature = "origin-tls")]
 mod tls;
 pub use forwarded::ForwardedHeaders;
 pub use metrics::*;
 pub use resolver::*;
+#[cfg(feature = "origin-tls")]
 pub use tls::OriginTls;
 
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -109,8 +110,9 @@ type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
 ///
 /// Origins are plain HTTP unless the resolver returns one
 /// [with TLS](Origin::with_tls), and TLS is off until
-/// [`Self::with_origin_tls`] enables it. A TLS origin while TLS is off, or an
-/// `https` target forwarded to a plain origin, answers 502 Bad Gateway.
+/// [`Self::with_origin_tls`] of the `origin-tls` feature enables it. A TLS
+/// origin while TLS is off, or an `https` target forwarded to a plain origin,
+/// answers 502 Bad Gateway.
 ///
 /// # Timeouts
 ///
@@ -189,8 +191,8 @@ impl UpstreamProxy {
             tasks: TaskTracker::new(),
             http_client: OriginClient {
                 plain: pooled_client(tcp_connector()),
+                #[cfg(feature = "origin-tls")]
                 tls: None,
-                loopback_tls: None,
                 head_timeout: Some(RESPONSE_HEAD_TIMEOUT),
                 body_timeout: None,
             },
@@ -217,14 +219,9 @@ impl UpstreamProxy {
     }
 
     /// Enables TLS to origins [with TLS](Origin::with_tls), off by default.
+    #[cfg(feature = "origin-tls")]
     pub fn with_origin_tls(mut self, tls: OriginTls) -> Self {
-        let client = |config| {
-            let mut connector = tcp_connector();
-            connector.enforce_http(false);
-            pooled_client(HttpsConnector::from((connector, config)))
-        };
-        self.http_client.tls = Some(client(tls.config));
-        self.http_client.loopback_tls = tls.loopback_config.map(client);
+        self.http_client.tls = Some(tls::TlsClients::new(tls));
         self
     }
 
@@ -428,7 +425,7 @@ impl UpstreamProxy {
             HttpProxyRequestKind::Absolute { method, target } => {
                 let refusal = match (scheme == Scheme::HTTPS, origin.scheme() == Scheme::HTTPS) {
                     (true, false) => Some("Origin Without TLS"),
-                    (_, true) if http_client.tls.is_none() => Some("Origin TLS Not Enabled"),
+                    (_, true) if !http_client.has_tls() => Some("Origin TLS Not Enabled"),
                     _ => None,
                 };
                 if let Some(reason) = refusal {
@@ -495,7 +492,7 @@ impl UpstreamProxy {
                     }
                 };
                 let response = tokio::select! {
-                    response = http_client.request(&origin, request) => response,
+                    response = http_client.request(request) => response,
                     () = silence => {
                         let response = HttpResponse::new(StatusCode::GATEWAY_TIMEOUT);
                         let error = ProxyErrorType::HttpResponseTimeout;
@@ -533,26 +530,31 @@ impl UpstreamProxy {
 #[derive(Debug, Clone)]
 struct OriginClient {
     plain: Client<HttpConnector, RequestBody>,
-    tls: Option<Client<HttpsConnector<HttpConnector>, RequestBody>>,
-    /// The client for TLS origins on loopback, if their certificates are not verified.
-    loopback_tls: Option<Client<HttpsConnector<HttpConnector>, RequestBody>>,
+    #[cfg(feature = "origin-tls")]
+    tls: Option<tls::TlsClients>,
     head_timeout: Option<Duration>,
     body_timeout: Option<Duration>,
 }
 
 impl OriginClient {
-    /// Sends `request` to `origin`, over TLS if the origin has it and TLS is enabled.
-    fn request(&self, origin: &Origin, request: Request<RequestBody>) -> ResponseFuture {
-        if origin.scheme() == Scheme::HTTP {
-            return self.plain.request(request);
+    /// Returns whether TLS to origins is enabled.
+    fn has_tls(&self) -> bool {
+        #[cfg(feature = "origin-tls")]
+        return self.tls.is_some();
+        #[cfg(not(feature = "origin-tls"))]
+        return false;
+    }
+
+    /// Sends `request`, over TLS for an `https` target if TLS is enabled.
+    fn request(&self, request: Request<RequestBody>) -> ResponseFuture {
+        #[cfg(feature = "origin-tls")]
+        if request.uri().scheme() == Some(&Scheme::HTTPS) {
+            if let Some(tls) = &self.tls {
+                return tls.request(request);
+            }
         }
-        let is_loopback = tls::is_loopback(&origin.authority().host);
-        let loopback = self.loopback_tls.as_ref().filter(|_| is_loopback);
-        match loopback.or(self.tls.as_ref()) {
-            Some(client) => client.request(request),
-            // The plain client fails on an `https` target.
-            None => self.plain.request(request),
-        }
+        // The plain client fails on an `https` target.
+        self.plain.request(request)
     }
 }
 

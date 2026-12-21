@@ -29,9 +29,10 @@
 //!
 //! - `downstream` (default): [`downstream::DownstreamProxy`].
 //! - `upstream` (default): [`upstream::UpstreamProxy`], with `hyper`'s client for origin requests.
-// The links above break when a feature is off.
+//! - `origin-tls`: [`upstream::OriginTls`], for TLS to origins. Implies `upstream`.
+// Links to a feature's items break when the feature is off.
 #![cfg_attr(
-    not(all(feature = "downstream", feature = "upstream")),
+    not(all(feature = "downstream", feature = "upstream", feature = "origin-tls")),
     allow(rustdoc::broken_intra_doc_links)
 )]
 
@@ -39,12 +40,7 @@
 #[cfg(feature = "downstream")]
 pub mod downstream;
 mod parse;
-// Each proxy generates only some of the error types.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
-#[cfg_attr(
-    not(all(feature = "downstream", feature = "upstream")),
-    allow(dead_code)
-)]
 mod proxy_status;
 mod traits;
 /// Upstream proxying from iroh streams to TCP origins.
