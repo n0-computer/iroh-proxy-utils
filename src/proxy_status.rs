@@ -3,11 +3,20 @@
 #[cfg(feature = "upstream")]
 use std::{error::Error, io, iter};
 
+#[cfg(any(feature = "downstream", feature = "upstream"))]
 use http::{HeaderName, HeaderValue, StatusCode};
 
+/// The name of the downstream proxy in `Proxy-Status`, an sf-token per RFC 8941 Section 3.3.4.
+pub const DOWNSTREAM_PROXY_NAME: &str = "iroh-proxy-downstream";
+
+/// The name of the upstream proxy in `Proxy-Status`, an sf-token per RFC 8941 Section 3.3.4.
+pub const UPSTREAM_PROXY_NAME: &str = "iroh-proxy-upstream";
+
+#[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) const PROXY_STATUS: HeaderName = HeaderName::from_static("proxy-status");
 
 /// A failure kind of RFC 9209 Section 2.3.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[display(rename_all = "snake_case")]
 pub(crate) enum ProxyErrorType {
@@ -35,6 +44,7 @@ pub(crate) enum ProxyErrorType {
     TlsProtocolError,
 }
 
+#[cfg(any(feature = "downstream", feature = "upstream"))]
 impl ProxyErrorType {
     /// Returns the error type of a request refused with `status`.
     pub(crate) fn from_refusal(status: StatusCode) -> Self {

@@ -54,9 +54,6 @@ pub(crate) mod metrics;
 pub use self::metrics::DownstreamMetrics;
 pub(crate) mod opts;
 
-/// The name of the downstream proxy in `Proxy-Status`, an sf-token per RFC 8941 Section 3.3.4.
-const PROXY_NAME: &str = "iroh-proxy-downstream";
-
 /// Proxy that accepts TCP connections and forwards them over iroh.
 ///
 /// The downstream proxy is the client-facing component that receives incoming
@@ -77,6 +74,7 @@ const PROXY_NAME: &str = "iroh-proxy-downstream";
 pub struct DownstreamProxy {
     pool: ConnectionPool,
     metrics: Arc<DownstreamMetrics>,
+    is_host_forwarded: bool,
 }
 
 impl DownstreamProxy {
@@ -113,7 +111,17 @@ impl DownstreamProxy {
         });
 
         let pool = ConnectionPool::new(endpoint, ALPN, pool_opts);
-        Self { pool, metrics }
+        Self {
+            pool,
+            metrics,
+            is_host_forwarded: true,
+        }
+    }
+
+    /// Sets whether [`Self::send_request`] copies `Host` to `X-Forwarded-Host`, on by default.
+    pub fn with_forwarded_host(mut self, is_enabled: bool) -> Self {
+        self.is_host_forwarded = is_enabled;
+        self
     }
 
     /// Returns the downstream metrics tracker.
@@ -296,7 +304,8 @@ impl DownstreamProxy {
     /// Sends `request` to `destination` over iroh and returns the upstream's response.
     ///
     /// The request target is rewritten to absolute form for the destination's
-    /// authority, and the original `Host`, if any, moves to `X-Forwarded-Host`.
+    /// authority, and the original `Host`, if any, moves to `X-Forwarded-Host`
+    /// unless turned off with [`Self::with_forwarded_host`].
     /// No `X-Forwarded-For` or `Via` is added. A request upgrading its
     /// connection, such as a WebSocket handshake or an HTTP/2 extended
     /// CONNECT, is joined with the upstream once the upgrade is accepted. The
@@ -325,6 +334,10 @@ impl DownstreamProxy {
         let (mut request, body, upgrade, flags) = split_request(request);
         if flags.is_connect && !flags.is_h2_extended_connect {
             return Err(Deny::bad_request(anyerr!("CONNECT requests are not supported")).into());
+        }
+        // Without `Host`, the target rewrite sets no `X-Forwarded-Host`.
+        if !self.is_host_forwarded {
+            request.headers.remove(header::HOST);
         }
         request
             .set_absolute_http_authority(destination.authority.clone())
