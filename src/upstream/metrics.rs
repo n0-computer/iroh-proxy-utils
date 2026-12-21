@@ -11,6 +11,7 @@ use crate::Authority;
 ///
 /// Tracks connection and request counts across all targets, and provides
 /// access to per-target metrics via [`UpstreamMetrics::get`] and [`UpstreamMetrics::for_each`].
+/// Targets are the origins requests were forwarded to.
 #[derive(Debug, Default)]
 pub struct UpstreamMetrics {
     targets: RwLock<BTreeMap<Authority, Arc<TargetMetrics>>>,
@@ -57,7 +58,7 @@ impl UpstreamMetrics {
         self.connections_accepted.get()
     }
 
-    /// Returns the per-target metrics for `target`, if any requests have been made to it.
+    /// Returns the per-target metrics for `target`, if any requests were forwarded to it.
     pub fn get(&self, target: &Authority) -> Option<Arc<TargetMetrics>> {
         let inner = self.targets.read().expect("poisoned");
         inner.get(target).cloned()
@@ -88,13 +89,11 @@ impl UpstreamMetrics {
 
 /// Per-target metrics tracked by the upstream proxy.
 ///
-/// Each request increments:
-/// - either `requests_accepted` or `requests_denied`
-/// - on completion: either `requests_failed` or `requests_completed`
+/// Each forwarded request increments `requests_accepted`, and on completion
+/// either `requests_failed` or `requests_completed`.
 #[derive(Default, Debug)]
 pub struct TargetMetrics {
     pub(super) requests_accepted: Counter,
-    pub(super) requests_denied: Counter,
     pub(super) requests_completed: Counter,
     pub(super) requests_failed: Counter,
     pub(super) bytes_to_origin: Counter,
@@ -102,12 +101,7 @@ pub struct TargetMetrics {
 }
 
 impl TargetMetrics {
-    /// Returns the number of requests denied by the auth handler for this target.
-    pub fn denied_requests(&self) -> u64 {
-        self.requests_denied.get()
-    }
-
-    /// Returns the number of requests accepted by the auth handler for this target.
+    /// Returns the number of requests forwarded to this target.
     pub fn accepted_requests(&self) -> u64 {
         self.requests_accepted.get()
     }

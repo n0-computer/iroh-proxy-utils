@@ -251,19 +251,14 @@ impl UpstreamProxy {
             .context("Received origin-form request but expected proxy request")?;
 
         let requested = req.kind.authority()?;
-        let req_metrics = metrics.get_or_insert(requested.clone());
-        req_metrics.bytes_to_origin.inc_by(request_len as u64);
-
         let resolved = match auth.resolve(remote_id, &req).await {
             Ok(resolved) => {
                 metrics.requests_accepted.inc();
-                req_metrics.requests_accepted.inc();
                 debug!("request resolved, continue");
                 resolved
             }
             Err(reason) => {
                 metrics.requests_denied.inc();
-                req_metrics.requests_denied.inc();
                 debug!(?reason, "request rejected, abort");
                 HttpResponse::new(reason.status())
                     .no_body()
@@ -280,7 +275,6 @@ impl UpstreamProxy {
                 write_bytes_response(response, &mut downstream_send).await?;
                 downstream_send.finish().anyerr()?;
                 metrics.requests_completed.inc();
-                req_metrics.requests_completed.inc();
                 return Ok(());
             }
             Resolution::Forward(origin) => {
@@ -289,6 +283,11 @@ impl UpstreamProxy {
                 origin
             }
         };
+        // Per-target metrics are keyed by the resolved origin, so remote endpoints
+        // cannot grow the map with authorities of their choosing.
+        let req_metrics = metrics.get_or_insert(origin.authority().clone());
+        req_metrics.requests_accepted.inc();
+        req_metrics.bytes_to_origin.inc_by(request_len as u64);
 
         match req.kind {
             HttpProxyRequestKind::Tunnel { target: authority } => {

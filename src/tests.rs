@@ -1874,7 +1874,8 @@ async fn test_remapped_requests_get_the_origin_host() -> Result {
             "public.example".to_owned(),
         ),
     ] {
-        let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
+        let target = origin.authority().clone();
+        let (router, upstream_id, metrics) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
         let destination = EndpointAuthority::new(upstream_id, site.clone());
         let request = http::Request::get("/")
             .body(http_body_util::Empty::<bytes::Bytes>::new())
@@ -1885,6 +1886,8 @@ async fn test_remapped_requests_get_the_origin_host() -> Result {
             .anyerr()?
             .to_bytes();
         assert_eq!(&body[..], expected.as_bytes());
+        assert!(metrics.get(&site).is_none());
+        assert_eq!(metrics.get(&target).map(|m| m.accepted_requests()), Some(1));
         router.shutdown().await.anyerr()?;
     }
     Ok(())
