@@ -893,6 +893,54 @@ async fn test_refused_upgrades_forward_their_response() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_upgrade_skips_interim_responses() -> Result {
+    let (origin_addr, _origin_task) = spawn_canned_origin(
+        |_| {
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\n\
+             HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n"
+                .to_owned()
+        },
+        Duration::ZERO,
+    )
+    .await?;
+    let (router, upstream_id) = spawn_upstream_proxy().await?;
+    let head = format!(
+        "GET http://{origin_addr}/ws HTTP/1.1\r\nHost: {origin_addr}\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n"
+    );
+    let (response, _) = send_raw_to_upstream(upstream_id, &head)
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()??;
+    assert_eq!(response.status, StatusCode::SWITCHING_PROTOCOLS);
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_failed_refused_upgrade_body_resets_the_stream() -> Result {
+    let (origin_addr, _origin_task) = spawn_canned_origin(
+        |_| "HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\npartial".to_owned(),
+        Duration::ZERO,
+    )
+    .await?;
+    let (router, upstream_id) = spawn_upstream_proxy().await?;
+    // The origin closes with most of this head unread, so the kernel resets the connection.
+    let filler = "a".repeat(8 * 1024);
+    let head = format!(
+        "GET http://{origin_addr}/ws HTTP/1.1\r\nHost: {origin_addr}\r\nConnection: upgrade\r\nUpgrade: websocket\r\nCookie: {filler}\r\n\r\n"
+    );
+    let result = send_raw_to_upstream(upstream_id, &head)
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()?;
+    assert!(result.is_err());
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// Ambiguous `Content-Length` framing gets 400, identical duplicates pass.
 #[tokio::test]
 #[traced_test]
