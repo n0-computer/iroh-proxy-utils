@@ -284,7 +284,8 @@ impl DownstreamProxy {
     /// Sends `request` to `destination` over iroh and returns the upstream's response.
     ///
     /// The request target is rewritten to absolute form for the destination's
-    /// authority, and the original `Host` moves to `X-Forwarded-Host`. A
+    /// authority, and the original `Host` moves to `X-Forwarded-Host`. No
+    /// `X-Forwarded-For` is added, since there is no client address. A
     /// request upgrading its connection, such as a WebSocket handshake, is
     /// joined with the upstream once the upgrade is accepted. CONNECT requests
     /// are refused, see [`Self::create_tunnel`] for tunnels.
@@ -317,12 +318,12 @@ impl DownstreamProxy {
         request
             .set_absolute_http_authority(destination.authority.clone())
             .map_err(|err| ProxyError::new(Some(StatusCode::BAD_REQUEST), err))?;
-        self.count_accepted(original_version, false, is_h2_extended_connect, is_upgrade);
         let flags = RequestFlags {
             is_connect: false,
             is_h2_extended_connect,
             is_upgrade,
         };
+        self.count_accepted(original_version, flags);
         self.forward_request(destination.endpoint_id, request, body, upgrade, flags)
             .await
     }
@@ -360,29 +361,23 @@ impl DownstreamProxy {
             }
         };
 
-        self.count_accepted(
-            original_version,
-            is_connect,
-            is_h2_extended_connect,
-            is_upgrade,
-        );
         let flags = RequestFlags {
             is_connect,
             is_h2_extended_connect,
             is_upgrade,
         };
+        self.count_accepted(original_version, flags);
         self.forward_request(destination, request, body, upgrade, flags)
             .await
     }
 
     /// Counts an accepted request in the metrics.
-    fn count_accepted(
-        &self,
-        original_version: Version,
-        is_connect: bool,
-        is_h2_extended_connect: bool,
-        is_upgrade: bool,
-    ) {
+    fn count_accepted(&self, original_version: Version, flags: RequestFlags) {
+        let RequestFlags {
+            is_connect,
+            is_h2_extended_connect,
+            is_upgrade,
+        } = flags;
         let metrics = &self.metrics;
         metrics.requests_accepted.inc();
         if original_version == Version::HTTP_2 {
@@ -599,7 +594,7 @@ pub struct TunnelClientStreams {
 pub struct EndpointAuthority {
     /// Iroh endpoint identifier of the upstream proxy.
     pub endpoint_id: EndpointId,
-    /// Target authority for the CONNECT request (host:port).
+    /// Authority the upstream proxy forwards to (host:port).
     pub authority: Authority,
 }
 
