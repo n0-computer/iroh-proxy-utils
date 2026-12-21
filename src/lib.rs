@@ -8,9 +8,9 @@
 //!
 //! The proxy operates in two layers:
 //!
-//! - **Downstream proxy** ([`downstream::DownstreamProxy`]): Accepts TCP connections from
+//! - **Downstream proxy** ([`DownstreamProxy`]): Accepts TCP connections from
 //!   clients and forwards them over iroh to an upstream proxy.
-//! - **Upstream proxy** ([`upstream::UpstreamProxy`]): Receives proxied streams from iroh
+//! - **Upstream proxy** ([`UpstreamProxy`]): Receives proxied streams from iroh
 //!   and forwards them to origin TCP servers.
 //!
 //! # Protocol
@@ -27,13 +27,20 @@
 //!
 //! # Features
 //!
-//! - `downstream` (default): [`downstream::DownstreamProxy`].
-//! - `upstream` (default): [`upstream::UpstreamProxy`], with `reqwest` for origin requests.
-// The links above break when a feature is off.
+//! - `downstream` (default): [`DownstreamProxy`].
+//! - `upstream` (default): [`UpstreamProxy`], with `reqwest` for origin requests.
+// The first definition wins, so a link falls back to the feature list with its feature off.
+//!
 #![cfg_attr(
-    not(all(feature = "downstream", feature = "upstream")),
-    allow(rustdoc::broken_intra_doc_links)
+    feature = "downstream",
+    doc = "[`DownstreamProxy`]: downstream::DownstreamProxy"
 )]
+#![cfg_attr(
+    feature = "upstream",
+    doc = "[`UpstreamProxy`]: upstream::UpstreamProxy"
+)]
+//! [`DownstreamProxy`]: #features
+//! [`UpstreamProxy`]: #features
 
 /// Downstream proxying from TCP clients to iroh endpoints.
 #[cfg(feature = "downstream")]
