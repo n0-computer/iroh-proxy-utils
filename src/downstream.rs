@@ -300,7 +300,7 @@ impl DownstreamProxy {
         &self,
         destination: &EndpointAuthority,
         mut request: Request<B>,
-    ) -> Result<Response<HyperBody>, ProxyError>
+    ) -> Result<Response<ResponseBody>, ProxyError>
     where
         B: Body<Data = Bytes> + Send + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -332,7 +332,7 @@ impl DownstreamProxy {
         src_addr: SrcAddr,
         mut request: Request<Incoming>,
         opts: &HttpProxyOpts,
-    ) -> Result<Response<HyperBody>, ProxyError> {
+    ) -> Result<Response<ResponseBody>, ProxyError> {
         debug!(?request, "incoming");
 
         let original_version = request.version();
@@ -413,7 +413,7 @@ impl DownstreamProxy {
         body: B,
         upgrade: Option<hyper::upgrade::OnUpgrade>,
         flags: RequestFlags,
-    ) -> Result<Response<HyperBody>, ProxyError>
+    ) -> Result<Response<ResponseBody>, ProxyError>
     where
         B: Body<Data = Bytes> + Send + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -664,8 +664,8 @@ impl ProxyError {
     }
 }
 
-/// Body of responses returned by [`DownstreamProxy::send_request`].
-pub type HyperBody = BoxBody<Bytes, io::Error>;
+/// Body of the responses the downstream proxy returns, as from [`DownstreamProxy::send_request`].
+pub type ResponseBody = BoxBody<Bytes, io::Error>;
 
 /// Kind of a request being forwarded, for logs and the upgrade handling.
 #[derive(Debug, Clone, Copy)]
@@ -679,7 +679,7 @@ fn response_to_hyper<R>(
     response: HttpResponse,
     body: Option<R>,
     metrics: Arc<DownstreamMetrics>,
-) -> Result<Response<HyperBody>, ProxyError>
+) -> Result<Response<ResponseBody>, ProxyError>
 where
     R: AsyncRead + Send + Sync + Unpin + 'static,
 {

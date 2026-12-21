@@ -8,7 +8,7 @@ use iroh_util::connection_pool;
 use n0_error::{AnyError, Result};
 
 use crate::{
-    downstream::{EndpointAuthority, HyperBody, SrcAddr},
+    downstream::{EndpointAuthority, ResponseBody, SrcAddr},
     parse::HttpRequest,
 };
 
@@ -91,7 +91,7 @@ impl HttpProxyOpts {
     pub(crate) async fn error_response<'a>(
         &'a self,
         status: StatusCode,
-    ) -> hyper::Response<HyperBody> {
+    ) -> hyper::Response<ResponseBody> {
         let response_writer: &DynErrorResponder = match self.response_writer.as_ref() {
             Some(writer) => writer.as_ref(),
             None => DynErrorResponder::from_ref(&DefaultResponseWriter),
@@ -110,12 +110,12 @@ pub trait ErrorResponder: Send + Sync {
     fn error_response<'a>(
         &'a self,
         status: StatusCode,
-    ) -> impl Future<Output = hyper::Response<HyperBody>> + Send + 'a;
+    ) -> impl Future<Output = hyper::Response<ResponseBody>> + Send + 'a;
 }
 
 pub(crate) struct DefaultResponseWriter;
 impl ErrorResponder for DefaultResponseWriter {
-    async fn error_response<'a>(&'a self, status: StatusCode) -> hyper::Response<HyperBody> {
+    async fn error_response<'a>(&'a self, status: StatusCode) -> hyper::Response<ResponseBody> {
         let body = http_body_util::Empty::new().map_err(|_| unreachable!("infallible"));
         let mut res = hyper::Response::builder().status(status);
         res.headers_mut().unwrap().insert(
