@@ -41,11 +41,12 @@ impl OriginTls {
     /// Returns settings verifying origin certificates with the platform's verifier.
     ///
     /// This trusts what the operating system trusts, such as the CA of `mkcert`.
-    /// The crypto provider is the process default if one is installed, else `ring`.
+    /// The crypto provider is the process default if one is installed, else
+    /// [`iroh::tls::default_provider`].
     pub fn platform() -> Result<Self> {
         let provider = CryptoProvider::get_default()
             .cloned()
-            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+            .unwrap_or_else(iroh::tls::default_provider);
         let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .anyerr()?
