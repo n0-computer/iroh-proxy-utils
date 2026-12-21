@@ -268,11 +268,19 @@ impl UpstreamProxy {
             let response = HttpResponse::new(StatusCode::BAD_REQUEST);
             return respond_and_finish(&mut downstream_send, response).await;
         }
+
+        let requested = req.kind.authority()?;
+        let scheme = match &req.kind {
+            HttpProxyRequestKind::Absolute { target, .. } => target.scheme().cloned(),
+            HttpProxyRequestKind::Tunnel { .. } => None,
+        }
+        .unwrap_or(Scheme::HTTP);
+        // A proxy replaces `Host` with the target's authority (RFC 9112 Section 3.2.2).
+        let host = HeaderValue::try_from(requested.to_uri_authority(&scheme)).anyerr()?;
+        req.headers.insert(header::HOST, host);
         forwarded_headers
             .apply(remote_id, &mut req.headers)
             .anyerr()?;
-
-        let requested = req.kind.authority()?;
         let resolved = match auth.resolve(remote_id, &req).await {
             Ok(resolved) => {
                 metrics.requests_accepted.inc();
@@ -296,12 +304,12 @@ impl UpstreamProxy {
             }
             Resolution::Forward(origin) => {
                 req.set_target_authority(origin.authority().clone())?;
-                origin.set_headers(&mut req.headers).anyerr()?;
+                origin.set_headers(&scheme, &mut req.headers).anyerr()?;
                 origin
             }
         };
-        // Per-target metrics are keyed by the resolved origin, so remote endpoints
-        // cannot grow the map with authorities of their choosing.
+        // Per-target metrics are keyed by the resolved origin. A pass-through
+        // resolver such as `AcceptAll` still lets remotes grow the map.
         let req_metrics = metrics.get_or_insert(origin.authority().clone());
         req_metrics.requests_accepted.inc();
         req_metrics.bytes_to_origin.inc_by(request_len as u64);
@@ -386,6 +394,7 @@ impl UpstreamProxy {
                     };
                     match Self::handle_upgrade_request(
                         authority,
+                        &scheme,
                         &requested,
                         request,
                         downstream_recv,
@@ -439,7 +448,12 @@ impl UpstreamProxy {
                         }
                     };
                     filter_hop_by_hop_headers(response.headers_mut());
-                    rewrite_redirect(response.headers_mut(), origin.authority(), &requested);
+                    rewrite_redirect(
+                        response.headers_mut(),
+                        origin.authority(),
+                        &scheme,
+                        &requested,
+                    );
                     debug!(?response, "received response from origin");
                     let res = forward_reqwest_response(
                         response,
@@ -473,6 +487,7 @@ impl UpstreamProxy {
     /// (path + query only); `authority` is used for the TCP connection.
     async fn handle_upgrade_request(
         authority: Authority,
+        scheme: &Scheme,
         requested: &Authority,
         request: HttpRequest,
         mut downstream_recv: Prebuffered<RecvStream>,
@@ -502,7 +517,18 @@ impl UpstreamProxy {
 
         // Read and forward the response from origin (expect 101 Switching Protocols)
         let mut origin_recv = Prebuffered::new(origin_recv, HEADER_SECTION_MAX_LENGTH);
-        let mut response = HttpResponse::read(&mut origin_recv)
+        // Interim responses other than 101 precede the final one (RFC 9110 Section 15.2).
+        let final_head = async {
+            loop {
+                let response = HttpResponse::read(&mut origin_recv).await?;
+                if !response.status.is_informational()
+                    || response.status == StatusCode::SWITCHING_PROTOCOLS
+                {
+                    return Ok::<_, n0_error::AnyError>(response);
+                }
+            }
+        };
+        let mut response = final_head
             .timeout(HEAD_TIMEOUT)
             .await
             .std_context("Timed out reading the upgrade response head")??;
@@ -515,18 +541,18 @@ impl UpstreamProxy {
                 .flatten()
                 .unwrap_or(0);
             filter_hop_by_hop_headers(&mut response.headers);
-            rewrite_redirect(&mut response.headers, &authority, requested);
+            rewrite_redirect(&mut response.headers, &authority, scheme, requested);
             response
                 .headers
                 .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
             response.write(&mut downstream_send, true).await?;
             let copied =
-                tokio::io::copy(&mut (&mut origin_recv).take(length), &mut downstream_send)
-                    .await
-                    .anyerr()?;
-            let result = match copied < length {
-                true => Err(anyerr!("Origin cut off the refused upgrade's body")),
-                false => Ok(()),
+                tokio::io::copy(&mut (&mut origin_recv).take(length), &mut downstream_send).await;
+            let result = match copied {
+                Ok(copied) if copied < length => {
+                    Err(anyerr!("Origin cut off the refused upgrade's body"))
+                }
+                copied => copied.map(|_| ()).anyerr(),
             };
             return finish_or_reset(downstream_send.into_inner(), result);
         }
@@ -696,11 +722,12 @@ fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
 
 /// Maps a `Location` naming `origin` back to `requested`, as nginx's `proxy_redirect default` does.
 ///
-/// Both `http` and `https` URLs of the origin map to `http` URLs of the
+/// Both `http` and `https` URLs of the origin map to `scheme` URLs of the
 /// authority the downstream proxy asked for.
 fn rewrite_redirect(
     headers: &mut HeaderMap<HeaderValue>,
     origin: &Authority,
+    scheme: &Scheme,
     requested: &Authority,
 ) {
     let Some(location) = headers
@@ -725,7 +752,10 @@ fn rewrite_redirect(
         return;
     }
     let path = uri.path_and_query().map_or("/", |path| path.as_str());
-    let mapped = format!("http://{}{path}{fragment}", requested.to_http_authority());
+    let mapped = format!(
+        "{scheme}://{}{path}{fragment}",
+        requested.to_uri_authority(scheme)
+    );
     if let Ok(mapped) = HeaderValue::try_from(mapped) {
         headers.insert(header::LOCATION, mapped);
     }

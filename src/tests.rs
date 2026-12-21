@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use http::StatusCode;
+use http::{StatusCode, Uri};
 use hyper_util::rt::TokioExecutor;
 use iroh::{
     Endpoint, EndpointId,
@@ -25,7 +25,8 @@ use tokio_util::time::FutureExt;
 use tracing::debug;
 
 use crate::{
-    ALPN, Authority, HttpProxyRequest, HttpRequest, HttpResponse, IROH_DESTINATION_HEADER,
+    ALPN, Authority, HttpProxyRequest, HttpProxyRequestKind, HttpRequest, HttpResponse,
+    IROH_DESTINATION_HEADER,
     downstream::{
         Deny, DownstreamMetrics, DownstreamProxy, EndpointAuthority, HttpProxyOpts, ProxyMode,
         RequestHandler, SrcAddr,
@@ -890,6 +891,54 @@ async fn test_refused_upgrades_forward_their_response() -> Result {
         assert_eq!(received, expected_body.as_bytes());
         router.shutdown().await.anyerr()?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_upgrade_skips_interim_responses() -> Result {
+    let (origin_addr, _origin_task) = spawn_canned_origin(
+        |_| {
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\n\
+             HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n"
+                .to_owned()
+        },
+        Duration::ZERO,
+    )
+    .await?;
+    let (router, upstream_id) = spawn_upstream_proxy().await?;
+    let head = format!(
+        "GET http://{origin_addr}/ws HTTP/1.1\r\nHost: {origin_addr}\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n"
+    );
+    let (response, _) = send_raw_to_upstream(upstream_id, &head)
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()??;
+    assert_eq!(response.status, StatusCode::SWITCHING_PROTOCOLS);
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_failed_refused_upgrade_body_resets_the_stream() -> Result {
+    let (origin_addr, _origin_task) = spawn_canned_origin(
+        |_| "HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\npartial".to_owned(),
+        Duration::ZERO,
+    )
+    .await?;
+    let (router, upstream_id) = spawn_upstream_proxy().await?;
+    // The origin closes with most of this head unread, so the kernel resets the connection.
+    let filler = "a".repeat(8 * 1024);
+    let head = format!(
+        "GET http://{origin_addr}/ws HTTP/1.1\r\nHost: {origin_addr}\r\nConnection: upgrade\r\nUpgrade: websocket\r\nCookie: {filler}\r\n\r\n"
+    );
+    let result = send_raw_to_upstream(upstream_id, &head)
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()?;
+    assert!(result.is_err());
+    router.shutdown().await.anyerr()?;
     Ok(())
 }
 
@@ -2066,6 +2115,31 @@ async fn test_remapped_requests_get_the_origin_host() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_preserved_host_is_the_request_target() -> Result {
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task = AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_host(listener)));
+    let origin = Authority::from_authority_str(&origin_addr.to_string())?;
+    let (router, upstream_id, _) =
+        spawn_upstream_proxy_with_auth(Remap(Origin::new(origin).preserve_host())).await?;
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
+    let mut stream = TcpStream::connect(proxy_addr).await?;
+    stream
+        .write_all(
+            b"GET http://site.example/ HTTP/1.1\r\nHost: admin.internal\r\n\
+              Host: site.example\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+    let (status, body) = read_http_response(&mut stream).await?;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"site.example");
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// Redirects to the origin's authority are mapped back to the requested authority.
 #[tokio::test]
 #[traced_test]
@@ -2225,6 +2299,20 @@ fn test_absolute_authority_omits_default_port() -> Result {
         assert_eq!(req.uri.to_string(), target);
         assert_eq!(req.headers[http::header::HOST], host);
     }
+    Ok(())
+}
+
+#[test]
+fn test_target_authority_keeps_the_origin_port() -> Result {
+    let mut req = HttpProxyRequest {
+        kind: HttpProxyRequestKind::Absolute {
+            target: Uri::from_static("https://allowed/path"),
+            method: http::Method::GET,
+        },
+        headers: http::HeaderMap::new(),
+    };
+    req.set_target_authority(Authority::new("10.0.0.5".to_owned(), 80))?;
+    assert_eq!(req.kind.authority()?.port, 80);
     Ok(())
 }
 

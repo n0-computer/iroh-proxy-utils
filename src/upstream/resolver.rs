@@ -4,6 +4,7 @@ use bytes::Bytes;
 use dynosaur::dynosaur;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Response, StatusCode, header, header::InvalidHeaderValue,
+    uri::Scheme,
 };
 use iroh::EndpointId;
 use n0_error::StackError;
@@ -63,7 +64,7 @@ pub struct Origin {
 enum HostRewrite {
     /// The origin's own authority.
     Origin,
-    /// The `Host` of the request.
+    /// The authority of the request target.
     Preserve,
     /// A fixed value.
     Literal(HeaderValue),
@@ -81,7 +82,7 @@ impl Origin {
         }
     }
 
-    /// Keeps the `Host` of the request, the authority the downstream proxy named.
+    /// Sends the authority the downstream proxy named as `Host`.
     ///
     /// This is Apache's `ProxyPreserveHost On`, and the default of Caddy and Envoy.
     pub fn preserve_host(mut self) -> Self {
@@ -112,9 +113,16 @@ impl Origin {
     }
 
     /// Sets the `Host` and headers the origin receives in `headers`.
-    pub(crate) fn set_headers(&self, headers: &mut HeaderMap) -> Result<(), InvalidHeaderValue> {
+    pub(crate) fn set_headers(
+        &self,
+        scheme: &Scheme,
+        headers: &mut HeaderMap,
+    ) -> Result<(), InvalidHeaderValue> {
         let host = match &self.host {
-            HostRewrite::Origin => Some(HeaderValue::try_from(self.authority.to_http_authority())?),
+            HostRewrite::Origin => Some(HeaderValue::try_from(
+                self.authority.to_uri_authority(scheme),
+            )?),
+            // The upstream sets `Host` from the request target before resolving.
             HostRewrite::Preserve => None,
             HostRewrite::Literal(host) => Some(host.clone()),
         };
