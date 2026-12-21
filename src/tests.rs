@@ -1873,6 +1873,94 @@ async fn test_send_request_with_boxed_error_body() -> Result {
     Ok(())
 }
 
+/// A response body the origin cuts off ends in an error at the client.
+#[tokio::test]
+#[traced_test]
+async fn test_cut_off_response_body_is_an_error() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _n = stream.read(&mut buf).await.unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }));
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let request = http::Request::get("/")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .anyerr()?;
+    let response = proxy.send_request(&destination, request).await.anyerr()?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .is_err()
+    );
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// A request body the client cuts off does not reach the origin as complete.
+#[tokio::test]
+#[traced_test]
+async fn test_cut_off_request_body_never_completes() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let (received_tx, received_rx) = tokio::sync::oneshot::channel();
+    let _origin_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut received = Vec::new();
+        stream.read_to_end(&mut received).await.ok();
+        received_tx.send(received).ok();
+    }));
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let frames = n0_future::stream::unfold(0, async |step| match step {
+        0 => Some((
+            Ok(hyper::body::Frame::data(bytes::Bytes::from_static(
+                b"hello",
+            ))),
+            1,
+        )),
+        1 => {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Some((Err(std::io::Error::other("cut off")), 2))
+        }
+        _ => None,
+    });
+    let request = http::Request::post("/")
+        .body(http_body_util::StreamBody::new(frames))
+        .anyerr()?;
+    proxy
+        .send_request(&destination, request)
+        .timeout(Duration::from_secs(5))
+        .await
+        .ok();
+    let received = received_rx
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()?
+        .anyerr()?;
+    let received = String::from_utf8_lossy(&received);
+    assert!(received.contains("hello"), "{received}");
+    assert!(!received.ends_with("0\r\n\r\n"), "{received}");
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// Redirects from the origin reach the client instead of being followed upstream.
 #[tokio::test]
 #[traced_test]

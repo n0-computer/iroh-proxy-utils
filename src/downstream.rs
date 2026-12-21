@@ -21,7 +21,7 @@ use hyper_util::{
 };
 use iroh::{
     Endpoint, EndpointId,
-    endpoint::{ConnectionError, RecvStream, SendStream},
+    endpoint::{ConnectionError, RecvStream, SendStream, VarInt},
 };
 use iroh_util::connection_pool::{self, ConnectionPool, ConnectionRef};
 use n0_error::{AnyError, Result, StdResultExt, anyerr, stack_error};
@@ -769,7 +769,11 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     F: Fn(u64) + Unpin + Send + 'static,
 {
-    forward_hyper_body(body, &mut send).await?;
+    if let Err(err) = forward_hyper_body(body, &mut send).await {
+        // A finished stream would deliver the truncated body as complete.
+        send.into_inner().reset(VarInt::from_u32(0)).ok();
+        return Err(err);
+    }
     send.into_inner().finish().anyerr()?;
     Ok(())
 }

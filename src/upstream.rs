@@ -12,7 +12,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version, header, uri::Scheme};
 use iroh::{
     EndpointId,
-    endpoint::{Connection, ConnectionError, RecvStream, SendStream},
+    endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt},
     protocol::{AcceptError, ProtocolHandler},
 };
 use n0_error::{Result, StackResultExt, StdResultExt, ensure_any};
@@ -555,7 +555,14 @@ async fn forward_reqwest_response(
     let mut total = 0;
     let mut body = response.bytes_stream();
     while let Some(bytes) = body.next().await {
-        let bytes = bytes.anyerr()?;
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                // A finished stream would deliver the truncated body as complete.
+                send.reset(VarInt::from_u32(0)).ok();
+                return Err(err).anyerr();
+            }
+        };
         total += bytes.len();
         req_metrics.bytes_from_origin.inc_by(bytes.len() as u64);
         send.write_chunk(bytes).await.anyerr()?;
