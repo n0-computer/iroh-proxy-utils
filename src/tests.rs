@@ -980,6 +980,54 @@ async fn test_upstream_refuses_https_targets() -> Result {
     Ok(())
 }
 
+/// A chunked response drops its `Content-Length`, other transfer codings get 502.
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_checks_origin_transfer_codings() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    for (framing, expected) in [
+        (
+            "Transfer-Encoding: chunked\r\nContent-Length: 100\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            StatusCode::OK,
+        ),
+        (
+            "Transfer-Encoding: gzip\r\n\r\nhello",
+            StatusCode::BAD_GATEWAY,
+        ),
+    ] {
+        let (origin_addr, _origin_task) = spawn_canned_origin(
+            move |_, _| format!("HTTP/1.1 200 OK\r\n{framing}"),
+            Duration::ZERO,
+        )
+        .await?;
+        let head = format!("GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n");
+        let (response, body) = send_raw_to_upstream(upstream_id, &head).await?;
+        assert_eq!(response.status, expected, "{framing}");
+        if expected == StatusCode::OK {
+            assert!(!response.headers.contains_key(http::header::CONTENT_LENGTH));
+            assert_eq!(body, b"hello");
+        }
+    }
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// A chunked GET request reaches the origin with its body.
+#[tokio::test]
+#[traced_test]
+async fn test_chunked_get_reaches_the_origin_with_its_body() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
+    let head = format!(
+        "GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\nTransfer-Encoding: chunked\r\n\r\nhello"
+    );
+    let (response, body) = send_raw_to_upstream(upstream_id, &head).await?;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(body, b"origin GET /: hello");
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// Ambiguous `Content-Length` framing gets 400, identical duplicates pass.
 #[tokio::test]
 #[traced_test]

@@ -25,12 +25,12 @@ use iroh::{
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
     protocol::{AcceptError, ProtocolHandler},
 };
-use n0_error::{Result, StackResultExt, StdResultExt, ensure_any};
+use n0_error::{Result, StackResultExt, StdResultExt, anyerr, ensure_any};
 use n0_future::{
     Stream,
     stream::{self, StreamExt},
 };
-use tokio::net::TcpStream;
+use tokio::{net::TcpStream, sync::oneshot};
 use tokio_util::{future::FutureExt, sync::CancellationToken, task::TaskTracker};
 use tracing::{Instrument, debug, error_span, instrument, warn};
 
@@ -53,8 +53,11 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 /// Time allowed to open a TCP connection to an origin.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Time allowed for a request head, and for the response head to an upgrade request.
+/// Time allowed for a request head.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Time an origin may stay silent while a response is due, as nginx's `proxy_read_timeout`.
+const ORIGIN_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Supported HTTP upgrade protocols. Only these will be forwarded with upgrade support.
 const SUPPORTED_UPGRADE_PROTOCOLS: &[&str] = &["websocket"];
@@ -368,18 +371,30 @@ impl UpstreamProxy {
                     .cloned();
                 debug!(%target, ?protocol, "origin request: connecting to origin");
                 let mut headers = req.headers;
+                let is_chunked = headers.contains_key(header::TRANSFER_ENCODING);
                 filter_hop_by_hop_headers(&mut headers);
+                // hyper drops the body of a GET without a framing header.
+                if is_chunked {
+                    headers.insert(
+                        header::TRANSFER_ENCODING,
+                        HeaderValue::from_static("chunked"),
+                    );
+                }
+                // The origin's response is due once hyper drops the request body.
+                let (sent, is_sent) = oneshot::channel::<()>();
                 // An upgrade keeps the downstream stream for after the 101, so
                 // its request has no body.
                 let (body, upgrade) = match protocol {
                     Some(protocol) => {
                         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
                         headers.insert(header::UPGRADE, protocol.clone());
+                        drop(sent);
                         (RequestBody::default(), Some((protocol, downstream_recv)))
                     }
                     None => {
                         let req_metrics = req_metrics.clone();
                         let body = recv_to_stream(downstream_recv).map(move |res| {
+                            let _sent = &sent;
                             let bytes = res?;
                             req_metrics.bytes_to_origin.inc_by(bytes.len() as u64);
                             Ok(Frame::data(bytes))
@@ -392,14 +407,13 @@ impl UpstreamProxy {
                 *request.uri_mut() = target;
                 *request.headers_mut() = headers;
 
-                let response = http_client.request(request);
-                let response = match upgrade {
-                    Some(_) => response
-                        .timeout(HEAD_TIMEOUT)
-                        .await
-                        .std_context("Timed out reading the upgrade response head")
-                        .and_then(|response| response.anyerr()),
-                    None => response.await.anyerr(),
+                let silence = async {
+                    is_sent.await.ok();
+                    tokio::time::sleep(ORIGIN_READ_TIMEOUT).await;
+                };
+                let response = tokio::select! {
+                    response = http_client.request(request) => response.anyerr(),
+                    () = silence => Err(anyerr!("Timed out waiting for the origin's response head")),
                 };
                 let response = match response {
                     Ok(response) => response,
@@ -498,6 +512,21 @@ async fn forward_response(
         reason,
         headers: parts.headers,
     };
+    // hyper decodes only `chunked`, and frames by it over `Content-Length` (RFC 9112 Section 6.3).
+    if head.headers.contains_key(header::TRANSFER_ENCODING) {
+        let is_chunked = head
+            .headers
+            .get_all(header::TRANSFER_ENCODING)
+            .iter()
+            .all(|coding| coding.as_bytes().eq_ignore_ascii_case(b"chunked"));
+        if !is_chunked {
+            let response =
+                HttpResponse::with_reason(StatusCode::BAD_GATEWAY, "Bad Transfer-Encoding");
+            respond_and_finish(send, response).await?;
+            return Err(anyerr!("Origin sent a transfer coding other than chunked"));
+        }
+        head.headers.remove(header::CONTENT_LENGTH);
+    }
     filter_hop_by_hop_headers(&mut head.headers);
     rewrite_redirect(&mut head.headers, origin, scheme, requested);
     debug!(?head, "received response from origin");
@@ -524,7 +553,12 @@ async fn forward_response(
     head.write(&mut tracked, true).await?;
     let result = async {
         let mut total = 0;
-        while let Some(frame) = body.frame().await {
+        while let Some(frame) = body
+            .frame()
+            .timeout(ORIGIN_READ_TIMEOUT)
+            .await
+            .std_context("Timed out reading the origin's response body")?
+        {
             if let Ok(bytes) = frame.anyerr()?.into_data() {
                 total += bytes.len();
                 req_metrics.bytes_from_origin.inc_by(bytes.len() as u64);
