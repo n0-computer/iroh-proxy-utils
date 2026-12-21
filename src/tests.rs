@@ -344,6 +344,21 @@ impl OriginResolver for Remap {
     }
 }
 
+/// Origin resolver that answers every request with an empty 200 OK.
+struct RespondDirectly;
+
+impl OriginResolver for RespondDirectly {
+    async fn resolve(
+        &self,
+        _remote_id: EndpointId,
+        _req: &HttpProxyRequest,
+    ) -> Result<Resolution, Rejection> {
+        Ok(Resolution::Respond(
+            http::Response::new(bytes::Bytes::new()),
+        ))
+    }
+}
+
 /// Origin resolver that rejects every request as malformed.
 struct RejectAsBadRequest;
 
@@ -1121,6 +1136,19 @@ async fn test_proxy_status_on_unreachable_origin() -> Result {
             "{head}"
         );
     }
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// A direct response from the resolver gets no `Proxy-Status`.
+#[tokio::test]
+#[traced_test]
+async fn test_no_proxy_status_on_direct_response() -> Result {
+    let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(RespondDirectly).await?;
+    let head = "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
+    let (response, _) = send_raw_to_upstream(upstream_id, head).await?;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(proxy_status(&response), None);
     router.shutdown().await.anyerr()?;
     Ok(())
 }

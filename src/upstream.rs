@@ -51,7 +51,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The name of the upstream proxy in `Proxy-Status`, an sf-token per RFC 8941 Section 3.3.4.
-const PROXY_NAME: &str = "iroh-proxy-upstream";
+pub const PROXY_NAME: &str = "iroh-proxy-upstream";
 
 /// Supported HTTP upgrade protocols. Only these will be forwarded with upgrade support.
 const SUPPORTED_UPGRADE_PROTOCOLS: &[&str] = &["websocket"];
@@ -88,7 +88,7 @@ const HOP_BY_HOP_HEADERS: [HeaderName; 9] = [
 /// All requests pass through an [`OriginResolver`] before processing. Rejected
 /// requests receive the status of their [`Rejection`].
 ///
-/// Each response the proxy generates itself carries an RFC 9209 `Proxy-Status`.
+/// Each error response the proxy generates carries an RFC 9209 `Proxy-Status`.
 ///
 /// # Usage
 ///
@@ -287,11 +287,7 @@ impl UpstreamProxy {
         };
 
         let origin = match resolved {
-            Resolution::Respond(mut response) => {
-                response
-                    .headers_mut()
-                    .entry(PROXY_STATUS)
-                    .or_insert(ProxyErrorType::ProxyInternalResponse.header_value(PROXY_NAME));
+            Resolution::Respond(response) => {
                 write_bytes_response(response, &mut downstream_send).await?;
                 downstream_send.finish().anyerr()?;
                 metrics.requests_completed.inc();

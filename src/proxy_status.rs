@@ -21,7 +21,6 @@ pub(crate) enum ProxyErrorType {
     HttpRequestError,
     HttpResponseTimeout,
     ProxyInternalError,
-    ProxyInternalResponse,
 }
 
 impl ProxyErrorType {

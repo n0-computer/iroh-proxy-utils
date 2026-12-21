@@ -26,8 +26,10 @@ pub enum Resolution {
     ///
     /// Use this to answer a proxied request with locally generated content, such
     /// as a static file or a status page. A `content-length` header is added if
-    /// the response does not already carry one, and likewise a `Proxy-Status`
-    /// with `error=proxy_internal_response`. Envoy calls this a direct response.
+    /// the response does not already carry one. Envoy calls this a direct response.
+    ///
+    /// No `Proxy-Status` is added, so set one naming
+    /// [`PROXY_NAME`](super::PROXY_NAME) if wanted.
     Respond(Response<Bytes>),
 }
 
