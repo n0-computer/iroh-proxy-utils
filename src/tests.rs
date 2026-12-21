@@ -1140,6 +1140,30 @@ async fn test_proxy_status_on_unreachable_origin() -> Result {
     Ok(())
 }
 
+/// An unknown upstream endpoint gets 504 with the downstream's `destination_unavailable`.
+#[tokio::test]
+#[traced_test]
+async fn test_proxy_status_on_unknown_upstream() -> Result {
+    let unknown = iroh::SecretKey::generate().public();
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(unknown)));
+    let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
+    let mut stream = TcpStream::connect(proxy_addr).await?;
+    stream
+        .write_all(b"GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n")
+        .await?;
+    let mut recv = Prebuffered::new(stream, 8192);
+    let response = HttpResponse::read(&mut recv)
+        .timeout(Duration::from_secs(15))
+        .await
+        .anyerr()??;
+    assert_eq!(response.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        proxy_status(&response),
+        Some("iroh-proxy-downstream; error=destination_unavailable")
+    );
+    Ok(())
+}
+
 /// A direct response from the resolver gets no `Proxy-Status`.
 #[tokio::test]
 #[traced_test]
