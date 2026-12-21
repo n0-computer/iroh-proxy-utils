@@ -1305,6 +1305,43 @@ async fn test_proxy_status_on_silent_origin() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_proxy_status_on_tls_failures() -> Result {
+    let (tls_origin, _, _tls_task) = spawn_tls_origin().await?;
+    let (plain_addr, _plain_task) = spawn_origin_server("plain").await?;
+    let platform = OriginTls::platform()?;
+    for (origin, tls, expected) in [
+        (
+            Origin::new(tls_origin.clone()),
+            Some(platform.clone()),
+            "tls_certificate_error",
+        ),
+        (
+            Origin::from(plain_addr),
+            Some(platform),
+            "tls_protocol_error",
+        ),
+        (Origin::new(tls_origin), None, "proxy_configuration_error"),
+    ] {
+        let proxy = UpstreamProxy::new(Remap(origin.with_tls()))?;
+        let proxy = match tls {
+            Some(tls) => proxy.with_origin_tls(tls),
+            None => proxy,
+        };
+        let router = Router::builder(bind_endpoint().await?)
+            .accept(ALPN, proxy)
+            .spawn();
+        let head = "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
+        let (response, _) = send_raw_to_upstream(router.endpoint().id(), head).await?;
+        assert_eq!(response.status, StatusCode::BAD_GATEWAY, "{expected}");
+        let status = format!("iroh-proxy-upstream; error={expected}");
+        assert_eq!(proxy_status(&response), Some(status.as_str()));
+        router.shutdown().await.anyerr()?;
+    }
+    Ok(())
+}
+
 /// An unknown upstream endpoint gets 504 with the downstream's `destination_unavailable`.
 #[tokio::test]
 #[traced_test]

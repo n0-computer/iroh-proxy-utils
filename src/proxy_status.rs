@@ -20,7 +20,10 @@ pub(crate) enum ProxyErrorType {
     HttpRequestDenied,
     HttpRequestError,
     HttpResponseTimeout,
+    ProxyConfigurationError,
     ProxyInternalError,
+    TlsCertificateError,
+    TlsProtocolError,
 }
 
 impl ProxyErrorType {
@@ -51,7 +54,24 @@ impl ProxyErrorType {
         if !err.is_connect() {
             return Self::HttpProtocolError;
         }
-        iter::successors(err.source(), |err| (*err).source())
+        // `io::Error::source` skips its wrapped error, so the walk reads `io::Error::get_ref`.
+        let mut causes =
+            iter::successors(err.source(), |&err| match err.downcast_ref::<io::Error>() {
+                Some(err) => err.get_ref().map(|inner| inner as &(dyn Error + 'static)),
+                None => err.source(),
+            });
+        if let Some(err) = causes
+            .clone()
+            .find_map(|err| err.downcast_ref::<rustls::Error>())
+        {
+            return match err {
+                rustls::Error::InvalidCertificate(_)
+                | rustls::Error::NoCertificatesPresented
+                | rustls::Error::InvalidCertRevocationList(_) => Self::TlsCertificateError,
+                _ => Self::TlsProtocolError,
+            };
+        }
+        causes
             .find_map(|err| err.downcast_ref::<io::Error>())
             .map_or(Self::DestinationUnavailable, Self::from_connect_error)
     }

@@ -442,7 +442,7 @@ impl UpstreamProxy {
                 };
                 if let Some(reason) = refusal {
                     let response = HttpResponse::with_reason(StatusCode::BAD_GATEWAY, reason);
-                    let error = ProxyErrorType::DestinationUnavailable;
+                    let error = ProxyErrorType::ProxyConfigurationError;
                     respond_and_finish(&mut downstream_send, response, error).await?;
                     metrics.requests_failed.inc();
                     req_metrics.requests_failed.inc();
