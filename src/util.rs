@@ -159,6 +159,7 @@ impl<W: AsyncWrite + Unpin, F: Fn(u64) + Unpin> TrackedWrite<W, F> {
     }
 }
 impl<W: AsyncWrite + Unpin, F: Fn(u64) + Unpin, G: Unpin> TrackedWrite<W, F, G> {
+    #[cfg(feature = "downstream")]
     pub(crate) fn into_inner(self) -> W {
         self.inner
     }

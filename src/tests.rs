@@ -850,23 +850,24 @@ async fn send_raw_to_upstream(
     Ok((response, body))
 }
 
-/// A refused upgrade forwards a body with a length and its mapped `Location`, others get none.
+/// A refused upgrade forwards its body, of any framing, and its mapped `Location`.
 #[tokio::test]
 #[traced_test]
 async fn test_refused_upgrades_forward_their_response() -> Result {
     let site = Authority::new("site.example".to_owned(), 80);
-    for (body, expected_body) in [
-        ("Content-Length: 6\r\n\r\ndenied", "denied"),
+    for (body, linger) in [
+        ("Content-Length: 6\r\n\r\ndenied", Duration::from_secs(10)),
         (
             "Transfer-Encoding: chunked\r\n\r\n6\r\ndenied\r\n0\r\n\r\n",
-            "",
+            Duration::from_secs(10),
         ),
+        ("\r\ndenied", Duration::ZERO),
     ] {
         let (origin_addr, _origin_task) = spawn_canned_origin(
             move |addr, _| {
                 format!("HTTP/1.1 403 Forbidden\r\nLocation: http://{addr}/login\r\n{body}")
             },
-            Duration::from_secs(10),
+            linger,
         )
         .await?;
         let origin = Origin::new(Authority::from_authority_str(&origin_addr.to_string())?);
@@ -888,7 +889,7 @@ async fn test_refused_upgrades_forward_their_response() -> Result {
                 .headers
                 .contains_key(http::header::TRANSFER_ENCODING)
         );
-        assert_eq!(received, expected_body.as_bytes());
+        assert_eq!(received, b"denied");
         router.shutdown().await.anyerr()?;
     }
     Ok(())

@@ -384,7 +384,7 @@ impl HttpRequest {
         Ok(self)
     }
 
-    #[cfg(any(feature = "downstream", feature = "upstream"))]
+    #[cfg(feature = "downstream")]
     pub(crate) async fn write(
         &self,
         writer: &mut (impl AsyncWrite + Send + Unpin),

@@ -9,7 +9,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version, header, uri::Scheme};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header, uri::Scheme};
 use http_body_util::{BodyExt, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
     Request, Response,
@@ -18,19 +18,19 @@ use hyper::{
 };
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
-    rt::{TokioExecutor, TokioTimer},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use iroh::{
     EndpointId,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
     protocol::{AcceptError, ProtocolHandler},
 };
-use n0_error::{Result, StackResultExt, StdResultExt, anyerr, ensure_any};
+use n0_error::{Result, StackResultExt, StdResultExt, ensure_any};
 use n0_future::{
     Stream,
     stream::{self, StreamExt},
 };
-use tokio::{io::AsyncReadExt, net::TcpStream};
+use tokio::net::TcpStream;
 use tokio_util::{future::FutureExt, sync::CancellationToken, task::TaskTracker};
 use tracing::{Instrument, debug, error_span, instrument, warn};
 
@@ -355,10 +355,9 @@ impl UpstreamProxy {
                 }
             }
             HttpProxyRequestKind::Absolute { method, target } => {
-                // Check if this is an upgrade request we should handle specially
-                let upgrade_protocol = req
+                let protocol = req
                     .headers
-                    .get(http::header::UPGRADE)
+                    .get(header::UPGRADE)
                     .filter(|value| {
                         value.to_str().is_ok_and(|proto| {
                             SUPPORTED_UPGRADE_PROTOCOLS
@@ -367,185 +366,74 @@ impl UpstreamProxy {
                         })
                     })
                     .cloned();
-
-                if let Some(protocol) = upgrade_protocol {
-                    debug!(%target, ?protocol, "upgrade request: connecting to origin");
-                    let mut headers = req.headers;
-                    filter_hop_by_hop_headers(&mut headers);
-                    headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
-                    headers.insert(header::UPGRADE, protocol);
-                    // Request came in absolute-form over the tunnel; convert to origin-form for the origin.
-                    let authority = Authority::from_absolute_uri(&target)?;
-                    let origin_form_uri = absolute_target_to_origin_form(&target)?;
-                    let request = HttpRequest {
-                        version: Version::HTTP_11,
-                        headers,
-                        uri: origin_form_uri,
-                        method,
-                    };
-                    match Self::handle_upgrade_request(
-                        authority,
-                        &scheme,
-                        &requested,
-                        request,
-                        downstream_recv,
-                        downstream_send,
-                        req_metrics.clone(),
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            metrics.requests_completed.inc();
-                            req_metrics.requests_completed.inc();
-                            Ok(())
-                        }
-                        Err(err) => {
-                            metrics.requests_failed.inc();
-                            req_metrics.requests_failed.inc();
-                            Err(err)
-                        }
+                debug!(%target, ?protocol, "origin request: connecting to origin");
+                let mut headers = req.headers;
+                filter_hop_by_hop_headers(&mut headers);
+                // An upgrade keeps the downstream stream for after the 101, so
+                // its request has no body.
+                let (body, upgrade) = match protocol {
+                    Some(protocol) => {
+                        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+                        headers.insert(header::UPGRADE, protocol.clone());
+                        (RequestBody::default(), Some((protocol, downstream_recv)))
                     }
-                } else {
-                    debug!(%target, "origin request: connecting to origin");
-                    let body = {
+                    None => {
                         let req_metrics = req_metrics.clone();
                         let body = recv_to_stream(downstream_recv).map(move |res| {
                             let bytes = res?;
                             req_metrics.bytes_to_origin.inc_by(bytes.len() as u64);
                             Ok(Frame::data(bytes))
                         });
-                        StreamBody::new(body).boxed_unsync()
-                    };
-                    let mut request = Request::new(body);
-                    *request.method_mut() = method;
-                    *request.uri_mut() = target;
-                    *request.headers_mut() = req.headers;
-                    filter_hop_by_hop_headers(request.headers_mut());
+                        (StreamBody::new(body).boxed_unsync(), None)
+                    }
+                };
+                let mut request = Request::new(body);
+                *request.method_mut() = method;
+                *request.uri_mut() = target;
+                *request.headers_mut() = headers;
 
-                    let response = match http_client.request(request).await {
-                        Ok(response) => response,
-                        Err(err) => {
-                            error_response_and_finish(downstream_send).await?;
-                            metrics.requests_failed.inc();
-                            req_metrics.requests_failed.inc();
-                            return Err(err).anyerr();
-                        }
-                    };
-                    let res = forward_response(
-                        response,
-                        &mut downstream_send,
-                        origin.authority(),
-                        &scheme,
-                        &requested,
-                        &req_metrics,
-                    )
-                    .await;
-                    match res {
-                        Ok(()) => {
-                            metrics.requests_completed.inc();
-                            req_metrics.requests_completed.inc();
-                            Ok(())
-                        }
-                        Err(err) => {
-                            metrics.requests_failed.inc();
-                            req_metrics.requests_failed.inc();
-                            Err(err)
-                        }
+                let response = http_client.request(request);
+                let response = match upgrade {
+                    Some(_) => response
+                        .timeout(HEAD_TIMEOUT)
+                        .await
+                        .std_context("Timed out reading the upgrade response head")
+                        .and_then(|response| response.anyerr()),
+                    None => response.await.anyerr(),
+                };
+                let response = match response {
+                    Ok(response) => response,
+                    Err(err) => {
+                        error_response_and_finish(downstream_send).await?;
+                        metrics.requests_failed.inc();
+                        req_metrics.requests_failed.inc();
+                        return Err(err);
+                    }
+                };
+                let res = forward_response(
+                    response,
+                    upgrade,
+                    &mut downstream_send,
+                    origin.authority(),
+                    &scheme,
+                    &requested,
+                    &req_metrics,
+                )
+                .await;
+                match res {
+                    Ok(()) => {
+                        metrics.requests_completed.inc();
+                        req_metrics.requests_completed.inc();
+                        Ok(())
+                    }
+                    Err(err) => {
+                        metrics.requests_failed.inc();
+                        req_metrics.requests_failed.inc();
+                        Err(err)
                     }
                 }
             }
         }
-    }
-
-    /// Handle HTTP upgrade requests (e.g., WebSocket) by connecting directly to origin.
-    ///
-    /// This bypasses reqwest since it doesn't support HTTP upgrades. We send the
-    /// request manually over TCP, and if we get 101 Switching Protocols, we pipe
-    /// the connection bidirectionally. The request URI should be in origin-form
-    /// (path + query only); `authority` is used for the TCP connection.
-    async fn handle_upgrade_request(
-        authority: Authority,
-        scheme: &Scheme,
-        requested: &Authority,
-        request: HttpRequest,
-        mut downstream_recv: Prebuffered<RecvStream>,
-        mut downstream_send: SendStream,
-        req_metrics: Arc<TargetMetrics>,
-    ) -> Result<()> {
-        // Connect to origin
-        let origin = match connect_origin(&authority).await {
-            Ok(stream) => stream,
-            Err(err) => {
-                warn!("Failed to connect to origin for upgrade: {err:#}");
-                error_response_and_finish(downstream_send).await?;
-                return Err(err).anyerr();
-            }
-        };
-        let (origin_recv, mut origin_send) = origin.into_split();
-
-        let mut downstream_recv = TrackedRead::new(&mut downstream_recv, |d| {
-            req_metrics.bytes_to_origin.inc_by(d);
-        });
-        let mut downstream_send = TrackedWrite::new(&mut downstream_send, |d| {
-            req_metrics.bytes_from_origin.inc_by(d);
-        });
-
-        // Send the HTTP request to origin
-        request.write(&mut origin_send).await?;
-
-        // Read and forward the response from origin (expect 101 Switching Protocols)
-        let mut origin_recv = Prebuffered::new(origin_recv, HEADER_SECTION_MAX_LENGTH);
-        // Interim responses other than 101 precede the final one (RFC 9110 Section 15.2).
-        let final_head = async {
-            loop {
-                let response = HttpResponse::read(&mut origin_recv).await?;
-                if !response.status.is_informational()
-                    || response.status == StatusCode::SWITCHING_PROTOCOLS
-                {
-                    return Ok::<_, n0_error::AnyError>(response);
-                }
-            }
-        };
-        let mut response = final_head
-            .timeout(HEAD_TIMEOUT)
-            .await
-            .std_context("Timed out reading the upgrade response head")??;
-        debug!(?response, "upgrade response from origin");
-
-        if response.status != StatusCode::SWITCHING_PROTOCOLS {
-            // Only a body with a known length is forwarded, others become empty.
-            let length = content_length(&mut response.headers)
-                .ok()
-                .flatten()
-                .unwrap_or(0);
-            filter_hop_by_hop_headers(&mut response.headers);
-            rewrite_redirect(&mut response.headers, &authority, scheme, requested);
-            response
-                .headers
-                .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
-            response.write(&mut downstream_send, true).await?;
-            let copied =
-                tokio::io::copy(&mut (&mut origin_recv).take(length), &mut downstream_send).await;
-            let result = match copied {
-                Ok(copied) if copied < length => {
-                    Err(anyerr!("Origin cut off the refused upgrade's body"))
-                }
-                copied => copied.map(|_| ()).anyerr(),
-            };
-            return finish_or_reset(downstream_send.into_inner(), result);
-        }
-        response.write(&mut downstream_send, true).await?;
-
-        // Pipe bidirectionally after successful upgrade
-        let (to_origin, from_origin) = forward_bidi(
-            &mut downstream_recv,
-            &mut downstream_send,
-            &mut origin_recv,
-            &mut origin_send,
-        )
-        .await?;
-        debug!(to_origin, from_origin, "upgrade connection finished");
-        Ok(())
     }
 }
 
@@ -587,15 +475,19 @@ async fn write_bytes_response(
     Ok(())
 }
 
-/// Writes the origin's `response` to `send`, then finishes `send`, or resets it if the body fails.
+/// Writes the origin's `response` to `send`, and forwards `upgrade` over the connection on a 101.
+///
+/// Otherwise finishes `send` after the body, or resets it if the body fails.
 async fn forward_response(
-    response: Response<Incoming>,
+    mut response: Response<Incoming>,
+    upgrade: Option<(HeaderValue, Prebuffered<RecvStream>)>,
     send: &mut SendStream,
     origin: &Authority,
     scheme: &Scheme,
     requested: &Authority,
     req_metrics: &TargetMetrics,
 ) -> Result<()> {
+    let on_upgrade = hyper::upgrade::on(&mut response);
     let (parts, mut body) = response.into_parts();
     let reason = parts
         .extensions
@@ -612,6 +504,23 @@ async fn forward_response(
     let mut tracked = TrackedWrite::new(&mut *send, |d| {
         req_metrics.bytes_from_origin.inc_by(d);
     });
+    if let Some((protocol, recv)) =
+        upgrade.filter(|_| head.status == StatusCode::SWITCHING_PROTOCOLS)
+    {
+        head.headers
+            .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        head.headers.insert(header::UPGRADE, protocol);
+        head.write(&mut tracked, true).await?;
+        let upgraded = on_upgrade.await.std_context("Origin upgrade failed")?;
+        let (mut origin_recv, mut origin_send) = tokio::io::split(TokioIo::new(upgraded));
+        let mut recv = TrackedRead::new(recv, |d| {
+            req_metrics.bytes_to_origin.inc_by(d);
+        });
+        let (to_origin, from_origin) =
+            forward_bidi(&mut recv, &mut tracked, &mut origin_recv, &mut origin_send).await?;
+        debug!(to_origin, from_origin, "upgrade connection finished");
+        return Ok(());
+    }
     head.write(&mut tracked, true).await?;
     let result = async {
         let mut total = 0;
@@ -732,13 +641,6 @@ fn rewrite_redirect(
     if let Ok(mapped) = HeaderValue::try_from(mapped) {
         headers.insert(header::LOCATION, mapped);
     }
-}
-
-/// Converts an absolute-form request target to origin-form (path and optional query only).
-/// Per RFC 9110, requests to an origin server use origin-form.
-fn absolute_target_to_origin_form(target: &Uri) -> Result<Uri> {
-    let path_and_query = target.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
-    Uri::from_str(path_and_query).std_context("invalid path_and_query")
 }
 
 // Converts a [`Prebuffered`] recv stream into a stream of [`Bytes`].
