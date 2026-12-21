@@ -33,7 +33,8 @@ use crate::{
         opts::{RequestHandlerChain, StaticForwardProxy, StaticReverseProxy},
     },
     upstream::{
-        AcceptAll, Origin, OriginResolver, Rejection, Resolution, UpstreamMetrics, UpstreamProxy,
+        AcceptAll, DenyAll, Origin, OriginResolver, Rejection, Resolution, UpstreamMetrics,
+        UpstreamProxy,
     },
     util::Prebuffered,
 };
@@ -606,6 +607,10 @@ async fn test_http_reverse_dynamic_unknown_subdomain() -> Result {
         .await
         .anyerr()?;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        res.headers().get("proxy-status").unwrap(),
+        "iroh-proxy-utils; error=http_request_denied"
+    );
 
     Ok(())
 }
@@ -1072,6 +1077,69 @@ async fn test_connect_unreachable_origin() -> Result {
     assert_eq!(status, 502);
 
     upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// Returns the `Proxy-Status` of `response`, if any.
+fn proxy_status(response: &HttpResponse) -> Option<&str> {
+    response
+        .headers
+        .get("proxy-status")
+        .and_then(|value| value.to_str().ok())
+}
+
+/// A rejection by the resolver names the denial in `Proxy-Status`.
+#[tokio::test]
+#[traced_test]
+async fn test_proxy_status_on_rejection() -> Result {
+    let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(DenyAll).await?;
+    let head = "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
+    let (response, _) = send_raw_to_upstream(upstream_id, head).await?;
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        proxy_status(&response),
+        Some("iroh-proxy-utils; error=http_request_denied")
+    );
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// An unreachable origin gets `connection_refused`, for tunnels and forwarded requests.
+#[tokio::test]
+#[traced_test]
+async fn test_proxy_status_on_unreachable_origin() -> Result {
+    let (router, upstream_id) = spawn_upstream_proxy().await?;
+    for head in [
+        "CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n",
+        "GET http://127.0.0.1:1/ HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n",
+    ] {
+        let (response, _) = send_raw_to_upstream(upstream_id, head).await?;
+        assert_eq!(response.status, StatusCode::BAD_GATEWAY, "{head}");
+        assert_eq!(
+            proxy_status(&response),
+            Some("iroh-proxy-utils; error=connection_refused"),
+            "{head}"
+        );
+    }
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// An origin's own 403 passes through without `Proxy-Status`.
+#[tokio::test]
+#[traced_test]
+async fn test_no_proxy_status_on_origin_response() -> Result {
+    let (origin_addr, _origin_task) = spawn_canned_origin(
+        |_| "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_owned(),
+        Duration::from_secs(10),
+    )
+    .await?;
+    let (router, upstream_id) = spawn_upstream_proxy().await?;
+    let head = format!("GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n");
+    let (response, _) = send_raw_to_upstream(upstream_id, &head).await?;
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+    assert_eq!(proxy_status(&response), None);
+    router.shutdown().await.anyerr()?;
     Ok(())
 }
 

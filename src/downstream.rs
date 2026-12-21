@@ -42,6 +42,7 @@ pub use crate::parse::SrcAddr;
 use crate::{
     ALPN, Authority, inc_by_delta,
     parse::{HttpRequest, HttpResponse},
+    proxy_status::ProxyErrorType,
     traits::Prebufferable,
     util::{
         HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedRead, TrackedWrite, finish_or_reset,
@@ -254,9 +255,7 @@ impl DownstreamProxy {
                             Ok(res) => res,
                             Err(err) => {
                                 warn!("Error while forwarding HTTP/2 request: {err:#}");
-                                let status =
-                                    err.response_status().unwrap_or(StatusCode::BAD_GATEWAY);
-                                opts.error_response(status).await
+                                opts.error_response(&err).await
                             }
                         };
                         Ok::<_, Infallible>(res)
@@ -303,7 +302,7 @@ impl DownstreamProxy {
     /// [`Self::create_tunnel`] for tunnels.
     ///
     /// The upstream's own refusals, such as 403 Forbidden from its resolver,
-    /// arrive as responses.
+    /// arrive as responses with an RFC 9209 `Proxy-Status`.
     ///
     /// # Errors
     ///
@@ -644,6 +643,17 @@ impl ProxyError {
     /// Returns the HTTP status code to surface to the client, if any.
     pub fn response_status(&self) -> Option<StatusCode> {
         self.response_status
+    }
+
+    /// Returns the error type the proxy's `Proxy-Status` names.
+    fn proxy_error_type(&self) -> ProxyErrorType {
+        // Each status the proxy picks itself comes from a single kind of failure.
+        match self.response_status {
+            Some(status) if status.is_client_error() => ProxyErrorType::from_refusal(status),
+            Some(StatusCode::GATEWAY_TIMEOUT) => ProxyErrorType::DestinationUnavailable,
+            Some(StatusCode::BAD_GATEWAY) | None => ProxyErrorType::ConnectionTerminated,
+            Some(_) => ProxyErrorType::ProxyInternalError,
+        }
     }
 
     fn gateway_timeout(source: impl Into<AnyError>) -> Self {
