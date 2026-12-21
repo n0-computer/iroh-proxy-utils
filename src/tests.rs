@@ -3417,6 +3417,20 @@ fn test_absolute_authority_omits_default_port() -> Result {
 }
 
 #[test]
+fn test_forwarded_for_omits_the_port() -> Result {
+    for (src_addr, value) in [
+        ("192.0.2.1:4242", "192.0.2.1"),
+        ("[2001:db8::1]:4242", "2001:db8::1"),
+    ] {
+        let (parts, ()) = http::Request::get("/").body(()).anyerr()?.into_parts();
+        let mut req = HttpRequest::from_parts(parts);
+        req.set_forwarded_for(src_addr.parse().anyerr()?);
+        assert_eq!(req.headers["x-forwarded-for"], value);
+    }
+    Ok(())
+}
+
+#[test]
 fn test_target_authority_keeps_the_origin_port() -> Result {
     let mut req = HttpProxyRequest {
         kind: HttpProxyRequestKind::Absolute {

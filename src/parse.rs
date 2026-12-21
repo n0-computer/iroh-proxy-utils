@@ -325,14 +325,14 @@ impl HttpRequest {
         }
     }
 
-    /// Appends an `X-Forwarded-For` header with the client address.
+    /// Appends an `X-Forwarded-For` header with the client's IP address, without the port.
     ///
     /// Per the de facto standard, this identifies the originating client IP
     /// for requests forwarded through proxies.
     pub fn set_forwarded_for(&mut self, src_addr: SocketAddr) -> &mut Self {
         self.headers.append(
             X_FORWARDED_FOR,
-            HeaderValue::from_str(&src_addr.to_string()).expect("valid header value"),
+            HeaderValue::from_str(&src_addr.ip().to_string()).expect("valid header value"),
         );
         self
     }
