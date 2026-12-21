@@ -22,7 +22,7 @@ const X_FORWARDED_HOST: &str = "x-forwarded-host";
 #[derive(Debug, Clone, derive_more::Display, Ord, PartialOrd, Hash, Eq, PartialEq)]
 #[display("{host}:{port}")]
 pub struct Authority {
-    /// Hostname or IP literal (without brackets for IPv6).
+    /// Hostname or IP literal, with brackets for IPv6.
     pub host: String,
     /// Port number.
     pub port: u16,
@@ -38,6 +38,10 @@ impl FromStr for Authority {
 impl Authority {
     /// Creates an authority from host and port components.
     pub fn new(host: String, port: u16) -> Self {
+        let host = match host.contains(':') && !host.starts_with('[') {
+            true => format!("[{host}]"),
+            false => host,
+        };
         Self { host, port }
     }
 
