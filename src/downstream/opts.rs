@@ -137,7 +137,7 @@ pub trait ErrorResponder: Send + Sync {
 
 pub(crate) struct DefaultResponseWriter;
 impl ErrorResponder for DefaultResponseWriter {
-    async fn error_response<'a>(&'a self, status: StatusCode) -> hyper::Response<ResponseBody> {
+    async fn error_response(&self, status: StatusCode) -> hyper::Response<ResponseBody> {
         let body = http_body_util::Empty::new().map_err(|_| unreachable!("infallible"));
         let mut res = hyper::Response::builder().status(status);
         res.headers_mut().unwrap().insert(

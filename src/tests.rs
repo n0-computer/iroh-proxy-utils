@@ -1823,7 +1823,7 @@ async fn h2_multiple_connect_requests_single_connection() -> Result<()> {
     let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
         .await
         .anyerr()?;
-    let conn_task = tokio::spawn(async move { conn.await });
+    let conn_task = tokio::spawn(conn);
 
     // Test multiple requests over a single HTTP/2 connection
     let req1 = Request::builder()
@@ -2141,7 +2141,7 @@ async fn test_websocket_h2_forward_connect() -> Result {
     let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
         .await
         .anyerr()?;
-    let conn_task = tokio::spawn(async move { conn.await });
+    let conn_task = tokio::spawn(conn);
 
     // Send CONNECT request to establish tunnel
     let connect_req = Request::builder()
@@ -2312,7 +2312,7 @@ async fn test_websocket_h2_reverse() -> Result {
     let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
         .await
         .anyerr()?;
-    let conn_task = tokio::spawn(async move { conn.await });
+    let conn_task = tokio::spawn(conn);
 
     // Build extended CONNECT request with :protocol pseudo-header
     let req = Request::builder()
@@ -2561,7 +2561,7 @@ async fn test_uds_http2_reverse() -> Result<()> {
     let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
         .await
         .anyerr()?;
-    let conn_task = tokio::spawn(async move { conn.await });
+    let conn_task = tokio::spawn(conn);
 
     // Send multiple requests over the HTTP/2 connection
     let req1 = Request::builder()

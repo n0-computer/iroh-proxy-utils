@@ -500,7 +500,7 @@ impl HttpProxyRequestKind {
         match self {
             HttpProxyRequestKind::Tunnel { target } => Ok(target.clone()),
             HttpProxyRequestKind::Absolute { target, .. } => {
-                let target = Authority::from_absolute_uri(&target)?;
+                let target = Authority::from_absolute_uri(target)?;
                 Ok(target)
             }
         }
