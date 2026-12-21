@@ -5,6 +5,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -31,7 +32,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
-use tokio_util::{io::ReaderStream, sync::CancellationToken};
+use tokio_util::{future::FutureExt, io::ReaderStream, sync::CancellationToken};
 use tracing::{Instrument, debug, error_span, warn};
 
 pub use self::opts::{
@@ -53,6 +54,9 @@ use crate::{
 pub(crate) mod metrics;
 pub use self::metrics::DownstreamMetrics;
 pub(crate) mod opts;
+
+/// Time allowed to open a stream on a connection to an upstream proxy.
+const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Proxy that accepts TCP connections and forwards them over iroh.
 ///
@@ -297,10 +301,20 @@ impl DownstreamProxy {
             };
             ProxyError::with_cause(StatusCode::GATEWAY_TIMEOUT, error_type, anyerr!(err))
         })?;
-        let (send, recv) = conn.open_bi().await.map_err(|err| {
-            let error_type = ProxyErrorType::ConnectionTerminated;
-            ProxyError::with_cause(StatusCode::BAD_GATEWAY, error_type, anyerr!(err))
-        })?;
+        // The upstream limits concurrent streams, so `open_bi` waits while all are in use.
+        let (send, recv) = conn
+            .open_bi()
+            .timeout(OPEN_STREAM_TIMEOUT)
+            .await
+            .map_err(|_| {
+                let error_type = ProxyErrorType::ConnectionTimeout;
+                let err = anyerr!("Timed out opening a stream");
+                ProxyError::with_cause(StatusCode::GATEWAY_TIMEOUT, error_type, err)
+            })?
+            .map_err(|err| {
+                let error_type = ProxyErrorType::ConnectionTerminated;
+                ProxyError::with_cause(StatusCode::BAD_GATEWAY, error_type, anyerr!(err))
+            })?;
         Ok((conn, send, recv))
     }
 
