@@ -1,7 +1,11 @@
-use std::{sync::Arc, time::Duration};
+use std::{net::IpAddr, str::FromStr, sync::Arc, time::Duration};
 
 use dynosaur::dynosaur;
-use http::{HeaderValue, Method, StatusCode, header::InvalidHeaderValue};
+use http::{
+    HeaderValue, Method, StatusCode, Uri,
+    header::{self, InvalidHeaderValue},
+    uri::Authority,
+};
 use http_body_util::BodyExt;
 use iroh::EndpointId;
 use iroh_util::connection_pool;
@@ -202,6 +206,8 @@ impl RequestHandler for StaticForwardProxy {
 /// Validates that requests use origin-form (`/path`) and rejects:
 /// - CONNECT requests (not supported in reverse proxy mode)
 /// - Absolute-form requests in HTTP/1.x (forward proxy requests)
+/// - A `Host` with a DNS name other than `localhost`, with 421, against DNS rebinding
+/// - An `Origin` of another site, with 403, against cross-site requests
 ///
 /// Transforms requests to absolute-form for forwarding to the upstream proxy,
 /// and adds `X-Forwarded-For` and `Via` headers.
@@ -225,12 +231,67 @@ impl RequestHandler for StaticReverseProxy {
                 "Absolute-form request targets are not supported",
             ));
         }
+        check_local_request(req)?;
         req.set_forwarded_for_if_tcp(src_addr)
             .set_via("iroh-proxy")?
             .set_absolute_http_authority(self.0.authority.clone())
             .map_err(|err| Deny::new(StatusCode::INTERNAL_SERVER_ERROR, err))?;
         Ok(self.0.endpoint_id)
     }
+}
+
+/// Refuses a request a web page sent through DNS rebinding or from another site.
+fn check_local_request(req: &HttpRequest) -> Result<(), Deny> {
+    let authority = match req.version >= http::Version::HTTP_2 {
+        true => req.uri.authority().cloned(),
+        false => req
+            .header_str(header::HOST)
+            .and_then(|host| Authority::from_str(host).ok()),
+    };
+    // A rebinding page sends its own DNS name, while IP literals need no lookup.
+    let is_local = authority.as_ref().is_none_or(|authority| {
+        is_local_name(authority.host()) || parse_ip(authority.host()).is_some()
+    });
+    if !is_local {
+        return Err(Deny::new(
+            StatusCode::MISDIRECTED_REQUEST,
+            "Host is not a local name",
+        ));
+    }
+    let Some(origin) = req.headers.get(header::ORIGIN) else {
+        return Ok(());
+    };
+    let origin = origin
+        .to_str()
+        .ok()
+        .and_then(|origin| Uri::from_str(origin).ok())
+        .and_then(|origin| origin.authority().cloned());
+    let is_allowed = origin.is_some_and(|origin| {
+        is_local_name(origin.host())
+            || parse_ip(origin.host()).is_some_and(|ip| ip.is_loopback())
+            || authority
+                .as_ref()
+                .is_some_and(|authority| origin.as_str().eq_ignore_ascii_case(authority.as_str()))
+    });
+    match is_allowed {
+        true => Ok(()),
+        false => Err(Deny::new(StatusCode::FORBIDDEN, "Origin is another site")),
+    }
+}
+
+/// Returns whether `host` is `localhost` or a name below it, per RFC 6761.
+fn is_local_name(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".localhost")
+}
+
+/// Parses an IP literal, with or without the brackets of an IPv6 host.
+fn parse_ip(host: &str) -> Option<IpAddr> {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    host.parse().ok()
 }
 
 /// Chains multiple request handlers, trying each in order.

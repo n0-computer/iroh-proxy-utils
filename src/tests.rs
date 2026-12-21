@@ -525,6 +525,46 @@ async fn test_http_reverse_simple() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_http_reverse_refuses_foreign_hosts_and_origins() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
+
+    let cases = [
+        ("Host: attacker.example:1234\r\n".to_owned(), 421),
+        (
+            format!("Host: {proxy_addr}\r\nOrigin: http://attacker.example\r\n"),
+            403,
+        ),
+        (format!("Host: {proxy_addr}\r\nOrigin: null\r\n"), 403),
+        (
+            format!("Host: {proxy_addr}\r\nOrigin: http://{proxy_addr}\r\n"),
+            200,
+        ),
+        (
+            "Host: app.localhost:1234\r\nOrigin: http://localhost:3000\r\n".to_owned(),
+            200,
+        ),
+    ];
+    for (headers, expected) in cases {
+        let mut stream = TcpStream::connect(proxy_addr).await?;
+        let request = format!("GET / HTTP/1.1\r\n{headers}Connection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await?;
+        let (status, _body) = read_http_response(&mut stream).await?;
+        assert_eq!(status, expected, "{headers}");
+    }
+
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// HTTP forward proxy with dynamic routing via Iroh-Destination header.
 #[tokio::test]
 #[traced_test]
