@@ -17,16 +17,10 @@ use iroh::{
 use n0_error::{AnyError, Result, StdResultExt, stack_error};
 use n0_future::task::AbortOnDropHandle;
 use n0_tracing_test::traced_test;
-use rustls::{
-    ClientConfig, RootCertStore, ServerConfig,
-    crypto::ring,
-    pki_types::{CertificateDer, PrivatePkcs8KeyDer},
-};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
-use tokio_rustls::TlsAcceptor;
 use tokio_util::time::FutureExt;
 use tracing::debug;
 
@@ -39,8 +33,8 @@ use crate::{
         opts::{RequestHandlerChain, StaticForwardProxy, StaticReverseProxy},
     },
     upstream::{
-        AcceptAll, DenyAll, ForwardedHeaders, Origin, OriginResolver, OriginTls, Rejection,
-        Resolution, UpstreamMetrics, UpstreamProxy,
+        AcceptAll, DenyAll, ForwardedHeaders, Origin, OriginResolver, Rejection, Resolution,
+        UpstreamMetrics, UpstreamProxy,
     },
     util::Prebuffered,
 };
@@ -152,51 +146,6 @@ async fn spawn_canned_origin(
         tokio::time::sleep(linger).await;
     });
     Ok((addr, AbortOnDropHandle::new(task)))
-}
-
-/// Spawns a TLS origin at `localhost` with a self-signed certificate, answering with the request line.
-async fn spawn_tls_origin() -> Result<(Authority, CertificateDer<'static>, AbortOnDropHandle<()>)> {
-    let key = rcgen::generate_simple_self_signed(["localhost".to_owned()]).anyerr()?;
-    let cert = key.cert.der().clone();
-    let private_key = PrivatePkcs8KeyDer::from(key.signing_key.serialize_der());
-    let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .anyerr()?
-        .with_no_client_auth()
-        .with_single_cert(vec![cert.clone()], private_key.into())
-        .anyerr()?;
-    let acceptor = TlsAcceptor::from(Arc::new(config));
-    let listener = TcpListener::bind("localhost:0").await?;
-    let authority = Authority::new("localhost".to_owned(), listener.local_addr()?.port());
-    let task = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let Ok(mut stream) = acceptor.accept(stream).await else {
-                continue;
-            };
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).await.unwrap_or_default();
-            let request = String::from_utf8_lossy(&buf[..n]);
-            let line = request.lines().next().unwrap_or_default();
-            let length = line.len();
-            let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{line}");
-            stream.write_all(response.as_bytes()).await.ok();
-        }
-    });
-    Ok((authority, cert, AbortOnDropHandle::new(task)))
-}
-
-/// Sends a request for `site.example` through `proxy`, and returns the status and body.
-async fn get_through_upstream(proxy: UpstreamProxy) -> Result<(StatusCode, Vec<u8>)> {
-    let router = Router::builder(bind_endpoint().await?)
-        .accept(ALPN, proxy)
-        .spawn();
-    let head = "GET http://site.example/tls HTTP/1.1\r\nHost: site.example\r\n\r\n";
-    let (response, body) = send_raw_to_upstream(router.endpoint().id(), head)
-        .timeout(Duration::from_secs(5))
-        .await
-        .anyerr()??;
-    router.shutdown().await.anyerr()?;
-    Ok((response.status, body))
 }
 
 /// Spawns a simple TCP echo server.
@@ -1302,43 +1251,6 @@ async fn test_proxy_status_on_silent_origin() -> Result {
         Some("iroh-proxy-upstream; error=http_response_timeout")
     );
     router.shutdown().await.anyerr()?;
-    Ok(())
-}
-
-#[tokio::test]
-#[traced_test]
-async fn test_proxy_status_on_tls_failures() -> Result {
-    let (tls_origin, _, _tls_task) = spawn_tls_origin().await?;
-    let (plain_addr, _plain_task) = spawn_origin_server("plain").await?;
-    let platform = OriginTls::platform()?;
-    for (origin, tls, expected) in [
-        (
-            Origin::new(tls_origin.clone()),
-            Some(platform.clone()),
-            "tls_certificate_error",
-        ),
-        (
-            Origin::from(plain_addr),
-            Some(platform),
-            "tls_protocol_error",
-        ),
-        (Origin::new(tls_origin), None, "proxy_configuration_error"),
-    ] {
-        let proxy = UpstreamProxy::new(Remap(origin.with_tls()))?;
-        let proxy = match tls {
-            Some(tls) => proxy.with_origin_tls(tls),
-            None => proxy,
-        };
-        let router = Router::builder(bind_endpoint().await?)
-            .accept(ALPN, proxy)
-            .spawn();
-        let head = "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
-        let (response, _) = send_raw_to_upstream(router.endpoint().id(), head).await?;
-        assert_eq!(response.status, StatusCode::BAD_GATEWAY, "{expected}");
-        let status = format!("iroh-proxy-upstream; error={expected}");
-        assert_eq!(proxy_status(&response), Some(status.as_str()));
-        router.shutdown().await.anyerr()?;
-    }
     Ok(())
 }
 
@@ -2684,65 +2596,161 @@ fn test_target_authority_keeps_the_origin_port() -> Result {
     Ok(())
 }
 
-#[tokio::test]
-#[traced_test]
-async fn test_tls_origin_with_a_trusted_certificate_receives_the_request() -> Result {
-    let (origin, cert, _origin_task) = spawn_tls_origin().await?;
-    let mut roots = RootCertStore::empty();
-    roots.add(cert).anyerr()?;
-    let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .anyerr()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let proxy = UpstreamProxy::new(Remap(Origin::new(origin).with_tls()))?
-        .with_origin_tls(OriginTls::from(Arc::new(config)));
-    let (status, body) = get_through_upstream(proxy).await?;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, b"GET /tls HTTP/1.1");
-    Ok(())
-}
+#[cfg(feature = "origin-tls")]
+mod tls {
+    use rustls::{
+        ClientConfig, RootCertStore, ServerConfig,
+        crypto::ring,
+        pki_types::{CertificateDer, PrivatePkcs8KeyDer},
+    };
+    use tokio_rustls::TlsAcceptor;
 
-#[tokio::test]
-#[traced_test]
-async fn test_tls_origin_needs_origin_tls() -> Result {
-    let (origin, _, _origin_task) = spawn_tls_origin().await?;
-    let proxy = UpstreamProxy::new(Remap(Origin::new(origin).with_tls()))?;
-    let (status, _) = get_through_upstream(proxy).await?;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
-    Ok(())
-}
+    use super::*;
+    use crate::upstream::OriginTls;
 
-#[tokio::test]
-#[traced_test]
-async fn test_plain_origin_stays_plain_with_origin_tls() -> Result {
-    let (origin_addr, _origin_task) = spawn_origin_server("plain").await?;
-    let proxy = UpstreamProxy::new(Remap(Origin::from(origin_addr)))?
-        .with_origin_tls(OriginTls::platform()?);
-    let (status, body) = get_through_upstream(proxy).await?;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, b"plain GET /tls");
-    Ok(())
-}
-
-#[tokio::test]
-#[traced_test]
-async fn test_self_signed_loopback_origin_needs_the_danger_option() -> Result {
-    let (origin, _, _origin_task) = spawn_tls_origin().await?;
-    let platform = OriginTls::platform()?;
-    for (tls, expected) in [
-        (platform.clone(), StatusCode::BAD_GATEWAY),
-        (
-            platform.danger_accept_invalid_loopback_certs(),
-            StatusCode::OK,
-        ),
-    ] {
-        let origin = Origin::new(origin.clone()).with_tls();
-        let proxy = UpstreamProxy::new(Remap(origin))?.with_origin_tls(tls);
-        let (status, _) = get_through_upstream(proxy).await?;
-        assert_eq!(status, expected);
+    /// Spawns a TLS origin at `localhost` with a self-signed certificate, answering with the request line.
+    async fn spawn_tls_origin()
+    -> Result<(Authority, CertificateDer<'static>, AbortOnDropHandle<()>)> {
+        let key = rcgen::generate_simple_self_signed(["localhost".to_owned()]).anyerr()?;
+        let cert = key.cert.der().clone();
+        let private_key = PrivatePkcs8KeyDer::from(key.signing_key.serialize_der());
+        let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .anyerr()?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], private_key.into())
+            .anyerr()?;
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("localhost:0").await?;
+        let authority = Authority::new("localhost".to_owned(), listener.local_addr()?.port());
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(mut stream) = acceptor.accept(stream).await else {
+                    continue;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or_default();
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let line = request.lines().next().unwrap_or_default();
+                let length = line.len();
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{line}");
+                stream.write_all(response.as_bytes()).await.ok();
+            }
+        });
+        Ok((authority, cert, AbortOnDropHandle::new(task)))
     }
-    Ok(())
+
+    /// Sends a request for `site.example` through `proxy`, and returns the status and body.
+    async fn get_through_upstream(proxy: UpstreamProxy) -> Result<(StatusCode, Vec<u8>)> {
+        let router = Router::builder(bind_endpoint().await?)
+            .accept(ALPN, proxy)
+            .spawn();
+        let head = "GET http://site.example/tls HTTP/1.1\r\nHost: site.example\r\n\r\n";
+        let (response, body) = send_raw_to_upstream(router.endpoint().id(), head)
+            .timeout(Duration::from_secs(5))
+            .await
+            .anyerr()??;
+        router.shutdown().await.anyerr()?;
+        Ok((response.status, body))
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_tls_origin_with_a_trusted_certificate_receives_the_request() -> Result {
+        let (origin, cert, _origin_task) = spawn_tls_origin().await?;
+        let mut roots = RootCertStore::empty();
+        roots.add(cert).anyerr()?;
+        let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .anyerr()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let proxy = UpstreamProxy::new(Remap(Origin::new(origin).with_tls()))?
+            .with_origin_tls(OriginTls::from(Arc::new(config)));
+        let (status, body) = get_through_upstream(proxy).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"GET /tls HTTP/1.1");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_tls_origin_needs_origin_tls() -> Result {
+        let (origin, _, _origin_task) = spawn_tls_origin().await?;
+        let proxy = UpstreamProxy::new(Remap(Origin::new(origin).with_tls()))?;
+        let (status, _) = get_through_upstream(proxy).await?;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_plain_origin_stays_plain_with_origin_tls() -> Result {
+        let (origin_addr, _origin_task) = spawn_origin_server("plain").await?;
+        let proxy = UpstreamProxy::new(Remap(Origin::from(origin_addr)))?
+            .with_origin_tls(OriginTls::platform()?);
+        let (status, body) = get_through_upstream(proxy).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"plain GET /tls");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_self_signed_loopback_origin_needs_the_danger_option() -> Result {
+        let (origin, _, _origin_task) = spawn_tls_origin().await?;
+        let platform = OriginTls::platform()?;
+        for (tls, expected) in [
+            (platform.clone(), StatusCode::BAD_GATEWAY),
+            (
+                platform.danger_accept_invalid_loopback_certs(),
+                StatusCode::OK,
+            ),
+        ] {
+            let origin = Origin::new(origin.clone()).with_tls();
+            let proxy = UpstreamProxy::new(Remap(origin))?.with_origin_tls(tls);
+            let (status, _) = get_through_upstream(proxy).await?;
+            assert_eq!(status, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_proxy_status_on_tls_failures() -> Result {
+        let (tls_origin, _, _tls_task) = spawn_tls_origin().await?;
+        let (plain_addr, _plain_task) = spawn_origin_server("plain").await?;
+        let platform = OriginTls::platform()?;
+        for (origin, tls, expected) in [
+            (
+                Origin::new(tls_origin.clone()),
+                Some(platform.clone()),
+                "tls_certificate_error",
+            ),
+            (
+                Origin::from(plain_addr),
+                Some(platform),
+                "tls_protocol_error",
+            ),
+            (Origin::new(tls_origin), None, "proxy_configuration_error"),
+        ] {
+            let proxy = UpstreamProxy::new(Remap(origin.with_tls()))?;
+            let proxy = match tls {
+                Some(tls) => proxy.with_origin_tls(tls),
+                None => proxy,
+            };
+            let router = Router::builder(bind_endpoint().await?)
+                .accept(ALPN, proxy)
+                .spawn();
+            let head = "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
+            let (response, _) = send_raw_to_upstream(router.endpoint().id(), head).await?;
+            assert_eq!(response.status, StatusCode::BAD_GATEWAY, "{expected}");
+            let status = format!("iroh-proxy-upstream; error={expected}");
+            assert_eq!(proxy_status(&response), Some(status.as_str()));
+            router.shutdown().await.anyerr()?;
+        }
+        Ok(())
+    }
 }
 
 mod origin_server {

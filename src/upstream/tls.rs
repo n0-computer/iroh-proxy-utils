@@ -1,5 +1,8 @@
 use std::{net::IpAddr, sync::Arc};
 
+use hyper::Request;
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::{Client, ResponseFuture, connect::HttpConnector};
 use n0_error::{Result, StdResultExt};
 use rustls::{
     ClientConfig, DigitallySignedStruct, SignatureScheme,
@@ -8,6 +11,8 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 use rustls_platform_verifier::BuilderVerifierExt;
+
+use super::{RequestBody, pooled_client, tcp_connector};
 
 /// TLS settings for connections to origins marked with [`Origin::with_tls`].
 ///
@@ -28,8 +33,8 @@ use rustls_platform_verifier::BuilderVerifierExt;
 /// [`Origin::with_tls`]: crate::upstream::Origin::with_tls
 #[derive(Debug, Clone)]
 pub struct OriginTls {
-    pub(super) config: Arc<ClientConfig>,
-    pub(super) loopback_config: Option<Arc<ClientConfig>>,
+    config: Arc<ClientConfig>,
+    loopback_config: Option<Arc<ClientConfig>>,
 }
 
 impl OriginTls {
@@ -75,8 +80,38 @@ impl From<Arc<ClientConfig>> for OriginTls {
     }
 }
 
+/// The pooled clients for TLS origins.
+#[derive(Debug, Clone)]
+pub(super) struct TlsClients {
+    verified: Client<HttpsConnector<HttpConnector>, RequestBody>,
+    /// The client for origins on loopback, if their certificates are not verified.
+    loopback: Option<Client<HttpsConnector<HttpConnector>, RequestBody>>,
+}
+
+impl TlsClients {
+    /// Returns pooled clients connecting with the settings of `tls`.
+    pub(super) fn new(tls: OriginTls) -> Self {
+        let client = |config| {
+            let mut connector = tcp_connector();
+            connector.enforce_http(false);
+            pooled_client(HttpsConnector::from((connector, config)))
+        };
+        Self {
+            verified: client(tls.config),
+            loopback: tls.loopback_config.map(client),
+        }
+    }
+
+    /// Sends `request` over TLS.
+    pub(super) fn request(&self, request: Request<RequestBody>) -> ResponseFuture {
+        let is_loopback = request.uri().host().is_some_and(is_loopback);
+        let client = self.loopback.as_ref().filter(|_| is_loopback);
+        client.unwrap_or(&self.verified).request(request)
+    }
+}
+
 /// Returns whether `host` is `localhost` or a loopback address.
-pub(super) fn is_loopback(host: &str) -> bool {
+fn is_loopback(host: &str) -> bool {
     let ip = host.trim_start_matches('[').trim_end_matches(']');
     host.eq_ignore_ascii_case("localhost")
         || ip

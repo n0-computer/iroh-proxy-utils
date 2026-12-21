@@ -22,7 +22,9 @@ pub(crate) enum ProxyErrorType {
     HttpResponseTimeout,
     ProxyConfigurationError,
     ProxyInternalError,
+    #[cfg(feature = "origin-tls")]
     TlsCertificateError,
+    #[cfg(feature = "origin-tls")]
     TlsProtocolError,
 }
 
@@ -60,6 +62,7 @@ impl ProxyErrorType {
                 Some(err) => err.get_ref().map(|inner| inner as &(dyn Error + 'static)),
                 None => err.source(),
             });
+        #[cfg(feature = "origin-tls")]
         if let Some(err) = causes
             .clone()
             .find_map(|err| err.downcast_ref::<rustls::Error>())

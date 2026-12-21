@@ -11,6 +11,9 @@ keywords = ["iroh", "proxy", "http", "quic", "p2p"]
 categories = ["network-programming"]
 rust-version = "1.85"
 
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
 bytes = "1.11.0"
 derive_more = { version = "2.1.1", features = ["display"] }
@@ -38,10 +41,11 @@ default = ["downstream", "upstream"]
 ## Forwarding from local clients over iroh, with `DownstreamProxy`.
 downstream = ["dep:hyper", "dep:hyper-util", "dep:iroh-util"]
 ## Forwarding from iroh to origin servers, with `UpstreamProxy`.
-upstream = [
-    "dep:hyper",
+upstream = ["dep:hyper", "dep:hyper-util"]
+## TLS to origins, with `OriginTls`.
+origin-tls = [
+    "upstream",
     "dep:hyper-rustls",
-    "dep:hyper-util",
     "dep:rustls",
     "dep:rustls-platform-verifier",
 ]
