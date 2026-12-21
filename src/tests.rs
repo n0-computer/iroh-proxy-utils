@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{Ipv6Addr, SocketAddr},
     str::FromStr,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -33,8 +33,8 @@ use crate::{
         opts::{RequestHandlerChain, StaticForwardProxy, StaticReverseProxy},
     },
     upstream::{
-        AcceptAll, DenyAll, Origin, OriginResolver, Rejection, Resolution, UpstreamMetrics,
-        UpstreamProxy,
+        AcceptAll, DenyAll, ForwardedHeaders, Origin, OriginResolver, Rejection, Resolution,
+        UpstreamMetrics, UpstreamProxy,
     },
     util::Prebuffered,
 };
@@ -130,9 +130,9 @@ async fn spawn_origin_server_echo_body(
     Ok((tcp_addr, AbortOnDropHandle::new(task)))
 }
 
-/// Spawns an origin answering its first request with `response(addr)`, then keeping the connection for `linger`.
+/// Spawns an origin answering its first request with `response(addr, request)`, then keeping the connection for `linger`.
 async fn spawn_canned_origin(
-    response: impl FnOnce(SocketAddr) -> String + Send + 'static,
+    response: impl FnOnce(SocketAddr, &str) -> String + Send + 'static,
     linger: Duration,
 ) -> Result<(SocketAddr, AbortOnDropHandle<()>)> {
     let listener = TcpListener::bind("localhost:0").await?;
@@ -140,8 +140,9 @@ async fn spawn_canned_origin(
     let task = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut buf = [0u8; 4096];
-        let _n = stream.read(&mut buf).await.unwrap();
-        stream.write_all(response(addr).as_bytes()).await.unwrap();
+        let n = stream.read(&mut buf).await.unwrap();
+        let response = response(addr, &String::from_utf8_lossy(&buf[..n]));
+        stream.write_all(response.as_bytes()).await.unwrap();
         tokio::time::sleep(linger).await;
     });
     Ok((addr, AbortOnDropHandle::new(task)))
@@ -869,23 +870,24 @@ async fn send_raw_to_upstream(
     Ok((response, body))
 }
 
-/// A refused upgrade forwards a body with a length and its mapped `Location`, others get none.
+/// A refused upgrade forwards its body, of any framing, and its mapped `Location`.
 #[tokio::test]
 #[traced_test]
 async fn test_refused_upgrades_forward_their_response() -> Result {
     let site = Authority::new("site.example".to_owned(), 80);
-    for (body, expected_body) in [
-        ("Content-Length: 6\r\n\r\ndenied", "denied"),
+    for (body, linger) in [
+        ("Content-Length: 6\r\n\r\ndenied", Duration::from_secs(10)),
         (
             "Transfer-Encoding: chunked\r\n\r\n6\r\ndenied\r\n0\r\n\r\n",
-            "",
+            Duration::from_secs(10),
         ),
+        ("\r\ndenied", Duration::ZERO),
     ] {
         let (origin_addr, _origin_task) = spawn_canned_origin(
-            move |addr| {
+            move |addr, _| {
                 format!("HTTP/1.1 403 Forbidden\r\nLocation: http://{addr}/login\r\n{body}")
             },
-            Duration::from_secs(10),
+            linger,
         )
         .await?;
         let origin = Origin::new(Authority::from_authority_str(&origin_addr.to_string())?);
@@ -907,7 +909,7 @@ async fn test_refused_upgrades_forward_their_response() -> Result {
                 .headers
                 .contains_key(http::header::TRANSFER_ENCODING)
         );
-        assert_eq!(received, expected_body.as_bytes());
+        assert_eq!(received, b"denied");
         router.shutdown().await.anyerr()?;
     }
     Ok(())
@@ -917,7 +919,7 @@ async fn test_refused_upgrades_forward_their_response() -> Result {
 #[traced_test]
 async fn test_upgrade_skips_interim_responses() -> Result {
     let (origin_addr, _origin_task) = spawn_canned_origin(
-        |_| {
+        |_, _| {
             "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\n\
              HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n"
                 .to_owned()
@@ -942,7 +944,7 @@ async fn test_upgrade_skips_interim_responses() -> Result {
 #[traced_test]
 async fn test_failed_refused_upgrade_body_resets_the_stream() -> Result {
     let (origin_addr, _origin_task) = spawn_canned_origin(
-        |_| "HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\npartial".to_owned(),
+        |_, _| "HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\npartial".to_owned(),
         Duration::ZERO,
     )
     .await?;
@@ -958,6 +960,91 @@ async fn test_failed_refused_upgrade_body_resets_the_stream() -> Result {
         .anyerr()?;
     assert!(result.is_err());
     router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// The request target reaches the origin byte for byte.
+#[tokio::test]
+#[traced_test]
+async fn test_origin_receives_the_exact_request_target() -> Result {
+    let target = "/a/%2e%2e/b/../c/{x}?q='x";
+    let (origin_addr, _origin_task) = spawn_canned_origin(
+        |_, request| {
+            let line = request.lines().next().unwrap_or_default();
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{line}",
+                line.len()
+            )
+        },
+        Duration::from_secs(10),
+    )
+    .await?;
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let head = format!("GET http://{origin_addr}{target} HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n");
+    let (response, received) = send_raw_to_upstream(upstream_id, &head).await?;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(received, format!("GET {target} HTTP/1.1").as_bytes());
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// An `https` target gets 502, because origins are reached over plain HTTP.
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_refuses_https_targets() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let head = "GET https://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
+    let (response, _) = send_raw_to_upstream(upstream_id, head).await?;
+    assert_eq!(response.status, StatusCode::BAD_GATEWAY);
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// A chunked response drops its `Content-Length`, other transfer codings get 502.
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_checks_origin_transfer_codings() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    for (framing, expected) in [
+        (
+            "Transfer-Encoding: chunked\r\nContent-Length: 100\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            StatusCode::OK,
+        ),
+        (
+            "Transfer-Encoding: gzip\r\n\r\nhello",
+            StatusCode::BAD_GATEWAY,
+        ),
+    ] {
+        let (origin_addr, _origin_task) = spawn_canned_origin(
+            move |_, _| format!("HTTP/1.1 200 OK\r\n{framing}"),
+            Duration::ZERO,
+        )
+        .await?;
+        let head = format!("GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n");
+        let (response, body) = send_raw_to_upstream(upstream_id, &head).await?;
+        assert_eq!(response.status, expected, "{framing}");
+        if expected == StatusCode::OK {
+            assert!(!response.headers.contains_key(http::header::CONTENT_LENGTH));
+            assert_eq!(body, b"hello");
+        }
+    }
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// A chunked GET request reaches the origin with its body.
+#[tokio::test]
+#[traced_test]
+async fn test_chunked_get_reaches_the_origin_with_its_body() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
+    let head = format!(
+        "GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\nTransfer-Encoding: chunked\r\n\r\nhello"
+    );
+    let (response, body) = send_raw_to_upstream(upstream_id, &head).await?;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(body, b"origin GET /: hello");
+    upstream_router.shutdown().await.anyerr()?;
     Ok(())
 }
 
@@ -1140,6 +1227,27 @@ async fn test_proxy_status_on_unreachable_origin() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_proxy_status_on_silent_origin() -> Result {
+    let (origin_addr, _origin_task) =
+        spawn_canned_origin(|_, _| String::new(), Duration::from_secs(10)).await?;
+    let proxy =
+        UpstreamProxy::new(AcceptAll)?.with_response_head_timeout(Some(Duration::from_millis(100)));
+    let router = Router::builder(bind_endpoint().await?)
+        .accept(ALPN, proxy)
+        .spawn();
+    let head = format!("GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n");
+    let (response, _) = send_raw_to_upstream(router.endpoint().id(), &head).await?;
+    assert_eq!(response.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        proxy_status(&response),
+        Some("iroh-proxy-upstream; error=http_response_timeout")
+    );
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// An unknown upstream endpoint gets 504 with the downstream's `destination_unavailable`.
 #[tokio::test]
 #[traced_test]
@@ -1182,7 +1290,7 @@ async fn test_no_proxy_status_on_direct_response() -> Result {
 #[traced_test]
 async fn test_no_proxy_status_on_origin_response() -> Result {
     let (origin_addr, _origin_task) = spawn_canned_origin(
-        |_| "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_owned(),
+        |_, _| "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_owned(),
         Duration::from_secs(10),
     )
     .await?;
@@ -1881,7 +1989,7 @@ async fn test_response_hop_by_hop_headers_filtered() -> Result {
         Proxy-Authenticate: Basic\r\n\
         \r\nOK";
     let (origin_addr, _origin_task) =
-        spawn_canned_origin(move |_| response.to_owned(), Duration::ZERO).await?;
+        spawn_canned_origin(move |_, _| response.to_owned(), Duration::ZERO).await?;
 
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
@@ -2095,7 +2203,7 @@ async fn test_send_request_with_boxed_error_body() -> Result {
 async fn test_cut_off_response_body_is_an_error() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_canned_origin(
-        |_| "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial".to_owned(),
+        |_, _| "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial".to_owned(),
         Duration::from_millis(200),
     )
     .await?;
@@ -2115,6 +2223,29 @@ async fn test_cut_off_response_body_is_an_error() -> Result {
             .is_err()
     );
     upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_response_body_timeout_cuts_silent_origins() -> Result {
+    for (timeout, is_cut) in [(None, false), (Some(Duration::from_millis(100)), true)] {
+        let (origin_addr, _origin_task) = spawn_canned_origin(
+            |_, _| "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial".to_owned(),
+            Duration::from_secs(10),
+        )
+        .await?;
+        let proxy = UpstreamProxy::new(AcceptAll)?.with_response_body_timeout(timeout);
+        let router = Router::builder(bind_endpoint().await?)
+            .accept(ALPN, proxy)
+            .spawn();
+        let head = format!("GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n");
+        let read = send_raw_to_upstream(router.endpoint().id(), &head)
+            .timeout(Duration::from_secs(1))
+            .await;
+        assert_eq!(read.is_ok_and(|res| res.is_err()), is_cut, "{timeout:?}");
+        router.shutdown().await.anyerr()?;
+    }
     Ok(())
 }
 
@@ -2327,6 +2458,108 @@ async fn test_rejections_answer_with_their_status() -> Result {
     Ok(())
 }
 
+/// Returns the headers an origin gets for a request with forwarded headers, under `policy`.
+async fn forwarded_headers_at_origin(
+    policy: impl FnOnce(EndpointId) -> ForwardedHeaders,
+    origin: impl FnOnce(Origin) -> Origin,
+) -> Result<(EndpointId, HashMap<String, String>)> {
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task =
+        AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_headers(listener)));
+    let endpoint = bind_endpoint().await?;
+    let downstream_id = endpoint.id();
+    let proxy = DownstreamProxy::new(endpoint, Default::default());
+    let origin = origin(Origin::new(Authority::from_authority_str(
+        &origin_addr.to_string(),
+    )?));
+    let upstream = UpstreamProxy::new(Remap(origin))?.with_forwarded_headers(policy(downstream_id));
+    let router = Router::builder(bind_endpoint().await?)
+        .accept(ALPN, upstream)
+        .spawn();
+    let site = Authority::new("site.example".to_owned(), 80);
+    let destination = EndpointAuthority::new(router.endpoint().id(), site);
+    let request = http::Request::get("/")
+        .header(http::header::HOST, "visitor.example")
+        .header("x-forwarded-for", "127.0.0.1")
+        .header("x-forwarded-proto", "http")
+        .header("x-real-ip", "127.0.0.1")
+        .header("forwarded", "for=127.0.0.1")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .anyerr()?;
+    let response = proxy.send_request(&destination, request).await.anyerr()?;
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .anyerr()?
+        .to_bytes();
+    let headers = String::from_utf8_lossy(&body)
+        .lines()
+        .filter_map(|line| line.split_once(": "))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    router.shutdown().await.anyerr()?;
+    Ok((downstream_id, headers))
+}
+
+fn assert_pseudonym(value: &str, endpoint_id: EndpointId) -> Result {
+    let octets = value.parse::<Ipv6Addr>().anyerr()?.octets();
+    assert_eq!(octets[..8], [1, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(octets[8..], endpoint_id.as_bytes()[..8]);
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_forwarded_headers_are_replaced_by_default() -> Result {
+    let proto = http::HeaderName::from_static("x-forwarded-proto");
+    let https = http::HeaderValue::from_static("https");
+    let (id, headers) = forwarded_headers_at_origin(
+        |_| ForwardedHeaders::default(),
+        |origin| origin.with_header(proto, https),
+    )
+    .await?;
+    assert_pseudonym(&headers["x-forwarded-for"], id)?;
+    assert_eq!(headers["forwarded"], format!("for=\"_{id}\""));
+    assert_eq!(headers["x-forwarded-proto"], "https");
+    assert!(!headers.contains_key("x-forwarded-host"));
+    assert!(!headers.contains_key("x-real-ip"));
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_forwarded_headers_pass_through() -> Result {
+    let (_, headers) =
+        forwarded_headers_at_origin(|_| ForwardedHeaders::PassThrough, |origin| origin).await?;
+    assert_eq!(headers["x-forwarded-for"], "127.0.0.1");
+    assert_eq!(headers["forwarded"], "for=127.0.0.1");
+    assert_eq!(headers["x-forwarded-proto"], "http");
+    assert_eq!(headers["x-forwarded-host"], "visitor.example");
+    assert_eq!(headers["x-real-ip"], "127.0.0.1");
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_trusted_endpoints_keep_forwarded_headers() -> Result {
+    let (id, headers) =
+        forwarded_headers_at_origin(|id| ForwardedHeaders::Trust([id].into()), |origin| origin)
+            .await?;
+    let (client, peer) = headers["x-forwarded-for"]
+        .split_once(", ")
+        .expect("pseudonym appended");
+    assert_eq!(client, "127.0.0.1");
+    assert_pseudonym(peer, id)?;
+    assert_eq!(
+        headers["forwarded"],
+        format!("for=127.0.0.1, for=\"_{id}\"")
+    );
+    assert_eq!(headers["x-forwarded-proto"], "http");
+    assert_eq!(headers["x-forwarded-host"], "visitor.example");
+    assert_eq!(headers["x-real-ip"], "127.0.0.1");
+    Ok(())
+}
+
 /// The default port stays out of the rewritten target and `Host`.
 #[test]
 fn test_absolute_authority_omits_default_port() -> Result {
@@ -2410,6 +2643,28 @@ mod origin_server {
                 let handler = |req: Request<hyper::body::Incoming>| async move {
                     let host = req.headers()[http::header::HOST].as_bytes().to_vec();
                     Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(host))))
+                };
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service_fn(handler))
+                    .await;
+            });
+        }
+    }
+
+    /// Returns the request's headers as `name: value` lines.
+    pub(super) async fn run_echo_headers(listener: TcpListener) {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::task::spawn(async move {
+                let handler = |req: Request<hyper::body::Incoming>| async move {
+                    let lines: String = req
+                        .headers()
+                        .iter()
+                        .map(|(name, value)| format!("{name}: {}\n", value.to_str().unwrap()))
+                        .collect();
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(lines))))
                 };
                 let _ = http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), service_fn(handler))

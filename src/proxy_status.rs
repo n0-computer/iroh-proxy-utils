@@ -47,13 +47,9 @@ impl ProxyErrorType {
 
     /// Returns the error type of a failed origin request.
     #[cfg(feature = "upstream")]
-    pub(crate) fn from_reqwest_error(err: &reqwest::Error) -> Self {
+    pub(crate) fn from_client_error(err: &hyper_util::client::legacy::Error) -> Self {
         if !err.is_connect() {
             return Self::HttpProtocolError;
-        }
-        // The client only has a connect timeout.
-        if err.is_timeout() {
-            return Self::ConnectionTimeout;
         }
         iter::successors(err.source(), |err| (*err).source())
             .find_map(|err| err.downcast_ref::<io::Error>())
