@@ -21,7 +21,7 @@ use n0_future::{
     stream::{self, StreamExt},
 };
 use tokio::{
-    io::{AsyncWrite, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
 };
 use tokio_util::{future::FutureExt, sync::CancellationToken, task::TaskTracker};
@@ -365,6 +365,7 @@ impl UpstreamProxy {
                     };
                     match Self::handle_upgrade_request(
                         authority,
+                        &requested,
                         request,
                         downstream_recv,
                         downstream_send,
@@ -451,6 +452,7 @@ impl UpstreamProxy {
     /// (path + query only); `authority` is used for the TCP connection.
     async fn handle_upgrade_request(
         authority: Authority,
+        requested: &Authority,
         request: HttpRequest,
         mut downstream_recv: Prebuffered<RecvStream>,
         mut downstream_send: SendStream,
@@ -479,17 +481,41 @@ impl UpstreamProxy {
 
         // Read and forward the response from origin (expect 101 Switching Protocols)
         let mut origin_recv = Prebuffered::new(origin_recv, HEADER_SECTION_MAX_LENGTH);
-        let response = HttpResponse::read(&mut origin_recv)
+        let mut response = HttpResponse::read(&mut origin_recv)
             .timeout(HEAD_TIMEOUT)
             .await
             .std_context("Timed out reading the upgrade response head")??;
         debug!(?response, "upgrade response from origin");
-        response.write(&mut downstream_send, true).await?;
 
         if response.status != StatusCode::SWITCHING_PROTOCOLS {
-            downstream_send.into_inner().finish().anyerr()?;
+            // Only a body with a known length is forwarded, others become empty.
+            let length = match response.headers.contains_key(header::TRANSFER_ENCODING) {
+                true => 0,
+                false => response
+                    .headers
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+                    .unwrap_or(0),
+            };
+            filter_hop_by_hop_headers(&mut response.headers);
+            rewrite_redirect(&mut response.headers, &authority, requested);
+            response
+                .headers
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+            response.write(&mut downstream_send, true).await?;
+            let copied =
+                tokio::io::copy(&mut (&mut origin_recv).take(length), &mut downstream_send)
+                    .await
+                    .anyerr()?;
+            let downstream_send = downstream_send.into_inner();
+            if copied < length {
+                downstream_send.reset(VarInt::from_u32(0)).ok();
+                n0_error::bail_any!("Origin cut off the refused upgrade's body");
+            }
+            downstream_send.finish().anyerr()?;
             return Ok(());
         }
+        response.write(&mut downstream_send, true).await?;
 
         // Pipe bidirectionally after successful upgrade
         let (to_origin, from_origin) = forward_bidi(

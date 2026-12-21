@@ -821,15 +821,69 @@ async fn test_request_head_limits() -> Result {
     Ok(())
 }
 
-/// Writes `head` on a new stream to the upstream proxy and returns the response status.
-async fn send_raw_to_upstream(upstream_id: EndpointId, head: &str) -> Result<StatusCode> {
+/// Writes `head` on a new stream to the upstream proxy and returns the response and its body.
+async fn send_raw_to_upstream(
+    upstream_id: EndpointId,
+    head: &str,
+) -> Result<(HttpResponse, Vec<u8>)> {
     let endpoint = bind_endpoint().await?;
     let connection = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
     let (mut send, recv) = connection.open_bi().await.anyerr()?;
     send.write_all(head.as_bytes()).await.anyerr()?;
     send.finish().anyerr()?;
-    let response = HttpResponse::read(&mut Prebuffered::new(recv, 8192)).await?;
-    Ok(response.status)
+    let mut recv = Prebuffered::new(recv, 8192);
+    let response = HttpResponse::read(&mut recv).await?;
+    let mut body = Vec::new();
+    recv.read_to_end(&mut body).await?;
+    Ok((response, body))
+}
+
+/// A refused upgrade forwards a body with a length and its mapped `Location`, others get none.
+#[tokio::test]
+#[traced_test]
+async fn test_refused_upgrades_forward_their_response() -> Result {
+    let site = Authority::new("site.example".to_owned(), 80);
+    for (body, expected_body) in [
+        ("Content-Length: 6\r\n\r\ndenied", "denied"),
+        (
+            "Transfer-Encoding: chunked\r\n\r\n6\r\ndenied\r\n0\r\n\r\n",
+            "",
+        ),
+    ] {
+        let listener = TcpListener::bind("localhost:0").await?;
+        let origin_addr = listener.local_addr()?;
+        let response =
+            format!("HTTP/1.1 403 Forbidden\r\nLocation: http://{origin_addr}/login\r\n{body}");
+        let _origin_task = AbortOnDropHandle::new(tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _n = stream.read(&mut buf).await.unwrap();
+            stream.write_all(response.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }));
+        let origin = Origin::new(Authority::from_authority_str(&origin_addr.to_string())?);
+        let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
+        let head = format!(
+            "GET http://{site}/ws HTTP/1.1\r\nHost: {site}\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n"
+        );
+        let (response, received) = send_raw_to_upstream(upstream_id, &head)
+            .timeout(Duration::from_secs(5))
+            .await
+            .anyerr()??;
+        assert_eq!(response.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            response.headers.get(http::header::LOCATION).unwrap(),
+            "http://site.example/login"
+        );
+        assert!(
+            !response
+                .headers
+                .contains_key(http::header::TRANSFER_ENCODING)
+        );
+        assert_eq!(received, expected_body.as_bytes());
+        router.shutdown().await.anyerr()?;
+    }
+    Ok(())
 }
 
 /// Ambiguous `Content-Length` framing gets 400, identical duplicates pass.
@@ -855,11 +909,8 @@ async fn test_upstream_checks_content_length() -> Result {
         let head = format!(
             "POST http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n{framing}\r\nhello"
         );
-        assert_eq!(
-            send_raw_to_upstream(upstream_id, &head).await?,
-            expected,
-            "{framing}"
-        );
+        let (response, _) = send_raw_to_upstream(upstream_id, &head).await?;
+        assert_eq!(response.status, expected, "{framing}");
     }
     upstream_router.shutdown().await.anyerr()?;
     Ok(())
