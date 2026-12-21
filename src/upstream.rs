@@ -40,6 +40,12 @@ pub use resolver::*;
 
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Time allowed to open a TCP connection to an origin.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Time allowed for a request head, and for the response head to an upgrade request.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Supported HTTP upgrade protocols. Only these will be forwarded with upgrade support.
 const SUPPORTED_UPGRADE_PROTOCOLS: &[&str] = &["websocket"];
 
@@ -137,6 +143,7 @@ impl UpstreamProxy {
             // Redirects are the client's to follow, so they are passed on.
             http_client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(CONNECT_TIMEOUT)
                 // Proxy settings from the environment would send the traffic
                 // of remote endpoints, cookies included, to that proxy.
                 .no_proxy()
@@ -215,7 +222,11 @@ impl UpstreamProxy {
         metrics: Arc<UpstreamMetrics>,
     ) -> Result<()> {
         let mut downstream_recv = Prebuffered::new(downstream_recv, HEADER_SECTION_MAX_LENGTH);
-        let (request_len, req) = match HttpRequest::peek(&mut downstream_recv).await {
+        let peeked = HttpRequest::peek(&mut downstream_recv)
+            .timeout(HEAD_TIMEOUT)
+            .await
+            .std_context("Timed out reading the request head")?;
+        let (request_len, req) = match peeked {
             Ok(request) => request,
             Err(err) => {
                 let is_too_large = err
@@ -282,7 +293,7 @@ impl UpstreamProxy {
         match req.kind {
             HttpProxyRequestKind::Tunnel { target: authority } => {
                 debug!(%authority, "tunnel request: connecting to origin");
-                match TcpStream::connect(authority.to_string()).await {
+                match connect_origin(&authority).await {
                     Err(err) => {
                         warn!("Failed to connect to origin server: {err:#}");
                         metrics.requests_failed.inc();
@@ -451,7 +462,7 @@ impl UpstreamProxy {
         req_metrics: Arc<TargetMetrics>,
     ) -> Result<()> {
         // Connect to origin
-        let origin = match TcpStream::connect(authority.to_string()).await {
+        let origin = match connect_origin(&authority).await {
             Ok(stream) => stream,
             Err(err) => {
                 warn!("Failed to connect to origin for upgrade: {err:#}");
@@ -473,7 +484,10 @@ impl UpstreamProxy {
 
         // Read and forward the response from origin (expect 101 Switching Protocols)
         let mut origin_recv = Prebuffered::new(origin_recv, HEADER_SECTION_MAX_LENGTH);
-        let response = HttpResponse::read(&mut origin_recv).await?;
+        let response = HttpResponse::read(&mut origin_recv)
+            .timeout(HEAD_TIMEOUT)
+            .await
+            .std_context("Timed out reading the upgrade response head")??;
         debug!(?response, "upgrade response from origin");
         response.write(&mut downstream_send, true).await?;
 
@@ -493,6 +507,14 @@ impl UpstreamProxy {
         debug!(to_origin, from_origin, "upgrade connection finished");
         Ok(())
     }
+}
+
+/// Opens a TCP connection to `authority`, failing after [`CONNECT_TIMEOUT`].
+async fn connect_origin(authority: &Authority) -> io::Result<TcpStream> {
+    TcpStream::connect(authority.to_string())
+        .timeout(CONNECT_TIMEOUT)
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
 }
 
 /// Writes an in-memory HTTP response to the downstream stream.
