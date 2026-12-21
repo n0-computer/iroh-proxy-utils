@@ -608,29 +608,14 @@ async fn connect_origin(authority: &Authority) -> io::Result<TcpStream> {
 /// Writes an in-memory HTTP response to the downstream stream.
 ///
 /// Adds a `content-length` header when the response does not already carry one.
-async fn write_bytes_response(
-    response: http::Response<bytes::Bytes>,
-    send: &mut SendStream,
-) -> Result<()> {
+async fn write_bytes_response(response: Response<Bytes>, send: &mut SendStream) -> Result<()> {
     let (parts, body) = response.into_parts();
-    let mut head = format!(
-        "HTTP/1.1 {} {}\r\n",
-        parts.status.as_u16(),
-        parts.status.canonical_reason().unwrap_or("")
-    );
-    let mut has_content_length = false;
-    for (name, value) in parts.headers.iter() {
-        has_content_length |= name == http::header::CONTENT_LENGTH;
-        head.push_str(name.as_str());
-        head.push_str(": ");
-        head.push_str(value.to_str().unwrap_or_default());
-        head.push_str("\r\n");
-    }
-    if !has_content_length {
-        head.push_str(&format!("content-length: {}\r\n", body.len()));
-    }
-    head.push_str("\r\n");
-    send.write_all(head.as_bytes()).await.anyerr()?;
+    let mut head = HttpResponse::new(parts.status);
+    head.headers = parts.headers;
+    head.headers
+        .entry(header::CONTENT_LENGTH)
+        .or_insert_with(|| HeaderValue::from(body.len()));
+    head.write(send).await.anyerr()?;
     send.write_all(&body).await.anyerr()?;
     Ok(())
 }
