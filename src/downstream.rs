@@ -300,30 +300,20 @@ impl DownstreamProxy {
     pub async fn send_request<B>(
         &self,
         destination: &EndpointAuthority,
-        mut request: Request<B>,
+        request: Request<B>,
     ) -> Result<Response<ResponseBody>, ProxyError>
     where
         B: Body<Data = Bytes> + Send + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        if request.method() == Method::CONNECT {
+        let (mut request, body, upgrade, flags) = split_request(request);
+        if flags.is_connect && !flags.is_h2_extended_connect {
             return Err(Deny::bad_request(anyerr!("CONNECT requests are not supported")).into());
         }
-        let original_version = request.version();
-        let is_h2_extended_connect = convert_h2_extended_connect_to_upgrade(&mut request);
-        let is_upgrade = request.headers().contains_key(header::UPGRADE);
-        let upgrade = is_upgrade.then(|| hyper::upgrade::on(&mut request));
-        let (parts, body) = request.into_parts();
-        let mut request = HttpRequest::from_parts(parts);
         request
             .set_absolute_http_authority(destination.authority.clone())
             .map_err(|err| ProxyError::new(Some(StatusCode::BAD_REQUEST), err))?;
-        let flags = RequestFlags {
-            is_connect: false,
-            is_h2_extended_connect,
-            is_upgrade,
-        };
-        self.count_accepted(original_version, flags);
+        self.count_accepted(flags);
         self.forward_request(destination.endpoint_id, request, body, upgrade, flags)
             .await
     }
@@ -331,24 +321,11 @@ impl DownstreamProxy {
     async fn handle_hyper_request(
         &self,
         src_addr: SrcAddr,
-        mut request: Request<Incoming>,
+        request: Request<Incoming>,
         opts: &HttpProxyOpts,
     ) -> Result<Response<ResponseBody>, ProxyError> {
         debug!(?request, "incoming");
-
-        let original_version = request.version();
-        let is_upgrade = request.headers().contains_key(header::UPGRADE);
-        let is_connect = request.method() == Method::CONNECT;
-        let is_h2_extended_connect = convert_h2_extended_connect_to_upgrade(&mut request);
-        let upgrade = if is_connect || is_upgrade {
-            Some(hyper::upgrade::on(&mut request))
-        } else {
-            None
-        };
-
-        let (parts, body) = request.into_parts();
-        let mut request = HttpRequest::from_parts(parts);
-
+        let (mut request, body, upgrade, flags) = split_request(request);
         let destination = match opts
             .request_handler
             .handle_request(src_addr, &mut request)
@@ -361,19 +338,15 @@ impl DownstreamProxy {
             }
         };
 
-        let flags = RequestFlags {
-            is_connect,
-            is_h2_extended_connect,
-            is_upgrade,
-        };
-        self.count_accepted(original_version, flags);
+        self.count_accepted(flags);
         self.forward_request(destination, request, body, upgrade, flags)
             .await
     }
 
     /// Counts an accepted request in the metrics.
-    fn count_accepted(&self, original_version: Version, flags: RequestFlags) {
+    fn count_accepted(&self, flags: RequestFlags) {
         let RequestFlags {
+            original_version,
             is_connect,
             is_h2_extended_connect,
             is_upgrade,
@@ -417,6 +390,7 @@ impl DownstreamProxy {
             is_connect,
             is_h2_extended_connect,
             is_upgrade,
+            ..
         } = flags;
         let metrics = self.metrics.clone();
 
@@ -501,6 +475,30 @@ impl DownstreamProxy {
 
         Ok(response)
     }
+}
+
+/// Splits `request` into the parts sent upstream, with HTTP/2 extended CONNECT as an upgrade.
+fn split_request<B>(
+    mut request: Request<B>,
+) -> (
+    HttpRequest,
+    B,
+    Option<hyper::upgrade::OnUpgrade>,
+    RequestFlags,
+) {
+    let original_version = request.version();
+    let is_upgrade = request.headers().contains_key(header::UPGRADE);
+    let is_connect = request.method() == Method::CONNECT;
+    let is_h2_extended_connect = convert_h2_extended_connect_to_upgrade(&mut request);
+    let upgrade = (is_connect || is_upgrade).then(|| hyper::upgrade::on(&mut request));
+    let (parts, body) = request.into_parts();
+    let flags = RequestFlags {
+        original_version,
+        is_connect,
+        is_h2_extended_connect,
+        is_upgrade,
+    };
+    (HttpRequest::from_parts(parts), body, upgrade, flags)
 }
 
 fn convert_h2_extended_connect_to_upgrade<B>(request: &mut Request<B>) -> bool {
@@ -665,6 +663,7 @@ pub type ResponseBody = BoxBody<Bytes, io::Error>;
 /// Kind of a request being forwarded, for logs and the upgrade handling.
 #[derive(Debug, Clone, Copy)]
 struct RequestFlags {
+    original_version: Version,
     is_connect: bool,
     is_h2_extended_connect: bool,
     is_upgrade: bool,
