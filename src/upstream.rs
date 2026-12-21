@@ -56,8 +56,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time allowed for a request head.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Time an origin may stay silent while a response is due, as nginx's `proxy_read_timeout`.
-const ORIGIN_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default time an origin may take for a response head once it has the request.
+const RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Supported HTTP upgrade protocols. Only these will be forwarded with upgrade support.
 const SUPPORTED_UPGRADE_PROTOCOLS: &[&str] = &["websocket"];
@@ -94,6 +94,12 @@ type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
 ///   target must use the `http` scheme. Remote endpoints share the pooled
 ///   connections, so origins must not authenticate a connection (NTLM, Negotiate).
 ///
+/// # Timeouts
+///
+/// An origin has 60 s for the response head and no limit between body chunks,
+/// so server-sent events stay open. See [`Self::with_response_head_timeout`]
+/// and [`Self::with_response_body_timeout`].
+///
 /// # Resolution
 ///
 /// All requests pass through an [`OriginResolver`] before processing. Rejected
@@ -118,6 +124,7 @@ pub struct UpstreamProxy {
     tasks: TaskTracker,
     http_client: Client<HttpConnector, RequestBody>,
     metrics: Arc<UpstreamMetrics>,
+    timeouts: ResponseTimeouts,
 }
 
 impl ProtocolHandler for UpstreamProxy {
@@ -165,7 +172,28 @@ impl UpstreamProxy {
                 .pool_timer(TokioTimer::new())
                 .build(connector),
             metrics: Default::default(),
+            timeouts: ResponseTimeouts {
+                head: Some(RESPONSE_HEAD_TIMEOUT),
+                body: None,
+            },
         })
+    }
+
+    /// Sets how long an origin may take for the response head after the request, 60 s by default.
+    ///
+    /// `None` waits forever, as a long poll may need.
+    pub fn with_response_head_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeouts.head = timeout;
+        self
+    }
+
+    /// Sets how long an origin may stay silent between response body chunks, unlimited by default.
+    ///
+    /// The stream to the downstream is reset when the limit passes, as nginx's
+    /// `proxy_read_timeout` does.
+    pub fn with_response_body_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeouts.body = timeout;
+        self
     }
 
     /// Returns the metrics tracker for this upstream proxy.
@@ -201,6 +229,7 @@ impl UpstreamProxy {
             let shutdown = self.shutdown.clone();
             let http_client = self.http_client.clone();
             let metrics = self.metrics.clone();
+            let timeouts = self.timeouts;
             self.tasks.spawn(
                 // We don't actually shutdown the stream task. If it didn't end by the time we stop waiting at shutdown,
                 // the connection will be closed, which causes the task to finish.
@@ -212,6 +241,7 @@ impl UpstreamProxy {
                         recv,
                         http_client,
                         metrics,
+                        timeouts,
                     )
                     .await
                     {
@@ -235,6 +265,7 @@ impl UpstreamProxy {
         downstream_recv: RecvStream,
         http_client: Client<HttpConnector, RequestBody>,
         metrics: Arc<UpstreamMetrics>,
+        timeouts: ResponseTimeouts,
     ) -> Result<()> {
         let mut downstream_recv = Prebuffered::new(downstream_recv, HEADER_SECTION_MAX_LENGTH);
         let peeked = HttpRequest::peek(&mut downstream_recv)
@@ -409,13 +440,16 @@ impl UpstreamProxy {
 
                 let silence = async {
                     is_sent.await.ok();
-                    tokio::time::sleep(ORIGIN_READ_TIMEOUT).await;
+                    match timeouts.head {
+                        Some(timeout) => tokio::time::sleep(timeout).await,
+                        None => std::future::pending().await,
+                    }
                 };
                 let response = tokio::select! {
                     response = http_client.request(request) => response.anyerr(),
                     () = silence => Err(anyerr!("Timed out waiting for the origin's response head")),
                 };
-                let response = match response {
+                let mut response = match response {
                     Ok(response) => response,
                     Err(err) => {
                         error_response_and_finish(downstream_send).await?;
@@ -424,13 +458,17 @@ impl UpstreamProxy {
                         return Err(err);
                     }
                 };
+                rewrite_redirect(
+                    response.headers_mut(),
+                    origin.authority(),
+                    &scheme,
+                    &requested,
+                );
                 let res = forward_response(
                     response,
                     upgrade,
                     &mut downstream_send,
-                    origin.authority(),
-                    &scheme,
-                    &requested,
+                    timeouts.body,
                     &req_metrics,
                 )
                 .await;
@@ -449,6 +487,13 @@ impl UpstreamProxy {
             }
         }
     }
+}
+
+/// Limits on how long an origin may stay silent while a response is due.
+#[derive(Debug, Clone, Copy)]
+struct ResponseTimeouts {
+    head: Option<Duration>,
+    body: Option<Duration>,
 }
 
 /// Opens a TCP connection to `authority`, failing after [`CONNECT_TIMEOUT`].
@@ -496,9 +541,7 @@ async fn forward_response(
     mut response: Response<Incoming>,
     upgrade: Option<(HeaderValue, Prebuffered<RecvStream>)>,
     send: &mut SendStream,
-    origin: &Authority,
-    scheme: &Scheme,
-    requested: &Authority,
+    body_timeout: Option<Duration>,
     req_metrics: &TargetMetrics,
 ) -> Result<()> {
     let on_upgrade = hyper::upgrade::on(&mut response);
@@ -528,7 +571,6 @@ async fn forward_response(
         head.headers.remove(header::CONTENT_LENGTH);
     }
     filter_hop_by_hop_headers(&mut head.headers);
-    rewrite_redirect(&mut head.headers, origin, scheme, requested);
     debug!(?head, "received response from origin");
     let mut tracked = TrackedWrite::new(&mut *send, |d| {
         req_metrics.bytes_from_origin.inc_by(d);
@@ -553,12 +595,18 @@ async fn forward_response(
     head.write(&mut tracked, true).await?;
     let result = async {
         let mut total = 0;
-        while let Some(frame) = body
-            .frame()
-            .timeout(ORIGIN_READ_TIMEOUT)
-            .await
-            .std_context("Timed out reading the origin's response body")?
-        {
+        loop {
+            let frame = match body_timeout {
+                Some(timeout) => body
+                    .frame()
+                    .timeout(timeout)
+                    .await
+                    .std_context("Timed out reading the origin's response body")?,
+                None => body.frame().await,
+            };
+            let Some(frame) = frame else {
+                break;
+            };
             if let Ok(bytes) = frame.anyerr()?.into_data() {
                 total += bytes.len();
                 req_metrics.bytes_from_origin.inc_by(bytes.len() as u64);

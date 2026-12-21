@@ -2085,6 +2085,29 @@ async fn test_cut_off_response_body_is_an_error() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_response_body_timeout_cuts_silent_origins() -> Result {
+    for (timeout, is_cut) in [(None, false), (Some(Duration::from_millis(100)), true)] {
+        let (origin_addr, _origin_task) = spawn_canned_origin(
+            |_, _| "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial".to_owned(),
+            Duration::from_secs(10),
+        )
+        .await?;
+        let proxy = UpstreamProxy::new(AcceptAll)?.with_response_body_timeout(timeout);
+        let router = Router::builder(bind_endpoint().await?)
+            .accept(ALPN, proxy)
+            .spawn();
+        let head = format!("GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n");
+        let read = send_raw_to_upstream(router.endpoint().id(), &head)
+            .timeout(Duration::from_secs(1))
+            .await;
+        assert_eq!(read.is_ok_and(|res| res.is_err()), is_cut, "{timeout:?}");
+        router.shutdown().await.anyerr()?;
+    }
+    Ok(())
+}
+
 /// A request body the client cuts off does not reach the origin as complete.
 #[tokio::test]
 #[traced_test]
