@@ -391,8 +391,7 @@ impl UpstreamProxy {
                 match connect_origin(&authority).await {
                     Err(err) => {
                         warn!("Failed to connect to origin server: {err:#}");
-                        metrics.requests_failed.inc();
-                        req_metrics.requests_failed.inc();
+                        metrics.count_failure(&req_metrics);
                         let error = ProxyErrorType::from_connect_error(&err);
                         error_response_and_finish(downstream_send, error).await?;
                         Ok(())
@@ -412,26 +411,17 @@ impl UpstreamProxy {
                             req_metrics.bytes_from_origin.inc_by(d);
                         });
 
-                        match forward_bidi(
+                        let res = forward_bidi(
                             &mut downstream_recv,
                             &mut downstream_send,
                             &mut origin_recv,
                             &mut origin_send,
                         )
-                        .await
-                        {
-                            Ok((to_origin, from_origin)) => {
-                                metrics.requests_completed.inc();
-                                req_metrics.requests_completed.inc();
-                                debug!(to_origin, from_origin, "finish");
-                                Ok(())
-                            }
-                            Err(err) => {
-                                metrics.requests_failed.inc();
-                                req_metrics.requests_failed.inc();
-                                Err(err)
-                            }
-                        }
+                        .await;
+                        metrics.count_outcome(&req_metrics, &res);
+                        let (to_origin, from_origin) = res?;
+                        debug!(to_origin, from_origin, "finish");
+                        Ok(())
                     }
                 }
             }
@@ -445,8 +435,7 @@ impl UpstreamProxy {
                     let response = HttpResponse::with_reason(StatusCode::BAD_GATEWAY, reason);
                     let error = ProxyErrorType::ProxyConfigurationError;
                     respond_and_finish(&mut downstream_send, response, error).await?;
-                    metrics.requests_failed.inc();
-                    req_metrics.requests_failed.inc();
+                    metrics.count_failure(&req_metrics);
                     return Err(anyerr!("{reason} for {target}"));
                 }
                 let protocol = req
@@ -511,8 +500,7 @@ impl UpstreamProxy {
                         let response = HttpResponse::new(StatusCode::GATEWAY_TIMEOUT);
                         let error = ProxyErrorType::HttpResponseTimeout;
                         respond_and_finish(&mut downstream_send, response, error).await?;
-                        metrics.requests_failed.inc();
-                        req_metrics.requests_failed.inc();
+                        metrics.count_failure(&req_metrics);
                         bail_any!("Timed out waiting for the origin's response head");
                     }
                 };
@@ -521,8 +509,7 @@ impl UpstreamProxy {
                     Err(err) => {
                         let error = ProxyErrorType::from_client_error(&err);
                         error_response_and_finish(downstream_send, error).await?;
-                        metrics.requests_failed.inc();
-                        req_metrics.requests_failed.inc();
+                        metrics.count_failure(&req_metrics);
                         return Err(err).anyerr();
                     }
                 };
@@ -535,18 +522,8 @@ impl UpstreamProxy {
                     &req_metrics,
                 )
                 .await;
-                match res {
-                    Ok(()) => {
-                        metrics.requests_completed.inc();
-                        req_metrics.requests_completed.inc();
-                        Ok(())
-                    }
-                    Err(err) => {
-                        metrics.requests_failed.inc();
-                        req_metrics.requests_failed.inc();
-                        Err(err)
-                    }
-                }
+                metrics.count_outcome(&req_metrics, &res);
+                res
             }
         }
     }
