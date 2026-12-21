@@ -496,14 +496,25 @@ impl DownstreamProxy {
             })?;
             debug!(?response, "read connect response");
 
-            if is_h2_extended_connect && response.status == StatusCode::SWITCHING_PROTOCOLS {
+            let is_ok = match is_h2_extended_connect {
+                true => response.status == StatusCode::SWITCHING_PROTOCOLS,
+                false => {
+                    is_connect && response.status == StatusCode::OK
+                        || is_upgrade && response.status == StatusCode::SWITCHING_PROTOCOLS
+                }
+            };
+            if is_h2_extended_connect && is_ok {
                 response.status = StatusCode::OK;
                 response.headers.remove(header::UPGRADE);
                 response.headers.remove(header::CONNECTION);
+            } else if is_h2_extended_connect && response.status.is_success() {
+                // An extended CONNECT client reads any 2xx as an open tunnel.
+                metrics.requests_failed.inc();
+                return Err(ProxyError::bad_gateway(anyerr!(
+                    "Origin answered the upgrade with {}",
+                    response.status
+                )));
             }
-
-            let is_ok = is_connect && response.status == StatusCode::OK
-                || is_upgrade && response.status == StatusCode::SWITCHING_PROTOCOLS;
 
             if is_ok {
                 spawn(forward_hyper_upgrade(
@@ -612,23 +623,24 @@ fn convert_h2_extended_connect_to_upgrade<B>(request: &mut Request<B>) -> bool {
     }
     // Handle HTTP/2 extended CONNECT (RFC 8441) - convert to upgrade-style request.
     // Extended CONNECT uses :protocol pseudo-header instead of Upgrade header.
-    let extended_connect_protocol = request
+    // A `:protocol` with bytes a header cannot hold keeps the request a plain CONNECT.
+    let protocol = request
         .extensions()
         .get::<hyper::ext::Protocol>()
-        .map(|p| p.as_str().to_string());
-    if let Some(protocol) = extended_connect_protocol {
-        debug!(%protocol, "extended CONNECT request, converting to upgrade request");
-        *request.method_mut() = Method::GET;
-        request
-            .headers_mut()
-            .insert(header::UPGRADE, protocol.parse().unwrap());
-        request
-            .headers_mut()
-            .insert(header::CONNECTION, "upgrade".parse().unwrap());
-        true
-    } else {
-        false
-    }
+        .and_then(|protocol| HeaderValue::from_str(protocol.as_str()).ok());
+    let Some(protocol) = protocol else {
+        return false;
+    };
+    debug!(
+        ?protocol,
+        "extended CONNECT request, converting to upgrade request"
+    );
+    *request.method_mut() = Method::GET;
+    request.headers_mut().insert(header::UPGRADE, protocol);
+    request
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    true
 }
 
 trait SplittableStream: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static {

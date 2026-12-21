@@ -2122,6 +2122,42 @@ async fn test_websocket_h2_forward_connect() -> Result {
 /// WebSocket through HTTP/2 reverse proxy using extended CONNECT (RFC 8441).
 #[tokio::test]
 #[traced_test]
+async fn test_h2_extended_connect_refused_by_origin() -> Result {
+    use bytes::Bytes;
+    use http_body_util::Empty;
+    use hyper::Request;
+    use hyper_util::rt::TokioIo;
+
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
+
+    let stream = TcpStream::connect(proxy_addr).await?;
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .anyerr()?;
+    let _conn_task = AbortOnDropHandle::new(tokio::spawn(conn));
+    let req = Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(format!("http://{proxy_addr}/ws"))
+        .extension(hyper::ext::Protocol::from_static("websocket"))
+        .body(Empty::<Bytes>::new())
+        .anyerr()?;
+    let res = sender.send_request(req).await.anyerr()?;
+    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_websocket_h2_reverse() -> Result {
     use bytes::Bytes;
     use fastwebsockets::{FragmentCollector, Frame, OpCode, handshake};
