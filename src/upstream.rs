@@ -70,7 +70,7 @@ const ALLOWED_CONNECTION_HEADERS: &[HeaderName; 1] = &[header::UPGRADE];
 /// # Resolution
 ///
 /// All requests pass through an [`OriginResolver`] before processing. Rejected
-/// requests receive a 403 Forbidden response.
+/// requests receive the status of their [`Rejection`].
 ///
 /// # Usage
 ///
@@ -232,7 +232,7 @@ impl UpstreamProxy {
                 metrics.requests_denied.inc();
                 req_metrics.requests_denied.inc();
                 debug!(?reason, "request rejected, abort");
-                HttpResponse::new(StatusCode::FORBIDDEN)
+                HttpResponse::new(reason.status())
                     .no_body()
                     .write(&mut downstream_send, true)
                     .await
@@ -251,12 +251,8 @@ impl UpstreamProxy {
                 return Ok(());
             }
             Resolution::Forward(origin) => {
-                req.set_target_authority(origin.clone())?;
-                origin
-            }
-            Resolution::ForwardWithHost { origin, host } => {
-                req.set_target_authority(origin.clone())?;
-                req.headers.insert(header::HOST, host);
+                req.set_target_authority(origin.authority().clone())?;
+                origin.set_host(&mut req.headers).anyerr()?;
                 origin
             }
         };
@@ -389,7 +385,7 @@ impl UpstreamProxy {
                         }
                     };
                     filter_hop_by_hop_headers(response.headers_mut());
-                    map_location(response.headers_mut(), &origin, &requested);
+                    rewrite_redirect(response.headers_mut(), origin.authority(), &requested);
                     debug!(?response, "received response from origin");
                     let res = forward_reqwest_response(
                         response,
@@ -596,7 +592,14 @@ fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
 }
 
 /// Maps a `Location` naming `origin` back to `requested`, as nginx's `proxy_redirect default` does.
-fn map_location(headers: &mut HeaderMap<HeaderValue>, origin: &Authority, requested: &Authority) {
+///
+/// Both `http` and `https` URLs of the origin map to `http` URLs of the
+/// authority the downstream proxy asked for.
+fn rewrite_redirect(
+    headers: &mut HeaderMap<HeaderValue>,
+    origin: &Authority,
+    requested: &Authority,
+) {
     let Some(location) = headers
         .get(header::LOCATION)
         .and_then(|value| value.to_str().ok())
@@ -610,7 +613,8 @@ fn map_location(headers: &mut HeaderMap<HeaderValue>, origin: &Authority, reques
     let Ok(uri) = Uri::from_str(location) else {
         return;
     };
-    let names_origin = uri.scheme() == Some(&Scheme::HTTP)
+    let is_web = uri.scheme() == Some(&Scheme::HTTP) || uri.scheme() == Some(&Scheme::HTTPS);
+    let names_origin = is_web
         && Authority::from_absolute_uri(&uri).is_ok_and(|authority| {
             authority.host.eq_ignore_ascii_case(&origin.host) && authority.port == origin.port
         });

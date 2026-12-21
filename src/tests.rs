@@ -32,7 +32,9 @@ use crate::{
         RequestHandler, SrcAddr,
         opts::{RequestHandlerChain, StaticForwardProxy, StaticReverseProxy},
     },
-    upstream::{AcceptAll, OriginResolver, Rejection, Resolution, UpstreamMetrics, UpstreamProxy},
+    upstream::{
+        AcceptAll, Origin, OriginResolver, Rejection, Resolution, UpstreamMetrics, UpstreamProxy,
+    },
     util::Prebuffered,
 };
 
@@ -283,10 +285,8 @@ impl OriginResolver for AllowEndpoints {
         req: &HttpProxyRequest,
     ) -> Result<Resolution, Rejection> {
         if self.0.contains(&remote_id) {
-            req.kind
-                .authority()
-                .map(Resolution::Forward)
-                .map_err(|_| Rejection::BadRequest)
+            let authority = req.kind.authority().map_err(|_| Rejection::BadRequest)?;
+            Ok(Origin::new(authority).into())
         } else {
             Err(Rejection::Forbidden)
         }
@@ -311,10 +311,8 @@ impl OriginResolver for AllowAuthorities {
         let allowed = self.0.contains(&target);
         debug!(?allowed, ?target, list=?self.0, "AllowAuthorities::resolve");
         if allowed {
-            req.kind
-                .authority()
-                .map(Resolution::Forward)
-                .map_err(|_| Rejection::BadRequest)
+            let authority = req.kind.authority().map_err(|_| Rejection::BadRequest)?;
+            Ok(Origin::new(authority).into())
         } else {
             Err(Rejection::Forbidden)
         }
@@ -322,10 +320,7 @@ impl OriginResolver for AllowAuthorities {
 }
 
 /// Origin resolver that sends every request to one origin.
-struct Remap {
-    origin: Authority,
-    host: Option<http::HeaderValue>,
-}
+struct Remap(Origin);
 
 impl OriginResolver for Remap {
     async fn resolve(
@@ -333,12 +328,20 @@ impl OriginResolver for Remap {
         _remote_id: EndpointId,
         _req: &HttpProxyRequest,
     ) -> Result<Resolution, Rejection> {
-        let origin = self.origin.clone();
-        let resolution = match self.host.clone() {
-            Some(host) => Resolution::ForwardWithHost { origin, host },
-            None => Resolution::Forward(origin),
-        };
-        Ok(resolution)
+        Ok(self.0.clone().into())
+    }
+}
+
+/// Origin resolver that rejects every request as malformed.
+struct RejectAsBadRequest;
+
+impl OriginResolver for RejectAsBadRequest {
+    async fn resolve(
+        &self,
+        _remote_id: EndpointId,
+        _req: &HttpProxyRequest,
+    ) -> Result<Resolution, Rejection> {
+        Err(Rejection::BadRequest)
     }
 }
 
@@ -1808,14 +1811,19 @@ async fn test_remapped_requests_get_the_origin_host() -> Result {
     let origin = Authority::from_authority_str(&origin_addr.to_string())?;
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let site = Authority::new("site.example".to_owned(), 80);
-    for (host, expected) in [
-        (None, origin_addr.to_string()),
-        (Some("public.example"), "public.example".to_owned()),
+    let public = http::HeaderValue::from_static("public.example");
+    for (origin, expected) in [
+        (Origin::new(origin.clone()), origin_addr.to_string()),
+        (
+            Origin::new(origin.clone()).preserve_host(),
+            "site.example".to_owned(),
+        ),
+        (
+            Origin::new(origin).with_host(public),
+            "public.example".to_owned(),
+        ),
     ] {
-        let host = host.map(http::HeaderValue::from_static);
-        let origin = origin.clone();
-        let (router, upstream_id, _) =
-            spawn_upstream_proxy_with_auth(Remap { origin, host }).await?;
+        let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
         let destination = EndpointAuthority::new(upstream_id, site.clone());
         let request = http::Request::get("/")
             .body(http_body_util::Empty::<bytes::Bytes>::new())
@@ -1839,20 +1847,38 @@ async fn test_redirects_to_the_origin_are_mapped_back() -> Result {
     let origin_addr = listener.local_addr()?;
     let _origin_task =
         AbortOnDropHandle::new(tokio::spawn(origin_server::run_redirect_to_host(listener)));
-    let origin = Authority::from_authority_str(&origin_addr.to_string())?;
-    let (router, upstream_id, _) =
-        spawn_upstream_proxy_with_auth(Remap { origin, host: None }).await?;
+    let origin = Origin::new(Authority::from_authority_str(&origin_addr.to_string())?);
+    let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let site = Authority::new("site.example".to_owned(), 80);
     let destination = EndpointAuthority::new(upstream_id, site);
-    let request = http::Request::get("/moved")
+    for path in ["/moved", "/moved/https"] {
+        let request = http::Request::get(path)
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .anyerr()?;
+        let response = proxy.send_request(&destination, request).await.anyerr()?;
+        assert_eq!(
+            response.headers()[http::header::LOCATION],
+            "http://site.example/landed?a#b"
+        );
+    }
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// A rejection reaches the client with the status of its reason.
+#[tokio::test]
+#[traced_test]
+async fn test_rejections_answer_with_their_status() -> Result {
+    let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(RejectAsBadRequest).await?;
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let site = Authority::new("site.example".to_owned(), 80);
+    let destination = EndpointAuthority::new(upstream_id, site);
+    let request = http::Request::get("/")
         .body(http_body_util::Empty::<bytes::Bytes>::new())
         .anyerr()?;
     let response = proxy.send_request(&destination, request).await.anyerr()?;
-    assert_eq!(
-        response.headers()[http::header::LOCATION],
-        "http://site.example/landed?a#b"
-    );
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     router.shutdown().await.anyerr()?;
     Ok(())
 }
@@ -1934,7 +1960,7 @@ mod origin_server {
         }
     }
 
-    /// Redirects every request to `/landed?a#b` on the request's `Host`.
+    /// Redirects every request to `/landed?a#b` on the request's `Host`, by https for `.../https`.
     pub(super) async fn run_redirect_to_host(listener: TcpListener) {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -1943,7 +1969,11 @@ mod origin_server {
             tokio::task::spawn(async move {
                 let handler = |req: Request<hyper::body::Incoming>| async move {
                     let host = req.headers()[http::header::HOST].to_str().unwrap();
-                    let location = format!("http://{host}/landed?a#b");
+                    let scheme = match req.uri().path().ends_with("/https") {
+                        true => "https",
+                        false => "http",
+                    };
+                    let location = format!("{scheme}://{host}/landed?a#b");
                     let mut res = Response::new(Empty::<Bytes>::new());
                     *res.status_mut() = http::StatusCode::FOUND;
                     res.headers_mut().insert(

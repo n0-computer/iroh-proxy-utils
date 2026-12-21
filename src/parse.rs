@@ -474,9 +474,8 @@ impl HttpProxyRequest {
     /// Rewrites the request target to point at `authority`.
     ///
     /// Preserves the method and, for absolute-form targets, the path and query.
-    /// An absolute-form target also gets `authority` as its `Host`. Used by
-    /// resolvers to redirect a forwarded request to a different origin than the
-    /// one named in the request.
+    /// Used by resolvers to redirect a forwarded request to a different origin
+    /// than the one named in the request.
     ///
     /// # Errors
     ///
@@ -485,16 +484,13 @@ impl HttpProxyRequest {
         match &mut self.kind {
             HttpProxyRequestKind::Tunnel { target } => *target = authority,
             HttpProxyRequestKind::Absolute { target, .. } => {
-                let host = authority.to_http_authority();
                 let mut parts = target.clone().into_parts();
-                parts.authority = Some(host.parse().anyerr()?);
+                parts.authority = Some(authority.to_http_authority().parse().anyerr()?);
                 parts.scheme.get_or_insert(Scheme::HTTP);
                 if parts.path_and_query.is_none() {
                     parts.path_and_query = Some(http::uri::PathAndQuery::from_static("/"));
                 }
                 *target = Uri::from_parts(parts).anyerr()?;
-                let host = HeaderValue::from_str(&host).anyerr()?;
-                self.headers.insert(header::HOST, host);
             }
         }
         Ok(())

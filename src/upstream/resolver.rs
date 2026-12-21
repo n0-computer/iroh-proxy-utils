@@ -2,7 +2,7 @@ use std::future::Future;
 
 use bytes::Bytes;
 use dynosaur::dynosaur;
-use http::{HeaderValue, Response};
+use http::{HeaderMap, HeaderValue, Response, StatusCode, header, header::InvalidHeaderValue};
 use iroh::EndpointId;
 use n0_error::StackError;
 
@@ -12,36 +12,114 @@ use crate::{Authority, parse::HttpProxyRequest};
 ///
 /// Returned by [`OriginResolver::resolve`] to decide how the upstream proxy handles a
 /// request once the resolver has accepted it.
+#[derive(Debug)]
+#[non_exhaustive]
 pub enum Resolution {
-    /// Forwards the request to this origin authority.
+    /// Forwards the request to an origin server.
     ///
-    /// The request target is rewritten to `authority`, then handled through the
-    /// normal CONNECT tunnel or absolute-form forwarding paths. Use this to
-    /// route a request to a different origin than the one named in the request.
-    /// The origin receives its own authority as `Host`.
-    Forward(Authority),
-    /// Forwards the request to `origin` like [`Resolution::Forward`], with `host` as its `Host`.
-    ///
-    /// Use this for an origin that serves a name other than its own authority.
-    ForwardWithHost {
-        /// Origin the request goes to.
-        origin: Authority,
-        /// `Host` header the origin receives.
-        host: HeaderValue,
-    },
+    /// The request target is rewritten to the origin's authority, then handled
+    /// through the normal CONNECT tunnel or absolute-form forwarding paths.
+    Forward(Origin),
     /// Serves this response directly, without contacting any origin.
     ///
     /// Use this to answer a proxied request with locally generated content, such
     /// as a static file or a status page. A `content-length` header is added if
-    /// the response does not already carry one.
+    /// the response does not already carry one. Envoy calls this a direct response.
     Respond(Response<Bytes>),
+}
+
+impl From<Origin> for Resolution {
+    fn from(origin: Origin) -> Self {
+        Self::Forward(origin)
+    }
+}
+
+/// The origin server a request is forwarded to, and the `Host` it receives.
+///
+/// A redirect from the origin to its own authority is mapped back to the
+/// authority of the request, as nginx's `proxy_redirect default` does.
+///
+/// # Examples
+///
+/// ```
+/// use http::HeaderValue;
+/// use iroh_proxy_utils::{Authority, upstream::Origin};
+///
+/// let authority = Authority::new("localhost".to_owned(), 3000);
+/// let origin = Origin::new(authority).with_host(HeaderValue::from_static("site.example"));
+/// assert_eq!(origin.authority().port, 3000);
+/// ```
+#[derive(Debug, Clone)]
+pub struct Origin {
+    authority: Authority,
+    host: HostRewrite,
+}
+
+/// The `Host` an origin receives.
+#[derive(Debug, Clone)]
+enum HostRewrite {
+    /// The origin's own authority.
+    Origin,
+    /// The `Host` of the request.
+    Preserve,
+    /// A fixed value.
+    Literal(HeaderValue),
+}
+
+impl Origin {
+    /// Creates the origin at `authority`, with its own authority as `Host`.
+    ///
+    /// This is the default of nginx and Apache, and Envoy's `auto_host_rewrite`.
+    pub fn new(authority: Authority) -> Self {
+        Self {
+            authority,
+            host: HostRewrite::Origin,
+        }
+    }
+
+    /// Keeps the `Host` of the request, the authority the downstream proxy named.
+    ///
+    /// This is Apache's `ProxyPreserveHost On`, and the default of Caddy and Envoy.
+    pub fn preserve_host(mut self) -> Self {
+        self.host = HostRewrite::Preserve;
+        self
+    }
+
+    /// Sends `host` as `Host`, as Envoy's `host_rewrite_literal` does.
+    pub fn with_host(mut self, host: HeaderValue) -> Self {
+        self.host = HostRewrite::Literal(host);
+        self
+    }
+
+    /// Returns the authority of the origin server.
+    pub fn authority(&self) -> &Authority {
+        &self.authority
+    }
+
+    /// Sets the `Host` the origin receives in `headers`.
+    pub(crate) fn set_host(&self, headers: &mut HeaderMap) -> Result<(), InvalidHeaderValue> {
+        let host = match &self.host {
+            HostRewrite::Origin => HeaderValue::try_from(self.authority.to_http_authority())?,
+            HostRewrite::Preserve => return Ok(()),
+            HostRewrite::Literal(host) => host.clone(),
+        };
+        headers.insert(header::HOST, host);
+        Ok(())
+    }
+}
+
+impl From<Authority> for Origin {
+    fn from(authority: Authority) -> Self {
+        Self::new(authority)
+    }
 }
 
 /// Reasons a request was rejected.
 ///
 /// Returned by [`OriginResolver::resolve`] to indicate why a request was rejected.
-/// The upstream proxy responds with 403 Forbidden for all variants.
+/// The upstream proxy answers with [`Rejection::status`].
 #[derive(StackError)]
+#[non_exhaustive]
 pub enum Rejection {
     /// Credentials are malformed or failed validation.
     InvalidCredentials,
@@ -51,6 +129,20 @@ pub enum Rejection {
     Forbidden,
     /// Request is invalid for the authentication scheme.
     BadRequest,
+}
+
+impl Rejection {
+    /// Returns the status the upstream proxy answers with.
+    ///
+    /// `BadRequest` answers 400 Bad Request, and every other reason 403 Forbidden.
+    pub fn status(&self) -> StatusCode {
+        match self {
+            Self::BadRequest => StatusCode::BAD_REQUEST,
+            Self::InvalidCredentials | Self::TokenExpired | Self::Forbidden => {
+                StatusCode::FORBIDDEN
+            }
+        }
+    }
 }
 
 #[dynosaur(pub(crate) DynOriginResolver = dyn(box) OriginResolver)]
@@ -63,8 +155,7 @@ pub trait OriginResolver: Send + Sync {
     /// Resolves how to handle the request from `remote_id`.
     ///
     /// Returns a [`Resolution`] decision (forward to an origin, or respond
-    /// directly) to allow the request, or a [`Rejection`] to reject it with a
-    /// 403 Forbidden response.
+    /// directly) to allow the request, or a [`Rejection`] to reject it.
     fn resolve<'a>(
         &'a self,
         remote_id: EndpointId,
@@ -77,10 +168,10 @@ pub trait OriginResolver: Send + Sync {
 pub struct DenyAll;
 
 impl OriginResolver for DenyAll {
-    async fn resolve<'a>(
-        &'a self,
+    async fn resolve(
+        &self,
         _remote_id: EndpointId,
-        _req: &'a HttpProxyRequest,
+        _req: &HttpProxyRequest,
     ) -> Result<Resolution, Rejection> {
         Err(Rejection::Forbidden)
     }
@@ -88,19 +179,18 @@ impl OriginResolver for DenyAll {
 
 /// An origin resolver that forwards every request to the authority it names.
 ///
+/// This reaches any host the upstream can reach, including its local network.
 /// Suitable for testing or when access control is handled elsewhere.
 #[derive(Debug, Default)]
 pub struct AcceptAll;
 
 impl OriginResolver for AcceptAll {
-    async fn resolve<'a>(
-        &'a self,
+    async fn resolve(
+        &self,
         _remote_id: EndpointId,
-        req: &'a HttpProxyRequest,
+        req: &HttpProxyRequest,
     ) -> Result<Resolution, Rejection> {
-        req.kind
-            .authority()
-            .map(Resolution::Forward)
-            .map_err(|_| Rejection::BadRequest)
+        let authority = req.kind.authority().map_err(|_| Rejection::BadRequest)?;
+        Ok(Origin::new(authority).into())
     }
 }
