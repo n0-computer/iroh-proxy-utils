@@ -12,10 +12,10 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version, header, uri::Scheme};
 use iroh::{
     EndpointId,
-    endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt},
+    endpoint::{Connection, ConnectionError, RecvStream, SendStream},
     protocol::{AcceptError, ProtocolHandler},
 };
-use n0_error::{Result, StackResultExt, StdResultExt, ensure_any};
+use n0_error::{Result, StackResultExt, StdResultExt, anyerr, ensure_any};
 use n0_future::{
     Stream,
     stream::{self, StreamExt},
@@ -30,7 +30,10 @@ use tracing::{Instrument, debug, error_span, instrument, warn};
 use crate::{
     Authority, HttpResponse,
     parse::{HttpProxyRequestKind, HttpRequest},
-    util::{HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedRead, TrackedWrite, forward_bidi},
+    util::{
+        HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedRead, TrackedWrite, finish_or_reset,
+        forward_bidi,
+    },
 };
 
 mod metrics;
@@ -245,7 +248,7 @@ impl UpstreamProxy {
         let mut req = req
             .try_into_proxy_request()
             .context("Received origin-form request but expected proxy request")?;
-        if let Err(err) = check_content_length(&mut req.headers) {
+        if let Err(err) = content_length(&mut req.headers) {
             debug!("bad request framing: {err:#}");
             let response = HttpResponse::new(StatusCode::BAD_REQUEST);
             return respond_and_finish(&mut downstream_send, response).await;
@@ -489,14 +492,10 @@ impl UpstreamProxy {
 
         if response.status != StatusCode::SWITCHING_PROTOCOLS {
             // Only a body with a known length is forwarded, others become empty.
-            let length = match response.headers.contains_key(header::TRANSFER_ENCODING) {
-                true => 0,
-                false => response
-                    .headers
-                    .get(header::CONTENT_LENGTH)
-                    .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
-                    .unwrap_or(0),
-            };
+            let length = content_length(&mut response.headers)
+                .ok()
+                .flatten()
+                .unwrap_or(0);
             filter_hop_by_hop_headers(&mut response.headers);
             rewrite_redirect(&mut response.headers, &authority, requested);
             response
@@ -507,13 +506,11 @@ impl UpstreamProxy {
                 tokio::io::copy(&mut (&mut origin_recv).take(length), &mut downstream_send)
                     .await
                     .anyerr()?;
-            let downstream_send = downstream_send.into_inner();
-            if copied < length {
-                downstream_send.reset(VarInt::from_u32(0)).ok();
-                n0_error::bail_any!("Origin cut off the refused upgrade's body");
-            }
-            downstream_send.finish().anyerr()?;
-            return Ok(());
+            let result = match copied < length {
+                true => Err(anyerr!("Origin cut off the refused upgrade's body")),
+                false => Ok(()),
+            };
+            return finish_or_reset(downstream_send.into_inner(), result);
         }
         response.write(&mut downstream_send, true).await?;
 
@@ -578,23 +575,19 @@ async fn forward_reqwest_response(
     });
     write_response(&response, &mut send).await?;
     let send = send.into_inner();
-    let mut total = 0;
     let mut body = response.bytes_stream();
-    while let Some(bytes) = body.next().await {
-        let bytes = match bytes {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                // A finished stream would deliver the truncated body as complete.
-                send.reset(VarInt::from_u32(0)).ok();
-                return Err(err).anyerr();
-            }
-        };
-        total += bytes.len();
-        req_metrics.bytes_from_origin.inc_by(bytes.len() as u64);
-        send.write_chunk(bytes).await.anyerr()?;
+    let result = async {
+        let mut total = 0;
+        while let Some(bytes) = body.next().await {
+            let bytes = bytes.anyerr()?;
+            total += bytes.len();
+            req_metrics.bytes_from_origin.inc_by(bytes.len() as u64);
+            send.write_chunk(bytes).await.anyerr()?;
+        }
+        Ok(total)
     }
-    send.finish().anyerr()?;
-    Ok(total)
+    .await;
+    finish_or_reset(send, result)
 }
 
 async fn error_response_and_finish(mut send: SendStream) -> Result<(), n0_error::AnyError> {
@@ -614,8 +607,11 @@ async fn respond_and_finish(send: &mut SendStream, response: HttpResponse) -> Re
     Ok(())
 }
 
-/// Collapses `Content-Length` to a single value and refuses ambiguous framing, per RFC 9112 Section 6.3.
-fn check_content_length(headers: &mut HeaderMap<HeaderValue>) -> Result<()> {
+/// Returns the length `Content-Length` gives, collapsed to a single value per RFC 9112 Section 6.3.
+///
+/// Fails on ambiguous framing: conflicting or invalid values, or one next to
+/// `Transfer-Encoding`.
+fn content_length(headers: &mut HeaderMap<HeaderValue>) -> Result<Option<u64>> {
     let mut length = None;
     for value in headers.get_all(header::CONTENT_LENGTH) {
         let value = value.to_str().std_context("Invalid Content-Length")?;
@@ -633,14 +629,14 @@ fn check_content_length(headers: &mut HeaderMap<HeaderValue>) -> Result<()> {
         }
     }
     let Some(length) = length else {
-        return Ok(());
+        return Ok(None);
     };
     ensure_any!(
         !headers.contains_key(header::TRANSFER_ENCODING),
         "Content-Length with Transfer-Encoding"
     );
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
-    Ok(())
+    Ok(Some(length))
 }
 
 async fn write_response(

@@ -153,13 +153,11 @@ impl HttpRequest {
     pub fn parse_with_len(buf: &[u8]) -> Result<Option<(usize, Self)>> {
         let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
         let mut req = httparse::Request::new(&mut headers);
-        match req.parse(buf) {
-            Ok(httparse::Status::Partial) => Ok(None),
-            Ok(httparse::Status::Complete(header_len)) => {
+        match check_parsed(req.parse(buf), "Invalid HTTP request")? {
+            httparse::Status::Partial => Ok(None),
+            httparse::Status::Complete(header_len) => {
                 Self::from_parsed_request(req).map(|req| Some((header_len, req)))
             }
-            Err(httparse::Error::TooManyHeaders) => Err(too_many_headers().into()),
-            Err(err) => Err(err).std_context("Invalid HTTP request"),
         }
     }
 
@@ -595,11 +593,7 @@ impl HttpResponse {
     pub fn parse_with_len(buf: &[u8]) -> Result<Option<(usize, Self)>> {
         let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
         let mut res = httparse::Response::new(&mut headers);
-        let status = match res.parse(buf) {
-            Err(httparse::Error::TooManyHeaders) => return Err(too_many_headers().into()),
-            status => status.std_context("Failed to parse HTTP response")?,
-        };
-        match status {
+        match check_parsed(res.parse(buf), "Failed to parse HTTP response")? {
             httparse::Status::Partial => Ok(None),
             httparse::Status::Complete(header_len) => {
                 let code = res.code.context("Missing response status code")?;
@@ -665,9 +659,17 @@ pub enum SrcAddr {
     Unix(std::os::unix::net::SocketAddr),
 }
 
-fn too_many_headers() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::OutOfMemory,
-        "Header section holds too many headers",
-    )
+/// Adds `context` to an `httparse` error, with too many headers as a head over the limit.
+fn check_parsed(
+    status: Result<httparse::Status<usize>, httparse::Error>,
+    context: &'static str,
+) -> Result<httparse::Status<usize>> {
+    match status {
+        Err(httparse::Error::TooManyHeaders) => Err(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "Header section holds too many headers",
+        )
+        .into()),
+        status => status.std_context(context),
+    }
 }
