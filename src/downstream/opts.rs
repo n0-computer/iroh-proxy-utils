@@ -12,7 +12,7 @@ use iroh_util::connection_pool;
 use n0_error::{AnyError, Result};
 
 use crate::{
-    downstream::{EndpointAuthority, ProxyError, ResponseBody, SrcAddr},
+    downstream::{EndpointAuthority, ProxyError, ResponseBody, SrcAddr, infallible_to_io},
     parse::HttpRequest,
     proxy_status::{DOWNSTREAM_PROXY_NAME, PROXY_STATUS},
 };
@@ -138,13 +138,12 @@ pub trait ErrorResponder: Send + Sync {
 pub(crate) struct DefaultResponseWriter;
 impl ErrorResponder for DefaultResponseWriter {
     async fn error_response(&self, status: StatusCode) -> hyper::Response<ResponseBody> {
-        let body = http_body_util::Empty::new().map_err(|_| unreachable!("infallible"));
-        let mut res = hyper::Response::builder().status(status);
-        res.headers_mut().unwrap().insert(
-            http::header::CONTENT_LENGTH,
-            HeaderValue::from_str("0").unwrap(),
-        );
-        res.body(body.boxed()).unwrap()
+        let body = http_body_util::Empty::new().map_err(infallible_to_io);
+        let mut res = hyper::Response::new(body.boxed());
+        *res.status_mut() = status;
+        res.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        res
     }
 }
 
