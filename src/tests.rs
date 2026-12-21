@@ -2563,6 +2563,56 @@ async fn test_send_request_with_boxed_error_body() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_downstream_filters_hop_by_hop_headers() -> Result {
+    struct EchoHeaders;
+    impl OriginResolver for EchoHeaders {
+        async fn resolve(
+            &self,
+            _remote_id: EndpointId,
+            req: &HttpProxyRequest,
+        ) -> Result<Resolution, Rejection> {
+            let mut names: Vec<_> = req.headers.keys().map(|name| name.as_str()).collect();
+            names.sort();
+            let body = bytes::Bytes::from(names.join(","));
+            Ok(Resolution::Respond(http::Response::new(body)))
+        }
+    }
+    let (upstream_router, upstream_id, _metrics) =
+        spawn_upstream_proxy_with_auth(EchoHeaders).await?;
+    let destination = EndpointAuthority::new(upstream_id, Authority::new("site".to_owned(), 80));
+
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
+    let mut stream = TcpStream::connect(proxy_addr).await?;
+    let request = "GET http://site/ HTTP/1.1\r\nHost: site\r\nConnection: x-hop\r\n\
+                   X-Hop: 1\r\nProxy-Authorization: Basic secret\r\n\r\n";
+    stream.write_all(request.as_bytes()).await?;
+    let (_status, body) = read_http_response(&mut stream).await?;
+    assert_eq!(body, b"forwarded,host,via,x-forwarded-for");
+
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let request = http::Request::get("/")
+        .header(http::header::CONNECTION, "x-hop")
+        .header("x-hop", "1")
+        .header(http::header::PROXY_AUTHORIZATION, "Bearer token")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .anyerr()?;
+    let response = proxy.send_request(&destination, request).await.anyerr()?;
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .anyerr()?
+        .to_bytes();
+    assert_eq!(
+        &body[..],
+        b"forwarded,host,proxy-authorization,x-forwarded-for"
+    );
+
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// A response body the origin cuts off ends in an error at the client.
 #[tokio::test]
 #[traced_test]

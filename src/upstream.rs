@@ -11,7 +11,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header, uri::Scheme};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header, uri::Scheme};
 use http_body_util::{BodyExt, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
     Request, Response,
@@ -42,7 +42,7 @@ use tracing::{Instrument, debug, error_span, instrument, warn};
 
 use crate::{
     Authority, HttpResponse,
-    parse::{HttpProxyRequestKind, HttpRequest},
+    parse::{HttpProxyRequestKind, HttpRequest, filter_hop_by_hop_headers},
     proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
     util::{
         HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedRead, TrackedWrite, finish_or_reset,
@@ -80,21 +80,6 @@ const RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Upgrade protocols the upstream forwards as upgrades.
 const SUPPORTED_UPGRADE_PROTOCOLS: &[&str] = &["websocket"];
-
-/// Hop-by-hop headers that MUST NOT be forwarded by proxies per RFC 9110 Section 7.6.1.
-///
-/// `Keep-Alive` and `Proxy-Connection` are the legacy ones RFC 9110 names.
-const HOP_BY_HOP_HEADERS: [HeaderName; 9] = [
-    header::CONNECTION,
-    HeaderName::from_static("keep-alive"),
-    HeaderName::from_static("proxy-connection"),
-    header::PROXY_AUTHENTICATE,
-    header::PROXY_AUTHORIZATION,
-    header::TE,
-    header::TRAILER,
-    header::TRANSFER_ENCODING,
-    header::UPGRADE,
-];
 
 /// Body of the requests sent to origins.
 type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
@@ -942,20 +927,6 @@ fn content_length(headers: &mut HeaderMap<HeaderValue>) -> Result<Option<u64>> {
     );
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
     Ok(Some(length))
-}
-
-/// Removes the hop-by-hop headers and those `Connection` lists, per RFC 9110 Section 7.6.1.
-fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
-    let listed: Vec<HeaderName> = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|s| s.split(','))
-        .filter_map(|name| name.trim().parse::<HeaderName>().ok())
-        .collect();
-    for name in HOP_BY_HOP_HEADERS.iter().chain(&listed) {
-        headers.remove(name);
-    }
 }
 
 /// Converts a [`Prebuffered`] recv stream into a stream of [`Bytes`].

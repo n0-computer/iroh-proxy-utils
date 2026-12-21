@@ -42,7 +42,7 @@ pub use self::opts::{
 pub use crate::parse::SrcAddr;
 use crate::{
     ALPN, Authority, inc_by_delta,
-    parse::{HttpRequest, HttpResponse, X_FORWARDED_HOST},
+    parse::{HttpRequest, HttpResponse, X_FORWARDED_HOST, filter_hop_by_hop_headers},
     proxy_status::{PROXY_STATUS, ProxyErrorType},
     traits::Prebufferable,
     util::{
@@ -330,7 +330,8 @@ impl DownstreamProxy {
     /// `X-Forwarded-Host` gets the original `Host`, or the URI authority if
     /// there is no `Host`. [`Self::with_forwarded_host`] turns this off. The
     /// caller filters the client's other forwarded headers, and no
-    /// `X-Forwarded-For` or `Via` is added.
+    /// `X-Forwarded-For` or `Via` is added. A `Proxy-Authorization` goes to
+    /// the upstream, and other hop-by-hop headers are removed.
     ///
     /// A WebSocket handshake, an HTTP/2 extended CONNECT or another upgrade is
     /// joined with the upstream once the upstream accepts it. The join needs
@@ -398,6 +399,8 @@ impl DownstreamProxy {
                 return Err(ProxyError::from(deny));
             }
         };
+        // A client sends `Proxy-Authorization` for this proxy, so it stays here.
+        request.headers.remove(header::PROXY_AUTHORIZATION);
 
         self.count_accepted(flags);
         let mut response = self
@@ -465,6 +468,7 @@ impl DownstreamProxy {
         if original_version == Version::HTTP_2 {
             join_cookies(&mut request.headers);
         }
+        filter_request_headers(&mut request.headers, upgrade.is_some());
         // Now we shouldn't mutate the request anymore.
         let request = request;
 
@@ -600,6 +604,24 @@ fn mark_body_framing(headers: &mut HeaderMap, body: &impl Body) {
                 HeaderValue::from_static("chunked"),
             );
         }
+    }
+}
+
+/// Removes the hop-by-hop headers except `Proxy-Authorization`, and `Upgrade` unless `is_upgrade`.
+fn filter_request_headers(headers: &mut http::HeaderMap, is_upgrade: bool) {
+    // Transfer-Encoding overrides Content-Length, and the body ends at FIN upstream.
+    if headers.contains_key(header::TRANSFER_ENCODING) {
+        headers.remove(header::CONTENT_LENGTH);
+    }
+    let protocol = headers.get(header::UPGRADE).cloned().filter(|_| is_upgrade);
+    let proxy_authorization = headers.remove(header::PROXY_AUTHORIZATION);
+    filter_hop_by_hop_headers(headers);
+    if let Some(proxy_authorization) = proxy_authorization {
+        headers.insert(header::PROXY_AUTHORIZATION, proxy_authorization);
+    }
+    if let Some(protocol) = protocol {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        headers.insert(header::UPGRADE, protocol);
     }
 }
 

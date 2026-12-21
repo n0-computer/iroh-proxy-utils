@@ -18,6 +18,22 @@ pub(crate) const X_FORWARDED_HOST: &str = "x-forwarded-host";
 /// Maximum number of headers in a request or response head.
 const MAX_HEADERS: usize = 100;
 
+/// Hop-by-hop headers that MUST NOT be forwarded by proxies per RFC 9110 Section 7.6.1.
+///
+/// `Keep-Alive` and `Proxy-Connection` are the legacy ones RFC 9110 names.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+const HOP_BY_HOP_HEADERS: [http::HeaderName; 9] = [
+    header::CONNECTION,
+    http::HeaderName::from_static("keep-alive"),
+    http::HeaderName::from_static("proxy-connection"),
+    header::PROXY_AUTHENTICATE,
+    header::PROXY_AUTHORIZATION,
+    header::TE,
+    header::TRAILER,
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+];
+
 /// Host and port extracted from HTTP request targets (RFC 9110 Section 7.2).
 ///
 /// Represents the authority component of a URI, containing the host (domain name
@@ -701,6 +717,21 @@ async fn write_header_section(
         writer.write_all(b"\r\n").await?;
     }
     writer.write_all(b"\r\n").await
+}
+
+/// Removes the hop-by-hop headers and those `Connection` lists, per RFC 9110 Section 7.6.1.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
+    let listed: Vec<http::HeaderName> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .filter_map(|name| name.trim().parse::<http::HeaderName>().ok())
+        .collect();
+    for name in HOP_BY_HOP_HEADERS.iter().chain(&listed) {
+        headers.remove(name);
+    }
 }
 
 /// Adds `context` to an `httparse` error, and maps too many headers to `OutOfMemory`.
