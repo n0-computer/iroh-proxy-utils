@@ -29,6 +29,11 @@
 //!
 //! - `downstream` (default): [`downstream::DownstreamProxy`].
 //! - `upstream` (default): [`upstream::UpstreamProxy`], with `reqwest` for origin requests.
+// The links above break when a feature is off.
+#![cfg_attr(
+    not(all(feature = "downstream", feature = "upstream")),
+    allow(rustdoc::broken_intra_doc_links)
+)]
 
 /// Downstream proxying from TCP clients to iroh endpoints.
 #[cfg(feature = "downstream")]
