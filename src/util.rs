@@ -17,7 +17,7 @@ mod prebuffered;
 ///
 /// Requests or responses with header sections exceeding this limit are rejected
 /// to prevent memory exhaustion attacks.
-pub(crate) const HEADER_SECTION_MAX_LENGTH: usize = 8192;
+pub(crate) const HEADER_SECTION_MAX_LENGTH: usize = 16 * 1024;
 
 /// Bidirectionally forward data from a quinn stream and an arbitrary tokio
 /// reader/writer pair.

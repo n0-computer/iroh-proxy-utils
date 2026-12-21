@@ -215,7 +215,23 @@ impl UpstreamProxy {
         metrics: Arc<UpstreamMetrics>,
     ) -> Result<()> {
         let mut downstream_recv = Prebuffered::new(downstream_recv, HEADER_SECTION_MAX_LENGTH);
-        let (request_len, req) = HttpRequest::peek(&mut downstream_recv).await?;
+        let (request_len, req) = match HttpRequest::peek(&mut downstream_recv).await {
+            Ok(request) => request,
+            Err(err) => {
+                let is_too_large = err
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|err| err.kind() == io::ErrorKind::OutOfMemory);
+                if is_too_large {
+                    HttpResponse::new(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
+                        .no_body()
+                        .write(&mut downstream_send, true)
+                        .await
+                        .ok();
+                    downstream_send.finish().anyerr()?;
+                }
+                return Err(err);
+            }
+        };
         downstream_recv.discard(request_len);
 
         debug!(?req, "handle request");

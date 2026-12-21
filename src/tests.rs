@@ -780,6 +780,47 @@ async fn test_invalid_http_request() -> Result {
     Ok(())
 }
 
+/// Sends a GET for `/` on `origin_addr` with `extra` headers and returns the status.
+async fn get_with_headers(
+    proxy_addr: SocketAddr,
+    origin_addr: SocketAddr,
+    extra: &str,
+) -> Result<u16> {
+    let mut stream = TcpStream::connect(proxy_addr).await?;
+    let req = format!(
+        "GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n{extra}Connection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await?;
+    let (status, _) = read_http_response(&mut stream).await?;
+    Ok(status)
+}
+
+/// Request heads up to 90 headers and 12 KiB pass, larger ones get 431.
+#[tokio::test]
+#[traced_test]
+async fn test_request_head_limits() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
+
+    let many: String = (0..90).map(|i| format!("x-h{i}: {i}\r\n")).collect();
+    assert_eq!(get_with_headers(proxy_addr, origin_addr, &many).await?, 200);
+    let large = format!("cookie: {}\r\n", "a".repeat(12 * 1024));
+    assert_eq!(
+        get_with_headers(proxy_addr, origin_addr, &large).await?,
+        200
+    );
+    let too_large = format!("cookie: {}\r\n", "a".repeat(20 * 1024));
+    assert_eq!(
+        get_with_headers(proxy_addr, origin_addr, &too_large).await?,
+        431
+    );
+
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// Origin-form request to forward-only proxy returns 400.
 #[tokio::test]
 #[traced_test]
