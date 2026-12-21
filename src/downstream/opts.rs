@@ -18,9 +18,9 @@ use crate::{
 /// connections alive.
 #[derive(Debug, Clone)]
 pub struct PoolOpts {
-    /// Maximum time to wait when establishing a new connection.
+    /// Maximum time to wait when establishing a new connection, 10 seconds by default.
     pub connect_timeout: Duration,
-    /// How long to keep idle connections open before closing them.
+    /// How long to keep idle connections open before closing them, 30 seconds by default.
     pub idle_timeout: Duration,
 }
 
