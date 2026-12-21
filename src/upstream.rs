@@ -499,7 +499,18 @@ impl UpstreamProxy {
 
         // Read and forward the response from origin (expect 101 Switching Protocols)
         let mut origin_recv = Prebuffered::new(origin_recv, HEADER_SECTION_MAX_LENGTH);
-        let mut response = HttpResponse::read(&mut origin_recv)
+        // Interim responses other than 101 precede the final one (RFC 9110 Section 15.2).
+        let final_head = async {
+            loop {
+                let response = HttpResponse::read(&mut origin_recv).await?;
+                if !response.status.is_informational()
+                    || response.status == StatusCode::SWITCHING_PROTOCOLS
+                {
+                    return Ok::<_, n0_error::AnyError>(response);
+                }
+            }
+        };
+        let mut response = final_head
             .timeout(HEAD_TIMEOUT)
             .await
             .std_context("Timed out reading the upgrade response head")??;
