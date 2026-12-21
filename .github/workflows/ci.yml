@@ -49,3 +49,7 @@ jobs:
         env:
           RUSTDOCFLAGS: --cfg docsrs
         run: cargo doc --locked --workspace --all-features --no-deps --document-private-items
+
+  cargo_deny:
+    name: cargo deny
+    uses: "n0-computer/workflows/.github/workflows/cargo-deny.yaml@v2"
