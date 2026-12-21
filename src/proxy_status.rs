@@ -7,9 +7,6 @@ use http::{HeaderName, HeaderValue, StatusCode};
 
 pub(crate) const PROXY_STATUS: HeaderName = HeaderName::from_static("proxy-status");
 
-/// The proxy's name in `Proxy-Status`, an sf-token per RFC 8941 Section 3.3.4.
-const PROXY_NAME: &str = "iroh-proxy-utils";
-
 /// A failure kind of RFC 9209 Section 2.3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[display(rename_all = "snake_case")]
@@ -63,12 +60,11 @@ impl ProxyErrorType {
             .find_map(|err| err.downcast_ref::<io::Error>())
             .map_or(Self::DestinationUnavailable, Self::from_connect_error)
     }
-}
 
-impl From<ProxyErrorType> for HeaderValue {
-    fn from(error: ProxyErrorType) -> Self {
+    /// Returns the `Proxy-Status` entry for this error at the proxy named `proxy`.
+    pub(crate) fn header_value(self, proxy: &'static str) -> HeaderValue {
         // The name and the error type are sf-tokens, so the entry is a valid value.
-        HeaderValue::try_from(format!("{PROXY_NAME}; error={error}"))
-            .unwrap_or_else(|_| HeaderValue::from_static(PROXY_NAME))
+        HeaderValue::try_from(format!("{proxy}; error={self}"))
+            .unwrap_or_else(|_| HeaderValue::from_static(proxy))
     }
 }

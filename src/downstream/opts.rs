@@ -8,7 +8,7 @@ use iroh_util::connection_pool;
 use n0_error::{AnyError, Result};
 
 use crate::{
-    downstream::{EndpointAuthority, ProxyError, ResponseBody, SrcAddr},
+    downstream::{EndpointAuthority, PROXY_NAME, ProxyError, ResponseBody, SrcAddr},
     parse::HttpRequest,
     proxy_status::PROXY_STATUS,
 };
@@ -100,7 +100,7 @@ impl HttpProxyOpts {
         response
             .headers_mut()
             .entry(PROXY_STATUS)
-            .or_insert_with(|| err.proxy_error_type().into());
+            .or_insert_with(|| err.proxy_error_type().header_value(PROXY_NAME));
         response
     }
 }

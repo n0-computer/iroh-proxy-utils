@@ -54,6 +54,9 @@ pub(crate) mod metrics;
 pub use self::metrics::DownstreamMetrics;
 pub(crate) mod opts;
 
+/// The name of the downstream proxy in `Proxy-Status`, an sf-token per RFC 8941 Section 3.3.4.
+const PROXY_NAME: &str = "iroh-proxy-downstream";
+
 /// Proxy that accepts TCP connections and forwards them over iroh.
 ///
 /// The downstream proxy is the client-facing component that receives incoming

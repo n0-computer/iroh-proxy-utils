@@ -609,7 +609,7 @@ async fn test_http_reverse_dynamic_unknown_subdomain() -> Result {
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         res.headers().get("proxy-status").unwrap(),
-        "iroh-proxy-utils; error=http_request_denied"
+        "iroh-proxy-downstream; error=http_request_denied"
     );
 
     Ok(())
@@ -1098,7 +1098,7 @@ async fn test_proxy_status_on_rejection() -> Result {
     assert_eq!(response.status, StatusCode::FORBIDDEN);
     assert_eq!(
         proxy_status(&response),
-        Some("iroh-proxy-utils; error=http_request_denied")
+        Some("iroh-proxy-upstream; error=http_request_denied")
     );
     router.shutdown().await.anyerr()?;
     Ok(())
@@ -1117,7 +1117,7 @@ async fn test_proxy_status_on_unreachable_origin() -> Result {
         assert_eq!(response.status, StatusCode::BAD_GATEWAY, "{head}");
         assert_eq!(
             proxy_status(&response),
-            Some("iroh-proxy-utils; error=connection_refused"),
+            Some("iroh-proxy-upstream; error=connection_refused"),
             "{head}"
         );
     }

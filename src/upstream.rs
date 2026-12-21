@@ -50,6 +50,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time allowed for a request head, and for the response head to an upgrade request.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The name of the upstream proxy in `Proxy-Status`, an sf-token per RFC 8941 Section 3.3.4.
+const PROXY_NAME: &str = "iroh-proxy-upstream";
+
 /// Supported HTTP upgrade protocols. Only these will be forwarded with upgrade support.
 const SUPPORTED_UPGRADE_PROTOCOLS: &[&str] = &["websocket"];
 
@@ -288,7 +291,7 @@ impl UpstreamProxy {
                 response
                     .headers_mut()
                     .entry(PROXY_STATUS)
-                    .or_insert(ProxyErrorType::ProxyInternalResponse.into());
+                    .or_insert(ProxyErrorType::ProxyInternalResponse.header_value(PROXY_NAME));
                 write_bytes_response(response, &mut downstream_send).await?;
                 downstream_send.finish().anyerr()?;
                 metrics.requests_completed.inc();
@@ -651,7 +654,9 @@ async fn respond_and_finish(
     mut response: HttpResponse,
     error: ProxyErrorType,
 ) -> Result<()> {
-    response.headers.insert(PROXY_STATUS, error.into());
+    response
+        .headers
+        .insert(PROXY_STATUS, error.header_value(PROXY_NAME));
     response
         .no_body()
         .write(send, true)
