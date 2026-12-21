@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use http::StatusCode;
+use http::{StatusCode, Uri};
 use hyper_util::rt::TokioExecutor;
 use iroh::{
     Endpoint, EndpointId,
@@ -25,7 +25,8 @@ use tokio_util::time::FutureExt;
 use tracing::debug;
 
 use crate::{
-    ALPN, Authority, HttpProxyRequest, HttpRequest, HttpResponse, IROH_DESTINATION_HEADER,
+    ALPN, Authority, HttpProxyRequest, HttpProxyRequestKind, HttpRequest, HttpResponse,
+    IROH_DESTINATION_HEADER,
     downstream::{
         Deny, DownstreamMetrics, DownstreamProxy, EndpointAuthority, HttpProxyOpts, ProxyMode,
         RequestHandler, SrcAddr,
@@ -1889,6 +1890,20 @@ fn test_absolute_authority_omits_default_port() -> Result {
         assert_eq!(req.uri.to_string(), target);
         assert_eq!(req.headers[http::header::HOST], host);
     }
+    Ok(())
+}
+
+#[test]
+fn test_target_authority_keeps_the_origin_port() -> Result {
+    let mut req = HttpProxyRequest {
+        kind: HttpProxyRequestKind::Absolute {
+            target: Uri::from_static("https://allowed/path"),
+            method: http::Method::GET,
+        },
+        headers: http::HeaderMap::new(),
+    };
+    req.set_target_authority(Authority::new("10.0.0.5".to_owned(), 80))?;
+    assert_eq!(req.kind.authority()?.port, 80);
     Ok(())
 }
 

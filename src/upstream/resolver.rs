@@ -2,7 +2,9 @@ use std::future::Future;
 
 use bytes::Bytes;
 use dynosaur::dynosaur;
-use http::{HeaderMap, HeaderValue, Response, StatusCode, header, header::InvalidHeaderValue};
+use http::{
+    HeaderMap, HeaderValue, Response, StatusCode, header, header::InvalidHeaderValue, uri::Scheme,
+};
 use iroh::EndpointId;
 use n0_error::StackError;
 
@@ -97,9 +99,13 @@ impl Origin {
     }
 
     /// Sets the `Host` the origin receives in `headers`.
-    pub(crate) fn set_host(&self, headers: &mut HeaderMap) -> Result<(), InvalidHeaderValue> {
+    pub(crate) fn set_host(
+        &self,
+        scheme: &Scheme,
+        headers: &mut HeaderMap,
+    ) -> Result<(), InvalidHeaderValue> {
         let host = match &self.host {
-            HostRewrite::Origin => HeaderValue::try_from(self.authority.to_http_authority())?,
+            HostRewrite::Origin => HeaderValue::try_from(self.authority.to_uri_authority(scheme))?,
             HostRewrite::Preserve => return Ok(()),
             HostRewrite::Literal(host) => host.clone(),
         };

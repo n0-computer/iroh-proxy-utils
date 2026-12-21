@@ -218,6 +218,11 @@ impl UpstreamProxy {
             .context("Received origin-form request but expected proxy request")?;
 
         let requested = req.kind.authority()?;
+        let scheme = match &req.kind {
+            HttpProxyRequestKind::Absolute { target, .. } => target.scheme().cloned(),
+            HttpProxyRequestKind::Tunnel { .. } => None,
+        }
+        .unwrap_or(Scheme::HTTP);
         let req_metrics = metrics.get_or_insert(requested.clone());
         req_metrics.bytes_to_origin.inc_by(request_len as u64);
 
@@ -252,7 +257,7 @@ impl UpstreamProxy {
             }
             Resolution::Forward(origin) => {
                 req.set_target_authority(origin.authority().clone())?;
-                origin.set_host(&mut req.headers).anyerr()?;
+                origin.set_host(&scheme, &mut req.headers).anyerr()?;
                 origin
             }
         };
@@ -385,7 +390,12 @@ impl UpstreamProxy {
                         }
                     };
                     filter_hop_by_hop_headers(response.headers_mut());
-                    rewrite_redirect(response.headers_mut(), origin.authority(), &requested);
+                    rewrite_redirect(
+                        response.headers_mut(),
+                        origin.authority(),
+                        &scheme,
+                        &requested,
+                    );
                     debug!(?response, "received response from origin");
                     let res = forward_reqwest_response(
                         response,
@@ -593,11 +603,12 @@ fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
 
 /// Maps a `Location` naming `origin` back to `requested`, as nginx's `proxy_redirect default` does.
 ///
-/// Both `http` and `https` URLs of the origin map to `http` URLs of the
+/// Both `http` and `https` URLs of the origin map to `scheme` URLs of the
 /// authority the downstream proxy asked for.
 fn rewrite_redirect(
     headers: &mut HeaderMap<HeaderValue>,
     origin: &Authority,
+    scheme: &Scheme,
     requested: &Authority,
 ) {
     let Some(location) = headers
@@ -622,7 +633,10 @@ fn rewrite_redirect(
         return;
     }
     let path = uri.path_and_query().map_or("/", |path| path.as_str());
-    let mapped = format!("http://{}{path}{fragment}", requested.to_http_authority());
+    let mapped = format!(
+        "{scheme}://{}{path}{fragment}",
+        requested.to_uri_authority(scheme)
+    );
     if let Ok(mapped) = HeaderValue::try_from(mapped) {
         headers.insert(header::LOCATION, mapped);
     }

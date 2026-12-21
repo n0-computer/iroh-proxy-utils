@@ -104,11 +104,13 @@ impl Authority {
         Self::from_absolute_uri(&Uri::from_str(s).std_context("Invalid authority string")?)
     }
 
-    /// Returns the authority of an `http` URL, without the default port.
-    pub(crate) fn to_http_authority(&self) -> String {
-        match self.port {
-            80 => self.host.clone(),
-            _ => self.to_string(),
+    /// Returns the authority of a `scheme` URL, without the scheme's default port.
+    pub(crate) fn to_uri_authority(&self, scheme: &Scheme) -> String {
+        let is_default = (*scheme == Scheme::HTTP && self.port == 80)
+            || (*scheme == Scheme::HTTPS && self.port == 443);
+        match is_default {
+            true => self.host.clone(),
+            false => self.to_string(),
         }
     }
 
@@ -370,7 +372,7 @@ impl HttpRequest {
     /// Used by reverse proxies to transform origin-form requests.
     pub fn set_absolute_http_authority(&mut self, authority: Authority) -> Result<&mut Self> {
         let mut parts = self.uri.clone().into_parts();
-        parts.authority = Some(authority.to_http_authority().parse().anyerr()?);
+        parts.authority = Some(authority.to_uri_authority(&Scheme::HTTP).parse().anyerr()?);
         parts.scheme = Some(Scheme::HTTP);
         let uri = Uri::from_parts(parts).anyerr()?;
         self.set_target(uri).anyerr()?;
@@ -489,8 +491,8 @@ impl HttpProxyRequest {
             HttpProxyRequestKind::Tunnel { target } => *target = authority,
             HttpProxyRequestKind::Absolute { target, .. } => {
                 let mut parts = target.clone().into_parts();
-                parts.authority = Some(authority.to_http_authority().parse().anyerr()?);
-                parts.scheme.get_or_insert(Scheme::HTTP);
+                let scheme = parts.scheme.get_or_insert(Scheme::HTTP);
+                parts.authority = Some(authority.to_uri_authority(scheme).parse().anyerr()?);
                 if parts.path_and_query.is_none() {
                     parts.path_and_query = Some(http::uri::PathAndQuery::from_static("/"));
                 }
