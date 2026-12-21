@@ -1652,6 +1652,38 @@ async fn test_upstream_caps_total_streams() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_closes_idle_tunnels() -> Result {
+    let upstream =
+        UpstreamProxy::new(AcceptAll)?.with_tunnel_idle_timeout(Some(Duration::from_millis(100)));
+    let router = Router::builder(bind_endpoint().await?)
+        .accept(ALPN, upstream)
+        .spawn();
+    let (echo_addr, _echo_task) = spawn_echo_server().await?;
+    let destination = EndpointAuthority::new(
+        router.endpoint().id(),
+        Authority::from_authority_str(&echo_addr.to_string())?,
+    );
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+
+    let mut tunnel = proxy.create_tunnel(&destination).await?;
+    tunnel.send.write_all(b"ping").await.anyerr()?;
+    let mut buf = [0u8; 4];
+    tunnel.recv.read_exact(&mut buf).await?;
+    assert_eq!(&buf, b"ping");
+    let read = tunnel
+        .recv
+        .read(&mut buf)
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()?;
+    assert!(matches!(read, Ok(0) | Err(_)));
+
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// Multiple concurrent requests through the same proxy.
 #[tokio::test]
 #[traced_test]

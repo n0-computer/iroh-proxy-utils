@@ -36,8 +36,9 @@ use n0_future::{
     stream::{self, StreamExt},
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    sync::{Semaphore, oneshot},
+    sync::{Notify, Semaphore, oneshot},
 };
 use tokio_util::{future::FutureExt, sync::CancellationToken, task::TaskTracker};
 use tower_service::Service;
@@ -203,6 +204,7 @@ impl UpstreamProxy {
                 head_timeout: Some(RESPONSE_HEAD_TIMEOUT),
                 body_timeout: None,
                 request_body_timeout: None,
+                tunnel_idle_timeout: None,
             },
             metrics: Default::default(),
             forwarded_headers: Default::default(),
@@ -275,6 +277,14 @@ impl UpstreamProxy {
     /// [`AcceptAll`]. Defaults to 512.
     pub fn with_max_total_streams(mut self, count: usize) -> Self {
         self.streams = Arc::new(Semaphore::new(count.min(Semaphore::MAX_PERMITS)));
+        self
+    }
+
+    /// Sets how long tunnels and upgraded connections may stay idle, unlimited by default.
+    ///
+    /// Bytes in either direction count as traffic.
+    pub fn with_tunnel_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.http_client.tunnel_idle_timeout = timeout;
         self
     }
 
@@ -522,7 +532,8 @@ impl UpstreamProxy {
                             req_metrics.bytes_from_origin.inc_by(d);
                         });
 
-                        let res = forward_bidi(
+                        let res = forward_bidi_until_idle(
+                            http_client.tunnel_idle_timeout,
                             &mut downstream_recv,
                             &mut downstream_send,
                             &mut origin_recv,
@@ -667,6 +678,7 @@ impl UpstreamProxy {
                     upgrade,
                     &mut downstream_send,
                     http_client.body_timeout,
+                    http_client.tunnel_idle_timeout,
                     &req_metrics,
                     is_proxy_status_enabled,
                 )
@@ -678,7 +690,7 @@ impl UpstreamProxy {
     }
 }
 
-/// The pooled clients for origins, with the time an origin may stay silent while a response is due.
+/// The pooled clients for origins, with the times an origin may stay silent.
 #[derive(Debug, Clone)]
 struct OriginClient {
     plain: Client<TimedConnector<HttpConnector>, RequestBody>,
@@ -687,6 +699,7 @@ struct OriginClient {
     head_timeout: Option<Duration>,
     body_timeout: Option<Duration>,
     request_body_timeout: Option<Duration>,
+    tunnel_idle_timeout: Option<Duration>,
 }
 
 impl OriginClient {
@@ -775,6 +788,34 @@ where
     }
 }
 
+/// Runs [`forward_bidi`], failing once no bytes moved for `idle_timeout`.
+async fn forward_bidi_until_idle(
+    idle_timeout: Option<Duration>,
+    downstream_recv: &mut (impl AsyncRead + Send + Unpin),
+    downstream_send: &mut (impl AsyncWrite + Send + Unpin),
+    origin_recv: &mut (impl AsyncRead + Send + Unpin),
+    origin_send: &mut (impl AsyncWrite + Send + Unpin),
+) -> Result<(u64, u64)> {
+    let Some(idle_timeout) = idle_timeout else {
+        return forward_bidi(downstream_recv, downstream_send, origin_recv, origin_send).await;
+    };
+    // Bytes in both directions pass the downstream side, so it alone is watched.
+    let activity = Notify::new();
+    let mut downstream_recv = TrackedRead::new(downstream_recv, |_| activity.notify_one());
+    let mut downstream_send = TrackedWrite::new(downstream_send, |_| activity.notify_one());
+    let forward = forward_bidi(
+        &mut downstream_recv,
+        &mut downstream_send,
+        origin_recv,
+        origin_send,
+    );
+    let idle = async { while activity.notified().timeout(idle_timeout).await.is_ok() {} };
+    tokio::select! {
+        res = forward => res,
+        () = idle => Err(anyerr!("No traffic for {idle_timeout:?}, closing")),
+    }
+}
+
 /// Opens a TCP connection to `authority`, failing after [`CONNECT_TIMEOUT`].
 async fn connect_origin(authority: &Authority) -> io::Result<TcpStream> {
     TcpStream::connect(authority.to_string())
@@ -820,6 +861,7 @@ async fn forward_response(
     upgrade: Option<(HeaderValue, Prebuffered<RecvStream>)>,
     send: &mut SendStream,
     body_timeout: Option<Duration>,
+    idle_timeout: Option<Duration>,
     req_metrics: &TargetMetrics,
     is_proxy_status_enabled: bool,
 ) -> Result<()> {
@@ -867,8 +909,14 @@ async fn forward_response(
         let mut recv = TrackedRead::new(recv, |d| {
             req_metrics.bytes_to_origin.inc_by(d);
         });
-        let (to_origin, from_origin) =
-            forward_bidi(&mut recv, &mut tracked, &mut origin_recv, &mut origin_send).await?;
+        let (to_origin, from_origin) = forward_bidi_until_idle(
+            idle_timeout,
+            &mut recv,
+            &mut tracked,
+            &mut origin_recv,
+            &mut origin_send,
+        )
+        .await?;
         debug!(to_origin, from_origin, "upgrade connection finished");
         return Ok(());
     }
