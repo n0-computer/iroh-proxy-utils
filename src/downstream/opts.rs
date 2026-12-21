@@ -332,7 +332,13 @@ impl RequestHandler for RequestHandlerChain {
                 }
             }
         }
-        Err(last_err.expect("err is set"))
+        let err = last_err.unwrap_or_else(|| {
+            Deny::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The handler chain is empty",
+            )
+        });
+        Err(err)
     }
 }
 

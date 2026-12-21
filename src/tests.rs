@@ -812,6 +812,20 @@ async fn test_upstream_auth_authority() -> Result {
 
 #[tokio::test]
 #[traced_test]
+async fn test_empty_handler_chain_answers_500() -> Result {
+    let mode = ProxyMode::Http(HttpProxyOpts::new(RequestHandlerChain::default()));
+    let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
+    let mut stream = TcpStream::connect(proxy_addr).await?;
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await?;
+    let (status, _body) = read_http_response(&mut stream).await?;
+    assert_eq!(status, 500);
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_downstream_forwards_upgrade_request_with_body() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
