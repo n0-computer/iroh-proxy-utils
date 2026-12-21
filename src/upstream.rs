@@ -1,6 +1,5 @@
 use std::{
     io,
-    str::FromStr,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -9,7 +8,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header, uri::Scheme};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header, uri::Scheme};
 use http_body_util::{BodyExt, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
     Request, Response,
@@ -525,12 +524,7 @@ impl UpstreamProxy {
                         return Err(err).anyerr();
                     }
                 };
-                rewrite_redirect(
-                    response.headers_mut(),
-                    origin.authority(),
-                    &scheme,
-                    &requested,
-                );
+                origin.map_locations(response.headers_mut(), &scheme, &requested);
                 let res = forward_response(
                     response,
                     upgrade,
@@ -793,47 +787,6 @@ fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
         .collect();
     for name in HOP_BY_HOP_HEADERS.iter().chain(&listed) {
         headers.remove(name);
-    }
-}
-
-/// Maps a `Location` naming `origin` back to `requested`, as nginx's `proxy_redirect default` does.
-///
-/// Both `http` and `https` URLs of the origin map to `scheme` URLs of the
-/// authority the downstream proxy asked for.
-fn rewrite_redirect(
-    headers: &mut HeaderMap<HeaderValue>,
-    origin: &Authority,
-    scheme: &Scheme,
-    requested: &Authority,
-) {
-    let Some(location) = headers
-        .get(header::LOCATION)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return;
-    };
-    let (location, fragment) = match location.split_once('#') {
-        Some((location, fragment)) => (location, format!("#{fragment}")),
-        None => (location, String::new()),
-    };
-    let Ok(uri) = Uri::from_str(location) else {
-        return;
-    };
-    let is_web = uri.scheme() == Some(&Scheme::HTTP) || uri.scheme() == Some(&Scheme::HTTPS);
-    let names_origin = is_web
-        && Authority::from_absolute_uri(&uri).is_ok_and(|authority| {
-            authority.host.eq_ignore_ascii_case(&origin.host) && authority.port == origin.port
-        });
-    if !names_origin {
-        return;
-    }
-    let path = uri.path_and_query().map_or("/", |path| path.as_str());
-    let mapped = format!(
-        "{scheme}://{}{path}{fragment}",
-        requested.to_uri_authority(scheme)
-    );
-    if let Ok(mapped) = HeaderValue::try_from(mapped) {
-        headers.insert(header::LOCATION, mapped);
     }
 }
 

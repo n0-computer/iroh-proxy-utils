@@ -19,8 +19,10 @@ const CLIENT_HEADERS: [HeaderName; 3] = [
 /// id>"`. Unless headers pass through, only the upstream and trusted endpoints
 /// add addresses in `100::/64`, so origins can trust that range as proxies.
 ///
-/// Headers a resolver sets with [`Origin::with_header`] apply after this policy.
+/// Headers a resolver sets with [`Origin::with_public_url`] and
+/// [`Origin::with_header`] apply after this policy.
 ///
+/// [`Origin::with_public_url`]: crate::upstream::Origin::with_public_url
 /// [`Origin::with_header`]: crate::upstream::Origin::with_header
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]

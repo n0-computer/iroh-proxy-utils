@@ -3,13 +3,17 @@ use std::{future::Future, net::SocketAddr};
 use bytes::Bytes;
 use dynosaur::dynosaur;
 use http::{
-    HeaderMap, HeaderName, HeaderValue, Response, StatusCode, header, header::InvalidHeaderValue,
-    uri::Scheme,
+    HeaderMap, HeaderName, HeaderValue, Response, StatusCode, Uri, header,
+    header::InvalidHeaderValue, uri::Scheme,
 };
 use iroh::EndpointId;
 use n0_error::StackError;
 
 use crate::{Authority, HttpProxyRequestKind, parse::HttpProxyRequest};
+
+const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+
+const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 
 /// Outcome of resolving a proxy request.
 ///
@@ -42,8 +46,10 @@ impl From<Origin> for Resolution {
 
 /// The origin server a request is forwarded to, and the `Host` and headers it receives.
 ///
-/// A redirect from the origin to its own authority is mapped back to the
-/// authority of the request, as nginx's `proxy_redirect default` does.
+/// A `Location` or `Content-Location` naming the origin's authority, over
+/// `http` or `https`, is mapped back to the request's scheme and authority, as
+/// nginx's `proxy_redirect default` does. See [`Self::with_public_url`] and
+/// [`Self::with_relative_redirects`] for other mappings.
 ///
 /// # Examples
 ///
@@ -67,12 +73,27 @@ impl From<Origin> for Resolution {
 /// Some(Origin::from(addr).preserve_host())
 /// # }
 /// ```
+///
+/// An origin served publicly at `https://site.example` gets that URL in
+/// forwarded headers, and its redirects become paths, correct under any name:
+///
+/// ```
+/// use http::uri::Scheme;
+/// use iroh_proxy_utils::{Authority, upstream::Origin};
+///
+/// let public = Authority::new("site.example".to_owned(), 443);
+/// let origin = Origin::new(Authority::new("localhost".to_owned(), 3000))
+///     .with_public_url(Scheme::HTTPS, public)
+///     .with_relative_redirects();
+/// ```
 #[derive(Debug, Clone)]
 pub struct Origin {
     authority: Authority,
     host: HostRewrite,
     headers: HeaderMap,
     is_tls: bool,
+    public_url: Option<(Scheme, Authority)>,
+    has_relative_redirects: bool,
 }
 
 /// The `Host` an origin receives.
@@ -96,6 +117,8 @@ impl Origin {
             host: HostRewrite::Origin,
             headers: HeaderMap::new(),
             is_tls: false,
+            public_url: None,
+            has_relative_redirects: false,
         }
     }
 
@@ -123,10 +146,32 @@ impl Origin {
         self
     }
 
+    /// Declares that clients reach the origin at `scheme://authority`.
+    ///
+    /// Requests carry the URL in `X-Forwarded-Proto` and `X-Forwarded-Host`.
+    /// Redirects naming the origin or the URL map to the URL, including an
+    /// `http` redirect to an `https` URL on default ports.
+    pub fn with_public_url(mut self, scheme: Scheme, authority: Authority) -> Self {
+        self.public_url = Some((scheme, authority));
+        self
+    }
+
+    /// Maps redirects naming the origin, or its [public URL], to their path.
+    ///
+    /// A relative `Location` stays correct under every name the origin is
+    /// reached by (RFC 9110 Section 10.2.2).
+    ///
+    /// [public URL]: Self::with_public_url
+    pub fn with_relative_redirects(mut self) -> Self {
+        self.has_relative_redirects = true;
+        self
+    }
+
     /// Sets `name` to `value` on each request, replacing the request's own.
     ///
-    /// Use it for headers the origin trusts, such as `X-Forwarded-Proto`,
-    /// since [`ForwardedHeaders`] removes those of the remote endpoint.
+    /// Use it for headers the origin trusts, since [`ForwardedHeaders`]
+    /// removes those of the remote endpoint. These apply after the headers of
+    /// the [public URL](Self::with_public_url).
     ///
     /// [`ForwardedHeaders`]: crate::upstream::ForwardedHeaders
     pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
@@ -160,10 +205,81 @@ impl Origin {
         if let Some(host) = host {
             headers.insert(header::HOST, host);
         }
+        if let Some((scheme, authority)) = &self.public_url {
+            let host = HeaderValue::try_from(authority.to_uri_authority(scheme))?;
+            headers.insert(X_FORWARDED_HOST, host);
+            headers.insert(X_FORWARDED_PROTO, HeaderValue::from_str(scheme.as_str())?);
+        }
         for (name, value) in &self.headers {
             headers.insert(name, value.clone());
         }
         Ok(())
+    }
+
+    /// Maps `Location` and `Content-Location` naming the origin in `headers` of its response.
+    ///
+    /// Without a public URL, they map to `scheme` URLs of `requested`.
+    pub(crate) fn map_locations(
+        &self,
+        headers: &mut HeaderMap,
+        scheme: &Scheme,
+        requested: &Authority,
+    ) {
+        for name in [header::LOCATION, header::CONTENT_LOCATION] {
+            let mapped = headers
+                .get(&name)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|location| self.map_location(location, scheme, requested))
+                .and_then(|location| HeaderValue::try_from(location).ok());
+            if let Some(mapped) = mapped {
+                headers.insert(name, mapped);
+            }
+        }
+    }
+
+    /// Returns `location` mapped, or `None` if it does not name the origin.
+    fn map_location(
+        &self,
+        location: &str,
+        scheme: &Scheme,
+        requested: &Authority,
+    ) -> Option<String> {
+        let (location, fragment) = match location.split_once('#') {
+            Some((location, fragment)) => (location, format!("#{fragment}")),
+            None => (location, String::new()),
+        };
+        let uri = Uri::try_from(location).ok()?;
+        let named_scheme = uri
+            .scheme()
+            .filter(|named| **named == Scheme::HTTP || **named == Scheme::HTTPS)?;
+        let named = Authority::from_absolute_uri(&uri).ok()?;
+        let public = self.public_url.as_ref();
+        // Default ports compare equal, so `http://site.example` names `https://site.example`.
+        let names_public = public.is_some_and(|(public_scheme, authority)| {
+            let public = authority.to_uri_authority(public_scheme);
+            named
+                .to_uri_authority(named_scheme)
+                .eq_ignore_ascii_case(&public)
+        });
+        let names_origin = names_public
+            || (named.host.eq_ignore_ascii_case(&self.authority.host)
+                && named.port == self.authority.port);
+        if !names_origin {
+            return None;
+        }
+        let path = match uri.query() {
+            Some(query) => format!("{}?{query}", uri.path()),
+            None => uri.path().to_owned(),
+        };
+        if self.has_relative_redirects {
+            return Some(format!("{path}{fragment}"));
+        }
+        let (scheme, authority) = match public {
+            Some((scheme, authority)) => (scheme, authority),
+            None => (scheme, requested),
+        };
+        let authority = authority.to_uri_authority(scheme);
+        Some(format!("{scheme}://{authority}{path}{fragment}"))
     }
 }
 

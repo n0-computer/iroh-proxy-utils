@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use http::{StatusCode, Uri};
+use http::{StatusCode, Uri, uri::Scheme};
 use hyper_util::rt::TokioExecutor;
 use iroh::{
     Endpoint, EndpointId,
@@ -2535,6 +2535,86 @@ async fn test_redirects_to_the_origin_are_mapped_back() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_redirects_to_the_origin_map_to_the_public_url() -> Result {
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task =
+        AbortOnDropHandle::new(tokio::spawn(origin_server::run_redirect_to_host(listener)));
+    let public = Authority::new("public.example".to_owned(), 443);
+    let origin = Origin::new(Authority::from_authority_str(&origin_addr.to_string())?)
+        .with_public_url(Scheme::HTTPS, public);
+    let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let site = Authority::new("site.example".to_owned(), 80);
+    let destination = EndpointAuthority::new(upstream_id, site);
+    for path in ["/moved", "/moved/https"] {
+        let request = http::Request::get(path)
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .anyerr()?;
+        let response = proxy.send_request(&destination, request).await.anyerr()?;
+        assert_eq!(
+            response.headers()[http::header::LOCATION],
+            "https://public.example/landed?a#b"
+        );
+    }
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[test]
+fn test_locations_map_to_the_public_url_or_its_path() {
+    let origin = Origin::new(Authority::new("localhost".to_owned(), 3000)).with_public_url(
+        Scheme::HTTPS,
+        Authority::new("public.example".to_owned(), 443),
+    );
+    let relative = origin.clone().with_relative_redirects();
+    let requested = Authority::new("site.example".to_owned(), 80);
+    let map = |origin: &Origin, location: &'static str| {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::LOCATION, location.parse().unwrap());
+        headers.insert(http::header::CONTENT_LOCATION, location.parse().unwrap());
+        origin.map_locations(&mut headers, &Scheme::HTTP, &requested);
+        assert_eq!(
+            headers[http::header::LOCATION],
+            headers[http::header::CONTENT_LOCATION]
+        );
+        headers[http::header::LOCATION].to_str().unwrap().to_owned()
+    };
+    for (location, public, path) in [
+        (
+            "http://localhost:3000/a?b#c",
+            "https://public.example/a?b#c",
+            "/a?b#c",
+        ),
+        ("https://LOCALHOST:3000", "https://public.example/", "/"),
+        ("http://public.example/a", "https://public.example/a", "/a"),
+        (
+            "https://public.example:443/a",
+            "https://public.example/a",
+            "/a",
+        ),
+    ] {
+        assert_eq!(map(&origin, location), public, "{location}");
+        assert_eq!(map(&relative, location), path, "{location}");
+    }
+    for location in [
+        "http://localhost:3001/a",
+        "https://public.example:8443/a",
+        "https://other.example/a",
+        "ftp://localhost:3000/a",
+        "/a",
+    ] {
+        assert_eq!(map(&origin, location), location);
+        assert_eq!(map(&relative, location), location);
+    }
+    let private = Origin::new(origin.authority().clone());
+    let location = "https://localhost:3000/a";
+    assert_eq!(map(&private, location), "http://site.example/a");
+    assert_eq!(map(&private.with_relative_redirects(), location), "/a");
+}
+
 /// A rejection reaches the client with the status of its reason.
 #[tokio::test]
 #[traced_test]
@@ -2617,6 +2697,21 @@ async fn test_forwarded_headers_are_replaced_by_default() -> Result {
     assert_eq!(headers["x-forwarded-proto"], "https");
     assert!(!headers.contains_key("x-forwarded-host"));
     assert!(!headers.contains_key("x-real-ip"));
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_public_url_sets_forwarded_host_and_proto() -> Result {
+    let public = Authority::new("public.example".to_owned(), 8443);
+    let (_, headers) = forwarded_headers_at_origin(
+        |_| ForwardedHeaders::PassThrough,
+        |origin| origin.with_public_url(Scheme::HTTPS, public),
+    )
+    .await?;
+    assert_eq!(headers["x-forwarded-host"], "public.example:8443");
+    assert_eq!(headers["x-forwarded-proto"], "https");
+    assert_eq!(headers["x-forwarded-for"], "127.0.0.1");
     Ok(())
 }
 
