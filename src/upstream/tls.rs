@@ -1,0 +1,156 @@
+use std::{net::IpAddr, sync::Arc};
+
+use n0_error::{Result, StdResultExt};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
+use rustls_platform_verifier::BuilderVerifierExt;
+
+/// TLS settings for connections to origins marked with [`Origin::with_tls`].
+///
+/// # Examples
+///
+/// A local dev server with a self-signed certificate:
+///
+/// ```
+/// use iroh_proxy_utils::upstream::{AcceptAll, OriginTls, UpstreamProxy};
+///
+/// # fn main() -> n0_error::Result<()> {
+/// let tls = OriginTls::platform()?.danger_accept_invalid_loopback_certs();
+/// let proxy = UpstreamProxy::new(AcceptAll)?.with_origin_tls(tls);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// [`Origin::with_tls`]: crate::upstream::Origin::with_tls
+#[derive(Debug, Clone)]
+pub struct OriginTls {
+    pub(super) config: Arc<ClientConfig>,
+    pub(super) loopback_config: Option<Arc<ClientConfig>>,
+}
+
+impl OriginTls {
+    /// Returns settings verifying origin certificates with the platform's verifier.
+    ///
+    /// This trusts what the operating system trusts, such as the CA of `mkcert`.
+    /// The crypto provider is the process default if one is installed, else `ring`.
+    pub fn platform() -> Result<Self> {
+        let provider = CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .anyerr()?
+            .with_platform_verifier()
+            .std_context("Failed to load the platform's certificate verifier")?
+            .with_no_client_auth();
+        Ok(Arc::new(config).into())
+    }
+
+    /// Disables certificate verification for origins at `localhost` or a loopback address.
+    ///
+    /// Local dev servers often use self-signed certificates. Origins elsewhere
+    /// are still verified.
+    pub fn danger_accept_invalid_loopback_certs(mut self) -> Self {
+        let mut config = ClientConfig::clone(&self.config);
+        let verifier = AnyCertificate(config.crypto_provider().clone());
+        config
+            .dangerous()
+            .set_certificate_verifier(Arc::new(verifier));
+        self.loopback_config = Some(Arc::new(config));
+        self
+    }
+}
+
+impl From<Arc<ClientConfig>> for OriginTls {
+    /// Uses `config` for every origin, for example to trust a private CA.
+    fn from(config: Arc<ClientConfig>) -> Self {
+        Self {
+            config,
+            loopback_config: None,
+        }
+    }
+}
+
+/// Returns whether `host` is `localhost` or a loopback address.
+pub(super) fn is_loopback(host: &str) -> bool {
+    let ip = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || ip
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
+/// A verifier accepting any certificate, while still checking handshake signatures.
+#[derive(Debug)]
+struct AnyCertificate(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for AnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_loopback;
+
+    #[test]
+    fn test_is_loopback() {
+        for host in [
+            "localhost",
+            "LocalHost",
+            "127.0.0.1",
+            "127.1.2.3",
+            "::1",
+            "[::1]",
+        ] {
+            assert!(is_loopback(host), "{host}");
+        }
+        for host in ["site.example", "localhost.example", "10.0.0.1", "[::2]"] {
+            assert!(!is_loopback(host), "{host}");
+        }
+    }
+}
