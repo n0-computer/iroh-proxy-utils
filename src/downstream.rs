@@ -291,7 +291,8 @@ impl DownstreamProxy {
     /// Sends `request` to `destination` over iroh and returns the upstream's response.
     ///
     /// The request target is rewritten to absolute form for the destination's
-    /// authority, and the original `Host` moves to `X-Forwarded-Host`. A
+    /// authority, and the original `Host` moves to `X-Forwarded-Host`. No
+    /// `X-Forwarded-For` is added, since there is no client address. A
     /// request upgrading its connection, such as a WebSocket handshake, is
     /// joined with the upstream once the upgrade is accepted. CONNECT requests
     /// are refused, see [`Self::create_tunnel`] for tunnels.
@@ -307,10 +308,10 @@ impl DownstreamProxy {
         &self,
         destination: &EndpointAuthority,
         mut request: Request<B>,
-    ) -> Result<Response<HyperBody>, ProxyError>
+    ) -> Result<Response<ResponseBody>, ProxyError>
     where
         B: Body<Data = Bytes> + Send + 'static,
-        B::Error: std::error::Error + Send + Sync + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         if request.method() == Method::CONNECT {
             return Err(Deny::bad_request(anyerr!("CONNECT requests are not supported")).into());
@@ -324,12 +325,12 @@ impl DownstreamProxy {
         request
             .set_absolute_http_authority(destination.authority.clone())
             .map_err(|err| ProxyError::new(Some(StatusCode::BAD_REQUEST), err))?;
-        self.count_accepted(original_version, false, is_h2_extended_connect, is_upgrade);
         let flags = RequestFlags {
             is_connect: false,
             is_h2_extended_connect,
             is_upgrade,
         };
+        self.count_accepted(original_version, flags);
         self.forward_request(destination.endpoint_id, request, body, upgrade, flags)
             .await
     }
@@ -339,7 +340,7 @@ impl DownstreamProxy {
         src_addr: SrcAddr,
         mut request: Request<Incoming>,
         opts: &HttpProxyOpts,
-    ) -> Result<Response<HyperBody>, ProxyError> {
+    ) -> Result<Response<ResponseBody>, ProxyError> {
         debug!(?request, "incoming");
 
         let original_version = request.version();
@@ -367,29 +368,23 @@ impl DownstreamProxy {
             }
         };
 
-        self.count_accepted(
-            original_version,
-            is_connect,
-            is_h2_extended_connect,
-            is_upgrade,
-        );
         let flags = RequestFlags {
             is_connect,
             is_h2_extended_connect,
             is_upgrade,
         };
+        self.count_accepted(original_version, flags);
         self.forward_request(destination, request, body, upgrade, flags)
             .await
     }
 
     /// Counts an accepted request in the metrics.
-    fn count_accepted(
-        &self,
-        original_version: Version,
-        is_connect: bool,
-        is_h2_extended_connect: bool,
-        is_upgrade: bool,
-    ) {
+    fn count_accepted(&self, original_version: Version, flags: RequestFlags) {
+        let RequestFlags {
+            is_connect,
+            is_h2_extended_connect,
+            is_upgrade,
+        } = flags;
         let metrics = &self.metrics;
         metrics.requests_accepted.inc();
         if original_version == Version::HTTP_2 {
@@ -420,10 +415,10 @@ impl DownstreamProxy {
         body: B,
         upgrade: Option<hyper::upgrade::OnUpgrade>,
         flags: RequestFlags,
-    ) -> Result<Response<HyperBody>, ProxyError>
+    ) -> Result<Response<ResponseBody>, ProxyError>
     where
         B: Body<Data = Bytes> + Send + 'static,
-        B::Error: std::error::Error + Send + Sync + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let RequestFlags {
             is_connect,
@@ -594,7 +589,7 @@ pub struct TunnelClientStreams {
 pub struct EndpointAuthority {
     /// Iroh endpoint identifier of the upstream proxy.
     pub endpoint_id: EndpointId,
-    /// Target authority for the CONNECT request (host:port).
+    /// Authority the upstream proxy forwards to (host:port).
     pub authority: Authority,
 }
 
@@ -659,8 +654,8 @@ impl ProxyError {
     }
 }
 
-/// Body of responses returned by [`DownstreamProxy::send_request`].
-pub type HyperBody = BoxBody<Bytes, io::Error>;
+/// Body of the responses the downstream proxy returns, as from [`DownstreamProxy::send_request`].
+pub type ResponseBody = BoxBody<Bytes, io::Error>;
 
 /// Kind of a request being forwarded, for logs and the upgrade handling.
 #[derive(Debug, Clone, Copy)]
@@ -738,7 +733,7 @@ fn response_to_hyper<R>(
     response: HttpResponse,
     body: Option<R>,
     metrics: Arc<DownstreamMetrics>,
-) -> Result<Response<HyperBody>, ProxyError>
+) -> Result<Response<ResponseBody>, ProxyError>
 where
     R: AsyncRead + Send + Sync + Unpin + 'static,
 {
@@ -771,7 +766,7 @@ async fn forward_hyper_body_and_finish<B, F, G: Unpin>(
 ) -> Result<()>
 where
     B: Body<Data = Bytes>,
-    B::Error: std::error::Error + Send + Sync + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     F: Fn(u64) + Unpin + Send + 'static,
 {
     forward_hyper_body(body, &mut send).await?;
@@ -784,11 +779,16 @@ where
 async fn forward_hyper_body<B>(body: B, send: &mut (impl AsyncWrite + Unpin)) -> Result<()>
 where
     B: Body<Data = Bytes>,
-    B::Error: std::error::Error + Send + Sync + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let mut body = std::pin::pin!(body);
-    while let Some(frame) = body.frame().await {
-        let frame = frame.anyerr()?;
+    // A `while let` would keep the frame's error alive across the write, and
+    // the error need not be `Send`.
+    loop {
+        let Some(frame) = body.frame().await else {
+            break;
+        };
+        let frame = frame.map_err(|err| AnyError::from_std_box(err.into()))?;
         // TODO: Add support for trailers.
         if let Ok(data) = frame.into_data() {
             send.write_all(&data).await.anyerr()?;
