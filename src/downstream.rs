@@ -17,7 +17,7 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::{
-    rt::{TokioExecutor, TokioIo},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto,
 };
 use iroh::{
@@ -278,6 +278,8 @@ impl DownstreamProxy {
                     }
                 });
                 let mut builder = auto::Builder::new(TokioExecutor::new());
+                // The timer enables hyper's default 30 s timeout on request heads.
+                builder.http1().timer(TokioTimer::new());
                 builder
                     .http2()
                     .initial_stream_window_size(1 << 20)
