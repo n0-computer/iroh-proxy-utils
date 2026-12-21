@@ -329,22 +329,26 @@ impl HttpRequest {
     ///
     /// Per the de facto standard, this identifies the originating client IP
     /// for requests forwarded through proxies.
-    pub fn set_forwarded_for(&mut self, src_addr: SocketAddr) -> &mut Self {
-        self.headers.append(
-            X_FORWARDED_FOR,
-            HeaderValue::from_str(&src_addr.ip().to_string()).expect("valid header value"),
-        );
-        self
+    pub fn set_forwarded_for(
+        &mut self,
+        src_addr: SocketAddr,
+    ) -> Result<&mut Self, InvalidHeaderValue> {
+        let value = HeaderValue::try_from(src_addr.ip().to_string())?;
+        self.headers.append(X_FORWARDED_FOR, value);
+        Ok(self)
     }
 
     /// Appends an `X-Forwarded-For` header with the client address if the source is a TCP address.
     ///
     /// Does nothing if `src_addr` is [`SrcAddr::Unix`].
-    pub fn set_forwarded_for_if_tcp(&mut self, src_addr: SrcAddr) -> &mut Self {
+    pub fn set_forwarded_for_if_tcp(
+        &mut self,
+        src_addr: SrcAddr,
+    ) -> Result<&mut Self, InvalidHeaderValue> {
         match src_addr {
             SrcAddr::Tcp(addr) => self.set_forwarded_for(addr),
             #[cfg(unix)]
-            SrcAddr::Unix(_) => self,
+            SrcAddr::Unix(_) => Ok(self),
         }
     }
 

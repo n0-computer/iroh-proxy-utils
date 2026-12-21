@@ -195,7 +195,7 @@ impl RequestHandler for StaticForwardProxy {
                 return Err(Deny::bad_request("missing absolute-form request target"));
             }
         }
-        req.set_forwarded_for_if_tcp(src_addr)
+        req.set_forwarded_for_if_tcp(src_addr)?
             .set_via("iroh-proxy")?;
         Ok(self.0)
     }
@@ -232,7 +232,7 @@ impl RequestHandler for StaticReverseProxy {
             ));
         }
         check_local_request(req)?;
-        req.set_forwarded_for_if_tcp(src_addr)
+        req.set_forwarded_for_if_tcp(src_addr)?
             .set_via("iroh-proxy")?
             .set_absolute_http_authority(self.0.authority.clone())
             .map_err(|err| Deny::new(StatusCode::INTERNAL_SERVER_ERROR, err))?;

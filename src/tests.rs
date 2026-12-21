@@ -267,7 +267,7 @@ impl RequestHandler for HeaderResolver {
             .std_context("invalid iroh-destination header")
             .map_err(Deny::bad_request)?;
         let destination = EndpointId::from_str(header_str).map_err(Deny::bad_request);
-        req.set_forwarded_for_if_tcp(src_addr);
+        req.set_forwarded_for_if_tcp(src_addr)?;
         destination
     }
 }
@@ -3424,7 +3424,7 @@ fn test_forwarded_for_omits_the_port() -> Result {
     ] {
         let (parts, ()) = http::Request::get("/").body(()).anyerr()?.into_parts();
         let mut req = HttpRequest::from_parts(parts);
-        req.set_forwarded_for(src_addr.parse().anyerr()?);
+        req.set_forwarded_for(src_addr.parse().anyerr()?).anyerr()?;
         assert_eq!(req.headers["x-forwarded-for"], value);
     }
     Ok(())
