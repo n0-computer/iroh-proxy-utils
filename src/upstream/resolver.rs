@@ -62,7 +62,7 @@ pub struct Origin {
 enum HostRewrite {
     /// The origin's own authority.
     Origin,
-    /// The `Host` of the request.
+    /// The authority of the request target.
     Preserve,
     /// A fixed value.
     Literal(HeaderValue),
@@ -79,7 +79,7 @@ impl Origin {
         }
     }
 
-    /// Keeps the `Host` of the request, the authority the downstream proxy named.
+    /// Sends the authority the downstream proxy named as `Host`.
     ///
     /// This is Apache's `ProxyPreserveHost On`, and the default of Caddy and Envoy.
     pub fn preserve_host(mut self) -> Self {
@@ -106,6 +106,7 @@ impl Origin {
     ) -> Result<(), InvalidHeaderValue> {
         let host = match &self.host {
             HostRewrite::Origin => HeaderValue::try_from(self.authority.to_uri_authority(scheme))?,
+            // The upstream sets `Host` from the request target before resolving.
             HostRewrite::Preserve => return Ok(()),
             HostRewrite::Literal(host) => host.clone(),
         };

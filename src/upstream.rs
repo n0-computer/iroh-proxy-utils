@@ -223,6 +223,9 @@ impl UpstreamProxy {
             HttpProxyRequestKind::Tunnel { .. } => None,
         }
         .unwrap_or(Scheme::HTTP);
+        // A proxy replaces `Host` with the target's authority (RFC 9112 Section 3.2.2).
+        let host = HeaderValue::try_from(requested.to_uri_authority(&scheme)).anyerr()?;
+        req.headers.insert(header::HOST, host);
         let req_metrics = metrics.get_or_insert(requested.clone());
         req_metrics.bytes_to_origin.inc_by(request_len as u64);
 
