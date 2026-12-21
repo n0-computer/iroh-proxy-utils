@@ -129,9 +129,9 @@ async fn spawn_origin_server_echo_body(
     Ok((tcp_addr, AbortOnDropHandle::new(task)))
 }
 
-/// Spawns an origin answering its first request with `response(addr)`, then keeping the connection for `linger`.
+/// Spawns an origin answering its first request with `response(addr, request)`, then keeping the connection for `linger`.
 async fn spawn_canned_origin(
-    response: impl FnOnce(SocketAddr) -> String + Send + 'static,
+    response: impl FnOnce(SocketAddr, &str) -> String + Send + 'static,
     linger: Duration,
 ) -> Result<(SocketAddr, AbortOnDropHandle<()>)> {
     let listener = TcpListener::bind("localhost:0").await?;
@@ -139,8 +139,9 @@ async fn spawn_canned_origin(
     let task = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut buf = [0u8; 4096];
-        let _n = stream.read(&mut buf).await.unwrap();
-        stream.write_all(response(addr).as_bytes()).await.unwrap();
+        let n = stream.read(&mut buf).await.unwrap();
+        let response = response(addr, &String::from_utf8_lossy(&buf[..n]));
+        stream.write_all(response.as_bytes()).await.unwrap();
         tokio::time::sleep(linger).await;
     });
     Ok((addr, AbortOnDropHandle::new(task)))
@@ -862,7 +863,7 @@ async fn test_refused_upgrades_forward_their_response() -> Result {
         ),
     ] {
         let (origin_addr, _origin_task) = spawn_canned_origin(
-            move |addr| {
+            move |addr, _| {
                 format!("HTTP/1.1 403 Forbidden\r\nLocation: http://{addr}/login\r\n{body}")
             },
             Duration::from_secs(10),
@@ -897,7 +898,7 @@ async fn test_refused_upgrades_forward_their_response() -> Result {
 #[traced_test]
 async fn test_upgrade_skips_interim_responses() -> Result {
     let (origin_addr, _origin_task) = spawn_canned_origin(
-        |_| {
+        |_, _| {
             "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\n\
              HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n"
                 .to_owned()
@@ -922,7 +923,7 @@ async fn test_upgrade_skips_interim_responses() -> Result {
 #[traced_test]
 async fn test_failed_refused_upgrade_body_resets_the_stream() -> Result {
     let (origin_addr, _origin_task) = spawn_canned_origin(
-        |_| "HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\npartial".to_owned(),
+        |_, _| "HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\npartial".to_owned(),
         Duration::ZERO,
     )
     .await?;
@@ -938,6 +939,43 @@ async fn test_failed_refused_upgrade_body_resets_the_stream() -> Result {
         .anyerr()?;
     assert!(result.is_err());
     router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// The request target reaches the origin byte for byte.
+#[tokio::test]
+#[traced_test]
+async fn test_origin_receives_the_exact_request_target() -> Result {
+    let target = "/a/%2e%2e/b/../c/{x}?q='x";
+    let (origin_addr, _origin_task) = spawn_canned_origin(
+        |_, request| {
+            let line = request.lines().next().unwrap_or_default();
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{line}",
+                line.len()
+            )
+        },
+        Duration::from_secs(10),
+    )
+    .await?;
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let head = format!("GET http://{origin_addr}{target} HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n");
+    let (response, received) = send_raw_to_upstream(upstream_id, &head).await?;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(received, format!("GET {target} HTTP/1.1").as_bytes());
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// An `https` target gets 502, because origins are reached over plain HTTP.
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_refuses_https_targets() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let head = "GET https://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
+    let (response, _) = send_raw_to_upstream(upstream_id, head).await?;
+    assert_eq!(response.status, StatusCode::BAD_GATEWAY);
+    upstream_router.shutdown().await.anyerr()?;
     Ok(())
 }
 
@@ -1761,7 +1799,7 @@ async fn test_response_hop_by_hop_headers_filtered() -> Result {
         Proxy-Authenticate: Basic\r\n\
         \r\nOK";
     let (origin_addr, _origin_task) =
-        spawn_canned_origin(move |_| response.to_owned(), Duration::ZERO).await?;
+        spawn_canned_origin(move |_, _| response.to_owned(), Duration::ZERO).await?;
 
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
@@ -1975,7 +2013,7 @@ async fn test_send_request_with_boxed_error_body() -> Result {
 async fn test_cut_off_response_body_is_an_error() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_canned_origin(
-        |_| "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial".to_owned(),
+        |_, _| "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial".to_owned(),
         Duration::from_millis(200),
     )
     .await?;

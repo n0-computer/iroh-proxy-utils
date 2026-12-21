@@ -10,6 +10,16 @@ use std::{
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version, header, uri::Scheme};
+use http_body_util::{BodyExt, StreamBody, combinators::UnsyncBoxBody};
+use hyper::{
+    Request, Response,
+    body::{Frame, Incoming},
+    ext::ReasonPhrase,
+};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::{TokioExecutor, TokioTimer},
+};
 use iroh::{
     EndpointId,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
@@ -20,10 +30,7 @@ use n0_future::{
     Stream,
     stream::{self, StreamExt},
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
-};
+use tokio::{io::AsyncReadExt, net::TcpStream};
 use tokio_util::{future::FutureExt, sync::CancellationToken, task::TaskTracker};
 use tracing::{Instrument, debug, error_span, instrument, warn};
 
@@ -67,6 +74,9 @@ const HOP_BY_HOP_HEADERS: [HeaderName; 9] = [
     header::UPGRADE,
 ];
 
+/// Body of the requests sent to origins.
+type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
+
 /// Proxy that receives iroh streams and forwards them to origin servers.
 ///
 /// The upstream proxy is the server-side component that accepts connections from
@@ -76,8 +86,10 @@ const HOP_BY_HOP_HEADERS: [HeaderName; 9] = [
 ///
 /// - **CONNECT tunnels**: Establishes TCP connections to the requested authority
 ///   and bidirectionally forwards data.
-/// - **Absolute-form requests**: Forwards HTTP requests to origin servers using
-///   reqwest, with hop-by-hop header filtering per RFC 9110.
+/// - **Absolute-form requests**: Forwards HTTP requests to origin servers with
+///   hyper's pooled client, with hop-by-hop header filtering per RFC 9110. The
+///   target must use the `http` scheme. Remote endpoints share the pooled
+///   connections, so origins must not authenticate a connection (NTLM, Negotiate).
 ///
 /// # Resolution
 ///
@@ -101,7 +113,7 @@ pub struct UpstreamProxy {
     conn_id: Arc<AtomicU64>,
     shutdown: CancellationToken,
     tasks: TaskTracker,
-    http_client: reqwest::Client,
+    http_client: Client<HttpConnector, RequestBody>,
     metrics: Arc<UpstreamMetrics>,
 }
 
@@ -138,20 +150,17 @@ impl ProtocolHandler for UpstreamProxy {
 impl UpstreamProxy {
     /// Creates a new upstream proxy with the provided resolver.
     pub fn new(auth: impl OriginResolver + 'static) -> Result<Self> {
+        let mut connector = HttpConnector::new();
+        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
+        connector.set_nodelay(true);
         Ok(Self {
             auth: DynOriginResolver::new_arc(auth),
             conn_id: Default::default(),
             shutdown: CancellationToken::new(),
             tasks: TaskTracker::new(),
-            // Redirects are the client's to follow, so they are passed on.
-            http_client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(CONNECT_TIMEOUT)
-                // Proxy settings from the environment would send the traffic
-                // of remote endpoints, cookies included, to that proxy.
-                .no_proxy()
-                .build()
-                .anyerr()?,
+            http_client: Client::builder(TokioExecutor::new())
+                .pool_timer(TokioTimer::new())
+                .build(connector),
             metrics: Default::default(),
         })
     }
@@ -221,7 +230,7 @@ impl UpstreamProxy {
         remote_id: EndpointId,
         mut downstream_send: SendStream,
         downstream_recv: RecvStream,
-        http_client: reqwest::Client,
+        http_client: Client<HttpConnector, RequestBody>,
         metrics: Arc<UpstreamMetrics>,
     ) -> Result<()> {
         let mut downstream_recv = Prebuffered::new(downstream_recv, HEADER_SECTION_MAX_LENGTH);
@@ -400,27 +409,20 @@ impl UpstreamProxy {
                     debug!(%target, "origin request: connecting to origin");
                     let body = {
                         let req_metrics = req_metrics.clone();
-                        let body = recv_to_stream(downstream_recv);
-                        let body = body.inspect(move |res| {
-                            if let Ok(bytes) = res {
-                                req_metrics.bytes_to_origin.inc_by(bytes.len() as u64);
-                            }
+                        let body = recv_to_stream(downstream_recv).map(move |res| {
+                            let bytes = res?;
+                            req_metrics.bytes_to_origin.inc_by(bytes.len() as u64);
+                            Ok(Frame::data(bytes))
                         });
-                        reqwest::Body::wrap_stream(body)
+                        StreamBody::new(body).boxed_unsync()
                     };
+                    let mut request = Request::new(body);
+                    *request.method_mut() = method;
+                    *request.uri_mut() = target;
+                    *request.headers_mut() = req.headers;
+                    filter_hop_by_hop_headers(request.headers_mut());
 
-                    // Filter hop-by-hop headers before forwarding to upstream per RFC 9110.
-                    let mut headers = req.headers;
-                    filter_hop_by_hop_headers(&mut headers);
-
-                    // Forward the request to the upstream server.
-                    let mut response = match http_client
-                        .request(method, target.to_string())
-                        .headers(headers)
-                        .body(body)
-                        .send()
-                        .await
-                    {
+                    let response = match http_client.request(request).await {
                         Ok(response) => response,
                         Err(err) => {
                             error_response_and_finish(downstream_send).await?;
@@ -429,23 +431,17 @@ impl UpstreamProxy {
                             return Err(err).anyerr();
                         }
                     };
-                    filter_hop_by_hop_headers(response.headers_mut());
-                    rewrite_redirect(
-                        response.headers_mut(),
+                    let res = forward_response(
+                        response,
+                        &mut downstream_send,
                         origin.authority(),
                         &scheme,
                         &requested,
-                    );
-                    debug!(?response, "received response from origin");
-                    let res = forward_reqwest_response(
-                        response,
-                        &mut downstream_send,
-                        req_metrics.clone(),
+                        &req_metrics,
                     )
                     .await;
                     match res {
-                        Ok(total) => {
-                            debug!(response_body_len=%total, "finish");
+                        Ok(()) => {
                             metrics.requests_completed.inc();
                             req_metrics.requests_completed.inc();
                             Ok(())
@@ -591,29 +587,47 @@ async fn write_bytes_response(
     Ok(())
 }
 
-async fn forward_reqwest_response(
-    response: reqwest::Response,
+/// Writes the origin's `response` to `send`, then finishes `send`, or resets it if the body fails.
+async fn forward_response(
+    response: Response<Incoming>,
     send: &mut SendStream,
-    req_metrics: Arc<TargetMetrics>,
-) -> Result<usize> {
-    let mut send = TrackedWrite::new(send, |d| {
+    origin: &Authority,
+    scheme: &Scheme,
+    requested: &Authority,
+    req_metrics: &TargetMetrics,
+) -> Result<()> {
+    let (parts, mut body) = response.into_parts();
+    let reason = parts
+        .extensions
+        .get::<ReasonPhrase>()
+        .map(|reason| String::from_utf8_lossy(reason.as_bytes()).into_owned());
+    let mut head = HttpResponse {
+        status: parts.status,
+        reason,
+        headers: parts.headers,
+    };
+    filter_hop_by_hop_headers(&mut head.headers);
+    rewrite_redirect(&mut head.headers, origin, scheme, requested);
+    debug!(?head, "received response from origin");
+    let mut tracked = TrackedWrite::new(&mut *send, |d| {
         req_metrics.bytes_from_origin.inc_by(d);
     });
-    write_response(&response, &mut send).await?;
-    let send = send.into_inner();
-    let mut body = response.bytes_stream();
+    head.write(&mut tracked, true).await?;
     let result = async {
         let mut total = 0;
-        while let Some(bytes) = body.next().await {
-            let bytes = bytes.anyerr()?;
-            total += bytes.len();
-            req_metrics.bytes_from_origin.inc_by(bytes.len() as u64);
-            send.write_chunk(bytes).await.anyerr()?;
+        while let Some(frame) = body.frame().await {
+            if let Ok(bytes) = frame.anyerr()?.into_data() {
+                total += bytes.len();
+                req_metrics.bytes_from_origin.inc_by(bytes.len() as u64);
+                send.write_chunk(bytes).await.anyerr()?;
+            }
         }
         Ok(total)
     }
     .await;
-    finish_or_reset(send, result)
+    let total = finish_or_reset(send, result)?;
+    debug!(response_body_len = total, "finish");
+    Ok(())
 }
 
 async fn error_response_and_finish(mut send: SendStream) -> Result<(), n0_error::AnyError> {
@@ -663,29 +677,6 @@ fn content_length(headers: &mut HeaderMap<HeaderValue>) -> Result<Option<u64>> {
     );
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
     Ok(Some(length))
-}
-
-async fn write_response(
-    res: &reqwest::Response,
-    send: &mut (impl AsyncWrite + Unpin),
-) -> Result<()> {
-    let status_line = format!(
-        "{:?} {} {}\r\n",
-        res.version(),
-        res.status().as_u16(),
-        // TODO: get reason phrase as returned from upstream.
-        res.status().canonical_reason().unwrap_or_default()
-    );
-    send.write_all(status_line.as_bytes()).await.anyerr()?;
-
-    for (name, value) in res.headers().iter() {
-        send.write_all(name.as_str().as_bytes()).await.anyerr()?;
-        send.write_all(b": ").await.anyerr()?;
-        send.write_all(value.as_bytes()).await.anyerr()?;
-        send.write_all(b"\r\n").await.anyerr()?;
-    }
-    send.write_all(b"\r\n").await.anyerr()?;
-    Ok(())
 }
 
 /// Removes the hop-by-hop headers and those `Connection` lists, per RFC 9110 Section 7.6.1.

@@ -28,7 +28,7 @@
 //! # Features
 //!
 //! - `downstream` (default): [`downstream::DownstreamProxy`].
-//! - `upstream` (default): [`upstream::UpstreamProxy`], with `reqwest` for origin requests.
+//! - `upstream` (default): [`upstream::UpstreamProxy`], with `hyper`'s client for origin requests.
 // The links above break when a feature is off.
 #![cfg_attr(
     not(all(feature = "downstream", feature = "upstream")),

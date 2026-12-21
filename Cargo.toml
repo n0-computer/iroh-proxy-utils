@@ -26,7 +26,6 @@ iroh-util = { version = "0.6.0", optional = true }
 n0-error = "1"
 n0-future = "0.3.2"
 pin-project = "1.1.10"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"], optional = true }
 tokio = { version = "1.48.0", features = ["full"] }
 tokio-util = { version = "0.7.16", features = ["time"] }
 tracing = "0.1.41"
@@ -36,7 +35,7 @@ default = ["downstream", "upstream"]
 ## Forwarding from local clients over iroh, with `DownstreamProxy`.
 downstream = ["dep:hyper", "dep:hyper-util", "dep:iroh-util"]
 ## Forwarding from iroh to origin servers, with `UpstreamProxy`.
-upstream = ["dep:reqwest"]
+upstream = ["dep:hyper", "dep:hyper-util"]
 
 [[example]]
 name = "cli"
@@ -46,5 +45,6 @@ required-features = ["downstream", "upstream"]
 clap = { version = "4.5.54", features = ["derive"] }
 fastwebsockets = { version = "0.10", features = ["upgrade"] }
 n0-tracing-test = "0.3.0"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
 tokio-stream = "0.1.18"
 tracing-subscriber = "0.3.22"
