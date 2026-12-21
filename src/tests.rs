@@ -2460,7 +2460,6 @@ fn test_target_authority_keeps_the_origin_port() -> Result {
 mod tls {
     use rustls::{
         ClientConfig, RootCertStore, ServerConfig,
-        crypto::ring,
         pki_types::{CertificateDer, PrivatePkcs8KeyDer},
     };
     use tokio_rustls::TlsAcceptor;
@@ -2474,7 +2473,7 @@ mod tls {
         let key = rcgen::generate_simple_self_signed(["localhost".to_owned()]).anyerr()?;
         let cert = key.cert.der().clone();
         let private_key = PrivatePkcs8KeyDer::from(key.signing_key.serialize_der());
-        let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        let config = ServerConfig::builder_with_provider(iroh::tls::default_provider())
             .with_safe_default_protocol_versions()
             .anyerr()?
             .with_no_client_auth()
@@ -2520,7 +2519,7 @@ mod tls {
         let (origin, cert, _origin_task) = spawn_tls_origin().await?;
         let mut roots = RootCertStore::empty();
         roots.add(cert).anyerr()?;
-        let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        let config = ClientConfig::builder_with_provider(iroh::tls::default_provider())
             .with_safe_default_protocol_versions()
             .anyerr()?
             .with_root_certificates(roots)
