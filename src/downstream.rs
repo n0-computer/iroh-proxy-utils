@@ -543,7 +543,10 @@ fn split_request<B: Body>(
     RequestFlags,
 ) {
     let original_version = request.version();
-    let is_upgrade = request.headers().contains_key(header::UPGRADE);
+    let is_upgrade = is_upgrade_request(request.headers());
+    if !is_upgrade {
+        request.headers_mut().remove(header::UPGRADE);
+    }
     let is_connect = request.method() == Method::CONNECT;
     let is_h2_extended_connect = convert_h2_extended_connect_to_upgrade(&mut request);
     let upgrade = (is_connect || is_upgrade).then(|| hyper::upgrade::on(&mut request));
@@ -582,6 +585,23 @@ fn mark_body_framing(headers: &mut HeaderMap, body: &impl Body) {
             );
         }
     }
+}
+
+/// Returns whether `headers` ask for an upgrade, with `Connection: upgrade` and no body.
+fn is_upgrade_request(headers: &http::HeaderMap) -> bool {
+    let lists_upgrade = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
+    // An upgrade's body goes out after the response, and an origin may answer only after it.
+    let has_body = headers.contains_key(header::TRANSFER_ENCODING)
+        || headers
+            .get_all(header::CONTENT_LENGTH)
+            .iter()
+            .any(|value| value.as_bytes() != b"0");
+    headers.contains_key(header::UPGRADE) && lists_upgrade && !has_body
 }
 
 fn convert_h2_extended_connect_to_upgrade<B>(request: &mut Request<B>) -> bool {
@@ -974,28 +994,37 @@ mod tests {
     fn test_split_request_marks_unframed_bodies() {
         let full = || Full::new(Bytes::from_static(b"hello")).boxed();
         for (method, extra, body, length, coding) in [
-            (Method::GET, None, full(), Some("5"), None),
-            (Method::GET, None, streaming_body(), None, Some("chunked")),
-            (Method::POST, None, streaming_body(), None, Some("chunked")),
-            (Method::GET, None, Empty::new().boxed(), None, None),
+            (Method::GET, vec![], full(), Some("5"), None),
+            (Method::GET, vec![], streaming_body(), None, Some("chunked")),
             (
                 Method::POST,
-                Some((header::CONTENT_LENGTH, "4")),
+                vec![],
+                streaming_body(),
+                None,
+                Some("chunked"),
+            ),
+            (Method::GET, vec![], Empty::new().boxed(), None, None),
+            (
+                Method::POST,
+                vec![(header::CONTENT_LENGTH, "4")],
                 full(),
                 Some("4"),
                 None,
             ),
             (
                 Method::GET,
-                Some((header::UPGRADE, "websocket")),
+                vec![
+                    (header::CONNECTION, "upgrade"),
+                    (header::UPGRADE, "websocket"),
+                ],
                 streaming_body(),
                 None,
                 None,
             ),
-            (Method::CONNECT, None, streaming_body(), None, None),
+            (Method::CONNECT, vec![], streaming_body(), None, None),
         ] {
             let mut request = Request::builder().method(method.clone()).uri("/path");
-            if let Some((name, value)) = extra {
+            for (name, value) in extra {
                 request = request.header(name, value);
             }
             let request = request.body(body).unwrap();

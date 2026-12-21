@@ -810,6 +810,32 @@ async fn test_upstream_auth_authority() -> Result {
 
 // -- Edge case tests --
 
+#[tokio::test]
+#[traced_test]
+async fn test_downstream_forwards_upgrade_request_with_body() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
+
+    let mut stream = TcpStream::connect(proxy_addr).await?;
+    let request = format!(
+        "POST /upload HTTP/1.1\r\nHost: {proxy_addr}\r\nConnection: Upgrade\r\n\
+         Upgrade: h2c\r\nContent-Length: 1\r\n\r\nx"
+    );
+    stream.write_all(request.as_bytes()).await?;
+    let (status, body) = read_http_response(&mut stream).await?;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"origin POST /upload: x");
+
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// POST request with body is forwarded correctly through absolute-form proxy.
 #[tokio::test]
 #[traced_test]
