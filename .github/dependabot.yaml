@@ -1,9 +1,4 @@
-# Keep GitHub Actions up to date with GitHub's Dependabot...
-# https://docs.github.com/en/code-security/dependabot/working-with-dependabot/keeping-your-actions-up-to-date-with-dependabot
-# https://docs.github.com/en/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file#package-ecosystem
-#
-# The cooldown lets a compromised publish be noticed before we propose it. It
-# applies to version updates only -- security updates ignore it.
+# The cooldown applies to version updates only, not security updates.
 version: 2
 updates:
   - package-ecosystem: github-actions

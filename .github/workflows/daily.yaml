@@ -1,6 +1,3 @@
-# Daily CI jobs that don't need to run on every PR
-# These jobs run on a schedule and report failures to Discord
-
 name: Daily CI
 
 on:
