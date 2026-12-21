@@ -291,19 +291,23 @@ impl DownstreamProxy {
     /// Sends `request` to `destination` over iroh and returns the upstream's response.
     ///
     /// The request target is rewritten to absolute form for the destination's
-    /// authority, and the original `Host` moves to `X-Forwarded-Host`. No
-    /// `X-Forwarded-For` is added, since there is no client address. A
-    /// request upgrading its connection, such as a WebSocket handshake, is
-    /// joined with the upstream once the upgrade is accepted. CONNECT requests
-    /// are refused, see [`Self::create_tunnel`] for tunnels.
+    /// authority, and the original `Host`, if any, moves to `X-Forwarded-Host`.
+    /// No `X-Forwarded-For` or `Via` is added. A request upgrading its
+    /// connection, such as a WebSocket handshake or an HTTP/2 extended
+    /// CONNECT, is joined with the upstream once the upgrade is accepted. The
+    /// join needs hyper's `OnUpgrade` extension, as set by a hyper server with
+    /// upgrades enabled. Plain CONNECT requests are refused, see
+    /// [`Self::create_tunnel`] for tunnels.
     ///
     /// The upstream's own refusals, such as 403 Forbidden from its resolver,
     /// arrive as responses.
     ///
     /// # Errors
     ///
-    /// Fails if the destination cannot be reached or sends no valid response
-    /// head. [`ProxyError::response_status`] gives the status for the client.
+    /// Fails with 400 Bad Request on a plain CONNECT, or if the destination's
+    /// authority is not a valid URI authority. Fails if the destination cannot
+    /// be reached or sends no valid response head.
+    /// [`ProxyError::response_status`] gives the status for the client.
     pub async fn send_request<B>(
         &self,
         destination: &EndpointAuthority,
