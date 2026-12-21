@@ -25,8 +25,7 @@ use tokio_util::time::FutureExt;
 use tracing::debug;
 
 use crate::{
-    ALPN, Authority, HttpProxyRequest, HttpProxyRequestKind, HttpRequest, HttpResponse,
-    IROH_DESTINATION_HEADER,
+    ALPN, Authority, HttpProxyRequest, HttpRequest, HttpResponse, IROH_DESTINATION_HEADER,
     downstream::{
         Deny, DownstreamMetrics, DownstreamProxy, EndpointAuthority, HttpProxyOpts, ProxyMode,
         RequestHandler, SrcAddr,
@@ -302,16 +301,10 @@ impl OriginResolver for AllowAuthorities {
         _remote_id: EndpointId,
         req: &HttpProxyRequest,
     ) -> Result<Resolution, Rejection> {
-        let target = match &req.kind {
-            HttpProxyRequestKind::Tunnel { target } => target.to_string(),
-            HttpProxyRequestKind::Absolute { target, .. } => Authority::from_absolute_uri(target)
-                .map(|a| a.to_string())
-                .unwrap_or_default(),
-        };
-        let allowed = self.0.contains(&target);
-        debug!(?allowed, ?target, list=?self.0, "AllowAuthorities::resolve");
+        let authority = req.kind.authority().map_err(|_| Rejection::BadRequest)?;
+        let allowed = self.0.contains(&authority.to_string());
+        debug!(?allowed, %authority, list=?self.0, "AllowAuthorities::resolve");
         if allowed {
-            let authority = req.kind.authority().map_err(|_| Rejection::BadRequest)?;
             Ok(Origin::new(authority).into())
         } else {
             Err(Rejection::Forbidden)
