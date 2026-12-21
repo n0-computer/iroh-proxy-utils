@@ -30,7 +30,7 @@ pub enum Resolution {
     /// the response does not already carry one. Envoy calls this a direct response.
     ///
     /// No `Proxy-Status` is added, so set one naming
-    /// [`PROXY_NAME`](super::PROXY_NAME) if wanted.
+    /// [`UPSTREAM_PROXY_NAME`](crate::UPSTREAM_PROXY_NAME) if wanted.
     Respond(Response<Bytes>),
 }
 
@@ -122,7 +122,7 @@ impl Origin {
     ///
     /// CONNECT tunnels stay plain TCP, since their client brings its own TLS.
     ///
-    /// [`UpstreamProxy::with_origin_tls`]: crate::upstream::UpstreamProxy::with_origin_tls
+    /// [`UpstreamProxy::with_origin_tls`]: crate::upstream::UpstreamProxy#tls
     pub fn with_tls(mut self) -> Self {
         self.is_tls = true;
         self
