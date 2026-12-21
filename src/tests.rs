@@ -1527,6 +1527,7 @@ async fn test_hop_by_hop_headers_not_forwarded() -> Result {
          Host: {origin_addr}\r\n\
          Connection: keep-alive\r\n\
          Proxy-Authorization: Basic secret\r\n\
+         Proxy-Connection: keep-alive\r\n\
          Keep-Alive: timeout=5\r\n\
          \r\n"
     );
@@ -1546,6 +1547,10 @@ async fn test_hop_by_hop_headers_not_forwarded() -> Result {
     assert!(
         !body_str.to_lowercase().contains("keep-alive:"),
         "Keep-Alive header was forwarded but shouldn't be"
+    );
+    assert!(
+        !body_str.to_lowercase().contains("proxy-connection"),
+        "Proxy-Connection header was forwarded but shouldn't be"
     );
 
     upstream_router.shutdown().await.anyerr()?;
@@ -1568,7 +1573,8 @@ async fn test_response_hop_by_hop_headers_filtered() -> Result {
         // Response with hop-by-hop headers that shouldn't be forwarded
         let response = "HTTP/1.1 200 OK\r\n\
             Content-Length: 2\r\n\
-            Connection: keep-alive\r\n\
+            Connection: upgrade\r\n\
+            Upgrade: h2c\r\n\
             Keep-Alive: timeout=5\r\n\
             Proxy-Authenticate: Basic\r\n\
             \r\nOK";
@@ -1604,6 +1610,10 @@ async fn test_response_hop_by_hop_headers_filtered() -> Result {
     assert!(
         !response_lower.contains("keep-alive:"),
         "Keep-Alive response header was forwarded but shouldn't be"
+    );
+    assert!(
+        !response_lower.contains("upgrade"),
+        "Upgrade response header was forwarded but shouldn't be"
     );
 
     upstream_router.shutdown().await.anyerr()?;

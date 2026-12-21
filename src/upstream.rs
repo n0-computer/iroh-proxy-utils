@@ -44,16 +44,19 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const SUPPORTED_UPGRADE_PROTOCOLS: &[&str] = &["websocket"];
 
 /// Hop-by-hop headers that MUST NOT be forwarded by proxies per RFC 9110 Section 7.6.1.
-const HOP_BY_HOP_HEADERS: &[HeaderName] = &[
+///
+/// `Keep-Alive` and `Proxy-Connection` are the legacy ones RFC 9110 names.
+const HOP_BY_HOP_HEADERS: [HeaderName; 9] = [
     header::CONNECTION,
+    HeaderName::from_static("keep-alive"),
+    HeaderName::from_static("proxy-connection"),
     header::PROXY_AUTHENTICATE,
     header::PROXY_AUTHORIZATION,
     header::TE,
     header::TRAILER,
     header::TRANSFER_ENCODING,
+    header::UPGRADE,
 ];
-
-const ALLOWED_CONNECTION_HEADERS: &[HeaderName; 1] = &[header::UPGRADE];
 
 /// Proxy that receives iroh streams and forwards them to origin servers.
 ///
@@ -314,17 +317,21 @@ impl UpstreamProxy {
                 let upgrade_protocol = req
                     .headers
                     .get(http::header::UPGRADE)
-                    .and_then(|v| v.to_str().ok())
-                    .filter(|proto| {
-                        SUPPORTED_UPGRADE_PROTOCOLS
-                            .iter()
-                            .any(|p| p.eq_ignore_ascii_case(proto))
-                    });
+                    .filter(|value| {
+                        value.to_str().is_ok_and(|proto| {
+                            SUPPORTED_UPGRADE_PROTOCOLS
+                                .iter()
+                                .any(|p| p.eq_ignore_ascii_case(proto))
+                        })
+                    })
+                    .cloned();
 
                 if let Some(protocol) = upgrade_protocol {
-                    debug!(%target, %protocol, "upgrade request: connecting to origin");
+                    debug!(%target, ?protocol, "upgrade request: connecting to origin");
                     let mut headers = req.headers;
                     filter_hop_by_hop_headers(&mut headers);
+                    headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+                    headers.insert(header::UPGRADE, protocol);
                     // Request came in absolute-form over the tunnel; convert to origin-form for the origin.
                     let authority = Authority::from_absolute_uri(&target)?;
                     let origin_form_uri = absolute_target_to_origin_form(&target)?;
@@ -558,39 +565,17 @@ async fn write_response(
     Ok(())
 }
 
-/// Removes hop-by-hop headers from a HeaderMap per RFC 9110 Section 7.6.1.
-///
-/// This removes:
-/// - Connection and headers listed in the Connection header value
-/// - Proxy-Authenticate, Proxy-Authorization
-/// - TE, Trailer, Transfer-Encoding, Upgrade
-/// - Keep-Alive
+/// Removes the hop-by-hop headers and those `Connection` lists, per RFC 9110 Section 7.6.1.
 fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
-    // First, collect any header names listed in the Connection header
-    let connection_headers = headers
+    let listed: Vec<HeaderName> = headers
         .get_all(header::CONNECTION)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|s| s.split(','))
-        .filter_map(|name| name.trim().parse::<HeaderName>().ok());
-
-    let (connection_keep, connection_remove): (Vec<_>, Vec<_>) =
-        connection_headers.partition(|h| ALLOWED_CONNECTION_HEADERS.contains(h));
-
-    // Remove the standard hop-by-hop headers
-    for name in HOP_BY_HOP_HEADERS {
+        .filter_map(|name| name.trim().parse::<HeaderName>().ok())
+        .collect();
+    for name in HOP_BY_HOP_HEADERS.iter().chain(&listed) {
         headers.remove(name);
-    }
-
-    // Remove any headers that were listed in the Connection header
-    for name in connection_remove {
-        headers.remove(&name);
-    }
-
-    if !connection_keep.is_empty() {
-        if let Ok(value) = HeaderValue::from_str(&connection_keep.join(", ")) {
-            headers.insert(header::CONNECTION, value);
-        }
     }
 }
 
