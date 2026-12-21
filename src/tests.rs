@@ -1726,6 +1726,34 @@ async fn test_send_request() -> Result {
     Ok(())
 }
 
+/// `send_request` takes bodies whose error is a boxed error, as hyper's client does.
+#[tokio::test]
+#[traced_test]
+async fn test_send_request_with_boxed_error_body() -> Result {
+    type BoxError = Box<dyn std::error::Error + Send + Sync>;
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let body = http_body_util::BodyExt::map_err(
+        http_body_util::Full::new(bytes::Bytes::from_static(b"boxed")),
+        |never| -> BoxError { match never {} },
+    );
+    let body = http_body_util::combinators::BoxBody::new(body);
+    let request = http::Request::post("/boxed").body(body).anyerr()?;
+    let response = proxy.send_request(&destination, request).await.anyerr()?;
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .anyerr()?
+        .to_bytes();
+    assert_eq!(&body[..], b"origin POST /boxed: boxed");
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// Redirects from the origin reach the client instead of being followed upstream.
 #[tokio::test]
 #[traced_test]

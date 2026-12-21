@@ -303,7 +303,7 @@ impl DownstreamProxy {
     ) -> Result<Response<HyperBody>, ProxyError>
     where
         B: Body<Data = Bytes> + Send + 'static,
-        B::Error: std::error::Error + Send + Sync + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         if request.method() == Method::CONNECT {
             return Err(Deny::bad_request(anyerr!("CONNECT requests are not supported")).into());
@@ -416,7 +416,7 @@ impl DownstreamProxy {
     ) -> Result<Response<HyperBody>, ProxyError>
     where
         B: Body<Data = Bytes> + Send + 'static,
-        B::Error: std::error::Error + Send + Sync + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let RequestFlags {
             is_connect,
@@ -709,7 +709,7 @@ async fn forward_hyper_body_and_finish<B, F, G: Unpin>(
 ) -> Result<()>
 where
     B: Body<Data = Bytes>,
-    B::Error: std::error::Error + Send + Sync + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     F: Fn(u64) + Unpin + Send + 'static,
 {
     forward_hyper_body(body, &mut send).await?;
@@ -722,11 +722,16 @@ where
 async fn forward_hyper_body<B>(body: B, send: &mut (impl AsyncWrite + Unpin)) -> Result<()>
 where
     B: Body<Data = Bytes>,
-    B::Error: std::error::Error + Send + Sync + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let mut body = std::pin::pin!(body);
-    while let Some(frame) = body.frame().await {
-        let frame = frame.anyerr()?;
+    // A `while let` would keep the frame's error alive across the write, and
+    // the error need not be `Send`.
+    loop {
+        let Some(frame) = body.frame().await else {
+            break;
+        };
+        let frame = frame.map_err(|err| AnyError::from_std_box(err.into()))?;
         // TODO: Add support for trailers.
         if let Ok(data) = frame.into_data() {
             send.write_all(&data).await.anyerr()?;
