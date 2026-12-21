@@ -128,6 +128,23 @@ async fn spawn_origin_server_echo_body(
     Ok((tcp_addr, AbortOnDropHandle::new(task)))
 }
 
+/// Spawns an origin answering its first request with `response(addr)`, then keeping the connection for `linger`.
+async fn spawn_canned_origin(
+    response: impl FnOnce(SocketAddr) -> String + Send + 'static,
+    linger: Duration,
+) -> Result<(SocketAddr, AbortOnDropHandle<()>)> {
+    let listener = TcpListener::bind("localhost:0").await?;
+    let addr = listener.local_addr()?;
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _n = stream.read(&mut buf).await.unwrap();
+        stream.write_all(response(addr).as_bytes()).await.unwrap();
+        tokio::time::sleep(linger).await;
+    });
+    Ok((addr, AbortOnDropHandle::new(task)))
+}
+
 /// Spawns a simple TCP echo server.
 async fn spawn_echo_server() -> Result<(SocketAddr, AbortOnDropHandle<()>)> {
     let listener = TcpListener::bind("localhost:0").await?;
@@ -843,17 +860,13 @@ async fn test_refused_upgrades_forward_their_response() -> Result {
             "",
         ),
     ] {
-        let listener = TcpListener::bind("localhost:0").await?;
-        let origin_addr = listener.local_addr()?;
-        let response =
-            format!("HTTP/1.1 403 Forbidden\r\nLocation: http://{origin_addr}/login\r\n{body}");
-        let _origin_task = AbortOnDropHandle::new(tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 1024];
-            let _n = stream.read(&mut buf).await.unwrap();
-            stream.write_all(response.as_bytes()).await.unwrap();
-            tokio::time::sleep(Duration::from_secs(10)).await;
-        }));
+        let (origin_addr, _origin_task) = spawn_canned_origin(
+            move |addr| {
+                format!("HTTP/1.1 403 Forbidden\r\nLocation: http://{addr}/login\r\n{body}")
+            },
+            Duration::from_secs(10),
+        )
+        .await?;
         let origin = Origin::new(Authority::from_authority_str(&origin_addr.to_string())?);
         let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
         let head = format!(
@@ -1691,25 +1704,15 @@ async fn test_hop_by_hop_headers_not_forwarded() -> Result {
 #[tokio::test]
 #[traced_test]
 async fn test_response_hop_by_hop_headers_filtered() -> Result {
-    // Spawn an origin that returns hop-by-hop headers in response
-    let listener = TcpListener::bind("localhost:0").await?;
-    let origin_addr = listener.local_addr()?;
-    let origin_task = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut buf = vec![0u8; 4096];
-        let _n = stream.read(&mut buf).await.unwrap();
-
-        // Response with hop-by-hop headers that shouldn't be forwarded
-        let response = "HTTP/1.1 200 OK\r\n\
-            Content-Length: 2\r\n\
-            Connection: upgrade\r\n\
-            Upgrade: h2c\r\n\
-            Keep-Alive: timeout=5\r\n\
-            Proxy-Authenticate: Basic\r\n\
-            \r\nOK";
-        stream.write_all(response.as_bytes()).await.unwrap();
-    });
-    let _origin_task = AbortOnDropHandle::new(origin_task);
+    let response = "HTTP/1.1 200 OK\r\n\
+        Content-Length: 2\r\n\
+        Connection: upgrade\r\n\
+        Upgrade: h2c\r\n\
+        Keep-Alive: timeout=5\r\n\
+        Proxy-Authenticate: Basic\r\n\
+        \r\nOK";
+    let (origin_addr, _origin_task) =
+        spawn_canned_origin(move |_| response.to_owned(), Duration::ZERO).await?;
 
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
@@ -1922,18 +1925,11 @@ async fn test_send_request_with_boxed_error_body() -> Result {
 #[traced_test]
 async fn test_cut_off_response_body_is_an_error() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
-    let listener = TcpListener::bind("localhost:0").await?;
-    let origin_addr = listener.local_addr()?;
-    let _origin_task = AbortOnDropHandle::new(tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut buf = [0u8; 1024];
-        let _n = stream.read(&mut buf).await.unwrap();
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }));
+    let (origin_addr, _origin_task) = spawn_canned_origin(
+        |_| "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial".to_owned(),
+        Duration::from_millis(200),
+    )
+    .await?;
     let destination = EndpointAuthority::new(
         upstream_id,
         Authority::from_authority_str(&origin_addr.to_string())?,
