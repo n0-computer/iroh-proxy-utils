@@ -35,7 +35,10 @@ use n0_future::{
     Stream,
     stream::{self, StreamExt},
 };
-use tokio::{net::TcpStream, sync::oneshot};
+use tokio::{
+    net::TcpStream,
+    sync::{Semaphore, oneshot},
+};
 use tokio_util::{future::FutureExt, sync::CancellationToken, task::TaskTracker};
 use tower_service::Service;
 use tracing::{Instrument, debug, error_span, instrument, warn};
@@ -83,6 +86,10 @@ const SUPPORTED_UPGRADE_PROTOCOLS: &[&str] = &["websocket"];
 
 /// Body of the requests sent to origins.
 type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
+
+// Each stream can hold an origin socket, so this stays well below the common
+// soft limit of 1024 file descriptors.
+const DEFAULT_MAX_TOTAL_STREAMS: usize = 512;
 
 /// Proxy that receives iroh streams and forwards them to origin servers.
 ///
@@ -145,6 +152,7 @@ pub struct UpstreamProxy {
     forwarded_headers: Arc<ForwardedHeaders>,
     is_proxy_status_enabled: bool,
     max_concurrent_streams: Option<VarInt>,
+    streams: Arc<Semaphore>,
 }
 
 impl ProtocolHandler for UpstreamProxy {
@@ -200,6 +208,7 @@ impl UpstreamProxy {
             forwarded_headers: Default::default(),
             is_proxy_status_enabled: true,
             max_concurrent_streams: None,
+            streams: Arc::new(Semaphore::new(DEFAULT_MAX_TOTAL_STREAMS)),
         })
     }
 
@@ -259,6 +268,16 @@ impl UpstreamProxy {
         self
     }
 
+    /// Sets how many requests all connections together may have open at once.
+    ///
+    /// A stream beyond the cap gets `503 Service Unavailable` at once. The cap
+    /// also bounds concurrent DNS lookups under pass-through resolvers such as
+    /// [`AcceptAll`]. Defaults to 512.
+    pub fn with_max_total_streams(mut self, count: usize) -> Self {
+        self.streams = Arc::new(Semaphore::new(count.min(Semaphore::MAX_PERMITS)));
+        self
+    }
+
     /// Returns the metrics tracker for this upstream proxy.
     pub fn metrics(&self) -> Arc<UpstreamMetrics> {
         self.metrics.clone()
@@ -273,7 +292,7 @@ impl UpstreamProxy {
         let remote_id = connection.remote_id();
         let mut stream_id = 0;
         loop {
-            let streams = match connection
+            let (mut send, recv) = match connection
                 .accept_bi()
                 .with_cancellation_token(&self.shutdown)
                 .await
@@ -288,6 +307,21 @@ impl UpstreamProxy {
                     return Err(err).std_context("failed to accept streams");
                 }
             };
+            // A stream is open for the downstream before it is accepted, so waiting
+            // for a permit would leave its request hanging.
+            let Ok(permit) = self.streams.clone().try_acquire_owned() else {
+                debug!("stream cap reached, answering 503");
+                let mut response = HttpResponse::new(StatusCode::SERVICE_UNAVAILABLE);
+                response
+                    .headers
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                let error = ProxyErrorType::ConnectionLimitReached;
+                let is_enabled = self.is_proxy_status_enabled;
+                if let Err(err) = respond_and_finish(&mut send, response, error, is_enabled).await {
+                    debug!("failed to refuse a stream: {err:#}");
+                }
+                continue;
+            };
             let auth = self.auth.clone();
             let shutdown = self.shutdown.clone();
             let http_client = self.http_client.clone();
@@ -298,10 +332,11 @@ impl UpstreamProxy {
                 // We don't actually shutdown the stream task. If it didn't end by the time we stop waiting at shutdown,
                 // the connection will be closed, which causes the task to finish.
                 async move {
+                    let _permit = permit;
                     if let Err(err) = Self::handle_remote_streams(
                         auth,
                         remote_id,
-                        streams,
+                        (send, recv),
                         http_client,
                         metrics,
                         &forwarded_headers,

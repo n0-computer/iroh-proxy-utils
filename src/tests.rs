@@ -1613,6 +1613,45 @@ async fn test_upstream_raises_concurrent_streams() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_caps_total_streams() -> Result {
+    let upstream = UpstreamProxy::new(AcceptAll)?.with_max_total_streams(1);
+    let router = Router::builder(bind_endpoint().await?)
+        .accept(ALPN, upstream)
+        .spawn();
+    let (echo_addr, _echo_task) = spawn_echo_server().await?;
+    let destination = EndpointAuthority::new(
+        router.endpoint().id(),
+        Authority::from_authority_str(&echo_addr.to_string())?,
+    );
+    let first_proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let second_proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+
+    let first = first_proxy.create_tunnel(&destination).await?;
+    let refused = second_proxy.create_tunnel(&destination).await;
+    assert_eq!(
+        refused.err().and_then(|err| err.response_status()),
+        Some(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    let head = format!("CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\n");
+    let (response, _) = send_raw_to_upstream(router.endpoint().id(), &head).await?;
+    assert_eq!(
+        proxy_status(&response),
+        Some("iroh-proxy-upstream; error=connection_limit_reached")
+    );
+    drop(first);
+    let reopened = async {
+        while second_proxy.create_tunnel(&destination).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    reopened.timeout(Duration::from_secs(5)).await.anyerr()?;
+
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// Multiple concurrent requests through the same proxy.
 #[tokio::test]
 #[traced_test]
