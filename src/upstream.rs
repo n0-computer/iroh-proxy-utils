@@ -27,7 +27,7 @@ use hyper_util::{
 };
 use iroh::{
     EndpointId,
-    endpoint::{Connection, ConnectionError, RecvStream, SendStream},
+    endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt},
     protocol::{AcceptError, ProtocolHandler},
 };
 use n0_error::{Result, StackResultExt, StdResultExt, anyerr, bail_any, ensure_any};
@@ -159,6 +159,7 @@ pub struct UpstreamProxy {
     metrics: Arc<UpstreamMetrics>,
     forwarded_headers: Arc<ForwardedHeaders>,
     is_proxy_status_enabled: bool,
+    max_concurrent_streams: Option<VarInt>,
 }
 
 impl ProtocolHandler for UpstreamProxy {
@@ -169,6 +170,9 @@ impl ProtocolHandler for UpstreamProxy {
     ) -> std::result::Result<(), iroh::protocol::AcceptError> {
         debug!(remote_id=%connection.remote_id().fmt_short(), "accepted connection");
         self.metrics.connections_accepted.inc();
+        if let Some(count) = self.max_concurrent_streams {
+            connection.set_max_concurrent_bi_streams(count);
+        }
         let res = self
             .handle_connection(connection)
             .await
@@ -210,6 +214,7 @@ impl UpstreamProxy {
             metrics: Default::default(),
             forwarded_headers: Default::default(),
             is_proxy_status_enabled: true,
+            max_concurrent_streams: None,
         })
     }
 
@@ -256,6 +261,16 @@ impl UpstreamProxy {
     /// Sets whether the proxy's own error responses carry a `Proxy-Status`, on by default.
     pub fn with_proxy_status(mut self, is_enabled: bool) -> Self {
         self.is_proxy_status_enabled = is_enabled;
+        self
+    }
+
+    /// Sets how many requests a single connection may have open at once.
+    ///
+    /// Each open WebSocket, SSE stream or tunnel holds one, so sites serving
+    /// them may want to raise this. Unset, the endpoint's transport config
+    /// applies.
+    pub fn with_max_concurrent_streams(mut self, count: u32) -> Self {
+        self.max_concurrent_streams = Some(VarInt::from_u32(count));
         self
     }
 

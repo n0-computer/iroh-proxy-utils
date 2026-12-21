@@ -11,7 +11,7 @@ use hyper_util::rt::TokioExecutor;
 use iroh::{
     Endpoint, EndpointId,
     address_lookup::MemoryLookup,
-    endpoint::{BindError, presets},
+    endpoint::{BindError, QuicTransportConfig, VarInt, presets},
     protocol::Router,
 };
 use n0_error::{AnyError, Result, StdResultExt, stack_error};
@@ -42,10 +42,17 @@ use crate::{
 // -- Test helpers --
 
 async fn bind_endpoint() -> Result<Endpoint, BindError> {
+    bind_endpoint_with_transport(QuicTransportConfig::default()).await
+}
+
+async fn bind_endpoint_with_transport(
+    transport: QuicTransportConfig,
+) -> Result<Endpoint, BindError> {
     static ADDRESS_LOOKUP: OnceLock<MemoryLookup> = OnceLock::new();
     let address_lookup = ADDRESS_LOOKUP.get_or_init(MemoryLookup::default);
     let endpoint = Endpoint::builder(presets::Minimal)
         .address_lookup(address_lookup.clone())
+        .transport_config(transport)
         .bind()
         .await?;
     address_lookup.add_endpoint_info(endpoint.addr());
@@ -1534,6 +1541,34 @@ async fn test_downstream_forwards_the_upstream_proxy_status_if_on() -> Result {
         let header = res.headers().get("proxy-status");
         assert_eq!(header.and_then(|value| value.to_str().ok()), expected);
     }
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_raises_concurrent_streams() -> Result {
+    let transport = QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(VarInt::from_u32(1))
+        .build();
+    let upstream = UpstreamProxy::new(AcceptAll)?.with_max_concurrent_streams(2);
+    let router = Router::builder(bind_endpoint_with_transport(transport).await?)
+        .accept(ALPN, upstream)
+        .spawn();
+    let (echo_addr, _echo_task) = spawn_echo_server().await?;
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let destination = EndpointAuthority::new(
+        router.endpoint().id(),
+        Authority::from_authority_str(&echo_addr.to_string())?,
+    );
+
+    let _first = proxy.create_tunnel(&destination).await?;
+    proxy
+        .create_tunnel(&destination)
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()??;
+
     router.shutdown().await.anyerr()?;
     Ok(())
 }
