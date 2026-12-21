@@ -518,12 +518,12 @@ impl UpstreamProxy {
                 .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
             response.write(&mut downstream_send, true).await?;
             let copied =
-                tokio::io::copy(&mut (&mut origin_recv).take(length), &mut downstream_send)
-                    .await
-                    .anyerr()?;
-            let result = match copied < length {
-                true => Err(anyerr!("Origin cut off the refused upgrade's body")),
-                false => Ok(()),
+                tokio::io::copy(&mut (&mut origin_recv).take(length), &mut downstream_send).await;
+            let result = match copied {
+                Ok(copied) if copied < length => {
+                    Err(anyerr!("Origin cut off the refused upgrade's body"))
+                }
+                copied => copied.map(|_| ()).anyerr(),
             };
             return finish_or_reset(downstream_send.into_inner(), result);
         }
