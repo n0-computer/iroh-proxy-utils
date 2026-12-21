@@ -134,6 +134,9 @@ impl UpstreamProxy {
             // Redirects are the client's to follow, so they are passed on.
             http_client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                // Proxy settings from the environment would send the traffic
+                // of remote endpoints, cookies included, to that proxy.
+                .no_proxy()
                 .build()
                 .anyerr()?,
             metrics: Default::default(),
