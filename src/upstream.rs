@@ -46,7 +46,10 @@ use tracing::{Instrument, debug, error_span, instrument, warn};
 
 use crate::{
     Authority, HttpResponse,
-    parse::{HttpProxyRequestKind, HttpRequest, filter_hop_by_hop_headers},
+    parse::{
+        HttpProxyRequestKind, HttpRequest, filter_hop_by_hop_headers,
+        filter_hop_by_hop_request_headers,
+    },
     proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
     util::{
         HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedRead, TrackedWrite, finish_or_reset,
@@ -419,6 +422,19 @@ impl UpstreamProxy {
             )
             .await;
         }
+        let is_chunked = req.headers.contains_key(header::TRANSFER_ENCODING);
+        let protocol = req
+            .headers
+            .get(header::UPGRADE)
+            .filter(|value| {
+                value.to_str().is_ok_and(|proto| {
+                    SUPPORTED_UPGRADE_PROTOCOLS
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(proto))
+                })
+            })
+            .cloned();
+        filter_hop_by_hop_request_headers(&mut req.headers, protocol.is_some());
 
         let scheme = match &req.kind {
             HttpProxyRequestKind::Absolute { target, .. } => target.scheme().cloned(),
@@ -493,6 +509,8 @@ impl UpstreamProxy {
             }
             Resolution::Forward(origin) => {
                 req.set_target(origin.scheme(), origin.authority().clone())?;
+                // `Proxy-Authorization` is for the resolver, never the origin.
+                req.headers.remove(header::PROXY_AUTHORIZATION);
                 origin
                     .set_headers(&mut req.headers, forwarded_headers)
                     .anyerr()?;
@@ -570,21 +588,8 @@ impl UpstreamProxy {
                         origin.authority()
                     ));
                 }
-                let protocol = req
-                    .headers
-                    .get(header::UPGRADE)
-                    .filter(|value| {
-                        value.to_str().is_ok_and(|proto| {
-                            SUPPORTED_UPGRADE_PROTOCOLS
-                                .iter()
-                                .any(|p| p.eq_ignore_ascii_case(proto))
-                        })
-                    })
-                    .cloned();
                 debug!(%target, ?protocol, "origin request: connecting to origin");
                 let mut headers = req.headers;
-                let is_chunked = headers.contains_key(header::TRANSFER_ENCODING);
-                filter_hop_by_hop_headers(&mut headers);
                 // hyper drops the body of a GET without a framing header.
                 if is_chunked {
                     headers.insert(
@@ -599,8 +604,6 @@ impl UpstreamProxy {
                 // its request has no body.
                 let (body, upgrade) = match protocol {
                     Some(protocol) => {
-                        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
-                        headers.insert(header::UPGRADE, protocol.clone());
                         drop(sent);
                         (RequestBody::default(), Some((protocol, downstream_recv)))
                     }

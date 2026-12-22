@@ -367,6 +367,22 @@ impl OriginResolver for RespondDirectly {
     }
 }
 
+/// Origin resolver that answers with the sorted names of the request's headers.
+struct EchoHeaders;
+
+impl OriginResolver for EchoHeaders {
+    async fn resolve(
+        &self,
+        _remote_id: EndpointId,
+        req: &HttpProxyRequest,
+    ) -> Result<Resolution, Rejection> {
+        let mut names: Vec<_> = req.headers.keys().map(|name| name.as_str()).collect();
+        names.sort();
+        let body = bytes::Bytes::from(names.join(","));
+        Ok(Resolution::Respond(http::Response::new(body)))
+    }
+}
+
 /// Origin resolver that rejects every request as malformed.
 struct RejectAsBadRequest;
 
@@ -2651,19 +2667,6 @@ async fn test_send_request_with_boxed_error_body() -> Result {
 #[tokio::test]
 #[traced_test]
 async fn test_downstream_filters_hop_by_hop_headers() -> Result {
-    struct EchoHeaders;
-    impl OriginResolver for EchoHeaders {
-        async fn resolve(
-            &self,
-            _remote_id: EndpointId,
-            req: &HttpProxyRequest,
-        ) -> Result<Resolution, Rejection> {
-            let mut names: Vec<_> = req.headers.keys().map(|name| name.as_str()).collect();
-            names.sort();
-            let body = bytes::Bytes::from(names.join(","));
-            Ok(Resolution::Respond(http::Response::new(body)))
-        }
-    }
     let (upstream_router, upstream_id, _metrics) =
         spawn_upstream_proxy_with_auth(EchoHeaders).await?;
     let destination = EndpointAuthority::new(upstream_id, Authority::new("site".to_owned(), 80));
@@ -2695,6 +2698,87 @@ async fn test_downstream_filters_hop_by_hop_headers() -> Result {
     );
 
     upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_handlers_set_headers_a_client_names_in_connection() -> Result {
+    let upstream =
+        UpstreamProxy::new(EchoHeaders)?.with_forwarded_headers(ForwardedHeaders::PassThrough);
+    let router = Router::builder(bind_endpoint().await?)
+        .accept(ALPN, upstream)
+        .spawn();
+    let upstream_id = router.endpoint().id();
+    let site = EndpointAuthority::new(upstream_id, Authority::new("site".to_owned(), 80));
+    for (handler, request, expected) in [
+        (
+            HttpProxyOpts::new(StaticForwardProxy(upstream_id)),
+            "GET http://site/ HTTP/1.1\r\nHost: site\r\nConnection: via, x-forwarded-for\r\n\r\n",
+            &b"host,via,x-forwarded-for"[..],
+        ),
+        (
+            HttpProxyOpts::new(StaticReverseProxy(site)),
+            "GET / HTTP/1.1\r\nHost: localhost\r\n\
+             Connection: via, x-forwarded-for, x-forwarded-host\r\n\r\n",
+            &b"host,via,x-forwarded-for,x-forwarded-host"[..],
+        ),
+    ] {
+        let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(ProxyMode::Http(handler)).await?;
+        let mut stream = TcpStream::connect(proxy_addr).await?;
+        stream.write_all(request.as_bytes()).await?;
+        let (_status, body) = read_http_response(&mut stream).await?;
+        assert_eq!(body, expected, "{request}");
+    }
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_send_request_sets_a_forwarded_host_named_in_connection() -> Result {
+    let request = http::Request::get("/")
+        .header(http::header::HOST, "visitor.example")
+        .header(http::header::CONNECTION, "x-forwarded-host")
+        .body(http_body_util::Empty::new())
+        .anyerr()?;
+    let host = forwarded_host_at_origin(true, request).await?;
+    assert_eq!(host.as_deref(), Some("visitor.example"));
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_sets_headers_a_remote_names_in_connection() -> Result {
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task =
+        AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_headers(listener)));
+    let public = Authority::new("public.example".to_owned(), 443);
+    let origin = Origin::new(Authority::from_authority_str(&origin_addr.to_string())?)
+        .with_host(http::HeaderValue::from_static("public.example"))
+        .with_public_url(Scheme::HTTPS, public)
+        .with_header(
+            http::HeaderName::from_static("x-trusted"),
+            http::HeaderValue::from_static("1"),
+        );
+    let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
+    let head = "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\nConnection: host, \
+                forwarded, x-forwarded-for, x-forwarded-host, x-forwarded-proto, x-trusted\r\n\r\n";
+    let (response, body) = send_raw_to_upstream(upstream_id, head).await?;
+    assert_eq!(response.status, StatusCode::OK);
+    let headers: HashMap<_, _> = String::from_utf8_lossy(&body)
+        .lines()
+        .filter_map(|line| line.split_once(": "))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    assert_eq!(headers["host"], "public.example");
+    assert_eq!(headers["x-forwarded-host"], "public.example");
+    assert_eq!(headers["x-forwarded-proto"], "https");
+    assert_eq!(headers["x-trusted"], "1");
+    assert!(headers.contains_key("x-forwarded-for"));
+    assert!(headers["forwarded"].starts_with("for="));
+    router.shutdown().await.anyerr()?;
     Ok(())
 }
 

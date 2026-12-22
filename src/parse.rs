@@ -736,6 +736,27 @@ pub(crate) fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
     }
 }
 
+/// Removes the hop-by-hop headers except `Proxy-Authorization`, and `Upgrade` unless `is_upgrade`.
+///
+/// A proxy calls this on a request it receives, before it sets its own headers.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn filter_hop_by_hop_request_headers(headers: &mut HeaderMap, is_upgrade: bool) {
+    // Transfer-Encoding overrides Content-Length, and the body ends at FIN upstream.
+    if headers.contains_key(header::TRANSFER_ENCODING) {
+        headers.remove(header::CONTENT_LENGTH);
+    }
+    let protocol = headers.get(header::UPGRADE).cloned().filter(|_| is_upgrade);
+    let proxy_authorization = headers.remove(header::PROXY_AUTHORIZATION);
+    filter_hop_by_hop_headers(headers);
+    if let Some(proxy_authorization) = proxy_authorization {
+        headers.insert(header::PROXY_AUTHORIZATION, proxy_authorization);
+    }
+    if let Some(protocol) = protocol {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        headers.insert(header::UPGRADE, protocol);
+    }
+}
+
 /// Adds `context` to an `httparse` error, and maps too many headers to `OutOfMemory`.
 fn check_parsed(
     status: Result<httparse::Status<usize>, httparse::Error>,

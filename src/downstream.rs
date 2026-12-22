@@ -42,7 +42,7 @@ pub use self::opts::{
 pub use crate::parse::SrcAddr;
 use crate::{
     ALPN, Authority, inc_by_delta,
-    parse::{HttpRequest, HttpResponse, X_FORWARDED_HOST, filter_hop_by_hop_headers},
+    parse::{HttpRequest, HttpResponse, X_FORWARDED_HOST, filter_hop_by_hop_request_headers},
     proxy_status::{PROXY_STATUS, ProxyErrorType},
     traits::Prebufferable,
     util::{
@@ -322,16 +322,17 @@ impl DownstreamProxy {
 
     /// Sends `request` to `destination` over iroh and returns the upstream's response.
     ///
-    /// The request target becomes an absolute-form URI with the destination's
-    /// authority. An `https` request URI keeps its scheme, and any other
-    /// becomes `http`. The upstream's resolver must forward an `https` request
-    /// to an origin with `Origin::with_tls`, or it gets 502 Bad Gateway.
+    /// Hop-by-hop headers are removed first, except a `Proxy-Authorization`
+    /// for the upstream. The request target then becomes an absolute-form URI
+    /// with the destination's authority. An `https` request URI keeps its
+    /// scheme, and any other becomes `http`. The upstream's resolver must
+    /// forward an `https` request to an origin with `Origin::with_tls`, or it
+    /// gets 502 Bad Gateway.
     ///
     /// `X-Forwarded-Host` gets the original `Host`, or the URI authority if
     /// there is no `Host`. [`Self::with_forwarded_host`] turns this off. The
     /// caller filters the client's other forwarded headers, and no
-    /// `X-Forwarded-For` or `Via` is added. A `Proxy-Authorization` goes to
-    /// the upstream, and other hop-by-hop headers are removed.
+    /// `X-Forwarded-For` or `Via` is added.
     ///
     /// A WebSocket handshake, an HTTP/2 extended CONNECT or another upgrade is
     /// joined with the upstream once the upstream accepts it. The join needs
@@ -468,7 +469,6 @@ impl DownstreamProxy {
         if original_version == Version::HTTP_2 {
             join_cookies(&mut request.headers);
         }
-        filter_request_headers(&mut request.headers, upgrade.is_some());
         // Now we shouldn't mutate the request anymore.
         let request = request;
 
@@ -570,9 +570,11 @@ fn split_request<B: Body>(
     let is_connect = request.method() == Method::CONNECT;
     let is_h2_extended_connect = convert_h2_extended_connect_to_upgrade(&mut request);
     let upgrade = (is_connect || is_upgrade).then(|| hyper::upgrade::on(&mut request));
-    let (mut parts, body) = request.into_parts();
+    let (parts, body) = request.into_parts();
+    let mut request = HttpRequest::from_parts(parts);
+    filter_hop_by_hop_request_headers(&mut request.headers, upgrade.is_some());
     if upgrade.is_none() {
-        mark_body_framing(&mut parts.headers, &body);
+        mark_body_framing(&mut request.headers, &body);
     }
     let flags = RequestFlags {
         original_version,
@@ -580,7 +582,7 @@ fn split_request<B: Body>(
         is_h2_extended_connect,
         is_upgrade,
     };
-    (HttpRequest::from_parts(parts), body, upgrade, flags)
+    (request, body, upgrade, flags)
 }
 
 /// Adds the framing of `body` to `headers` if they have none.
@@ -604,24 +606,6 @@ fn mark_body_framing(headers: &mut HeaderMap, body: &impl Body) {
                 HeaderValue::from_static("chunked"),
             );
         }
-    }
-}
-
-/// Removes the hop-by-hop headers except `Proxy-Authorization`, and `Upgrade` unless `is_upgrade`.
-fn filter_request_headers(headers: &mut http::HeaderMap, is_upgrade: bool) {
-    // Transfer-Encoding overrides Content-Length, and the body ends at FIN upstream.
-    if headers.contains_key(header::TRANSFER_ENCODING) {
-        headers.remove(header::CONTENT_LENGTH);
-    }
-    let protocol = headers.get(header::UPGRADE).cloned().filter(|_| is_upgrade);
-    let proxy_authorization = headers.remove(header::PROXY_AUTHORIZATION);
-    filter_hop_by_hop_headers(headers);
-    if let Some(proxy_authorization) = proxy_authorization {
-        headers.insert(header::PROXY_AUTHORIZATION, proxy_authorization);
-    }
-    if let Some(protocol) = protocol {
-        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
-        headers.insert(header::UPGRADE, protocol);
     }
 }
 
