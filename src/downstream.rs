@@ -1,4 +1,11 @@
-use std::{convert::Infallible, fmt::Debug, io, net::SocketAddr, sync::Arc};
+use std::{
+    convert::Infallible,
+    fmt::Debug,
+    io,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, ready},
+};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header, uri::Scheme};
@@ -18,7 +25,8 @@ use iroh::{
 };
 use iroh_util::connection_pool::{self, ConnectionPool, ConnectionRef};
 use n0_error::{AnyError, Result, StdResultExt, anyerr, stack_error};
-use n0_future::TryStreamExt;
+use n0_future::{Stream, TryStreamExt};
+use pin_project::{pin_project, pinned_drop};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -30,13 +38,12 @@ pub use self::opts::{
     Deny, ErrorResponder, HttpProxyOpts, PoolOpts, ProxyMode, RequestHandler, RequestHandlerChain,
     StaticForwardProxy, StaticReverseProxy,
 };
+pub use crate::parse::SrcAddr;
 use crate::{
-    ALPN, Authority, HEADER_SECTION_MAX_LENGTH, inc_by_delta,
+    ALPN, Authority, inc_by_delta,
     parse::{HttpRequest, HttpResponse},
-    util::{
-        Prebufferable, Prebuffered, StreamEvent, TrackedRead, TrackedStream, TrackedWrite,
-        forward_bidi, nores,
-    },
+    traits::Prebufferable,
+    util::{HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedRead, TrackedWrite, forward_bidi},
 };
 
 pub(crate) mod metrics;
@@ -594,18 +601,6 @@ impl SplittableStream for tokio::net::UnixStream {
     }
 }
 
-/// Source address for downstream client streams.
-#[derive(derive_more::From, Debug, Clone, derive_more::Display)]
-pub enum SrcAddr {
-    /// TCP source address
-    #[display("{_0}")]
-    Tcp(SocketAddr),
-    /// UDS source address
-    #[cfg(unix)]
-    #[display("Unix({_0:?})")]
-    Unix(std::os::unix::net::SocketAddr),
-}
-
 /// Bidirectional QUIC streams for an established tunnel.
 ///
 /// Returned by [`DownstreamProxy::create_tunnel`] after a successful CONNECT
@@ -705,6 +700,70 @@ struct RequestFlags {
     is_upgrade: bool,
 }
 
+/// A byte stream reporting its end to `on_done`, on its last item or on drop.
+#[pin_project(PinnedDrop)]
+#[derive(Debug)]
+struct TrackedStream<S, F>
+where
+    F: for<'a> Fn(Result<(), &'a io::Error>) + Unpin + Send + 'static,
+{
+    #[pin]
+    inner: S,
+    on_done: Option<F>,
+}
+
+impl<S, F> TrackedStream<S, F>
+where
+    S: Stream<Item = Result<Bytes, io::Error>> + Send,
+    F: for<'a> Fn(Result<(), &'a io::Error>) + Unpin + Send + 'static,
+{
+    fn new(inner: S, on_done: F) -> Self {
+        Self {
+            inner,
+            on_done: Some(on_done),
+        }
+    }
+}
+
+#[pinned_drop]
+impl<S, F> PinnedDrop for TrackedStream<S, F>
+where
+    F: for<'a> Fn(Result<(), &'a io::Error>) + Unpin + Send + 'static,
+{
+    fn drop(self: Pin<&mut Self>) {
+        if let Some(f) = self.project().on_done.take() {
+            f(Ok(()));
+        }
+    }
+}
+
+impl<S, F> Stream for TrackedStream<S, F>
+where
+    S: Stream<Item = Result<Bytes, io::Error>> + Send,
+    F: for<'a> Fn(Result<(), &'a io::Error>) + Unpin + Send + 'static,
+{
+    type Item = S::Item;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.project();
+        let item = ready!(this.inner.poll_next(cx));
+        match &item {
+            None => {
+                if let Some(f) = this.on_done.take() {
+                    f(Ok(()));
+                }
+            }
+            Some(Err(e)) => {
+                if let Some(f) = this.on_done.take() {
+                    f(Err(e));
+                }
+            }
+            Some(Ok(_)) => {}
+        }
+        Poll::Ready(item)
+    }
+}
+
 fn response_to_hyper<R>(
     response: HttpResponse,
     body: Option<R>,
@@ -719,10 +778,13 @@ where
     let body = match body {
         Some(body) => {
             let stream = ReaderStream::new(body);
-            let stream = TrackedStream::new(stream, move |ev| match ev {
-                StreamEvent::Done(Ok(())) => nores(metrics.requests_completed.inc()),
-                StreamEvent::Done(Err(_)) => nores(metrics.requests_failed.inc()),
-                _ => {}
+            let stream = TrackedStream::new(stream, move |res| match res {
+                Ok(()) => {
+                    metrics.requests_completed.inc();
+                }
+                Err(_) => {
+                    metrics.requests_failed.inc();
+                }
             });
             StreamBody::new(stream.map_ok(Frame::data)).boxed()
         }

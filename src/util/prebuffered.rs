@@ -9,8 +9,10 @@ use std::{
     task::{Context, Poll},
 };
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{BufMut, BytesMut};
 use tokio::io::{self, AsyncRead, AsyncReadExt, ReadBuf};
+
+use crate::traits::Prebufferable;
 
 /// Initial capacity for the internal buffer.
 const INITIAL_CAPACITY: usize = 4 * 1024;
@@ -23,18 +25,6 @@ pub struct Prebuffered<R> {
     inner: R,
     buf: BytesMut,
     max_len: usize,
-}
-
-pub trait Prebufferable: Send + Unpin {
-    fn is_full(&self) -> bool;
-    /// Returns the unconsumed buffered bytes.
-    fn buffer(&self) -> &[u8];
-
-    /// Discards `n` bytes from the front of the buffer.
-    fn discard(&mut self, n: usize);
-
-    /// Buffers more data from the inner reader.
-    fn buffer_more(&mut self) -> impl Future<Output = io::Result<usize>> + Send;
 }
 
 impl<R: AsyncRead + Unpin + Send> Prebufferable for Prebuffered<R> {
@@ -107,7 +97,8 @@ impl<R: AsyncRead + Unpin> Prebuffered<R> {
     }
 
     /// Returns the buffer and the inner reader.
-    pub(crate) fn into_parts(self) -> (Bytes, R) {
+    #[cfg(feature = "upstream")]
+    pub(crate) fn into_parts(self) -> (bytes::Bytes, R) {
         (self.buf.freeze(), self.inner)
     }
 }

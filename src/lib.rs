@@ -8,9 +8,9 @@
 //!
 //! The proxy operates in two layers:
 //!
-//! - **Downstream proxy** ([`downstream::DownstreamProxy`]): Accepts TCP connections from
+//! - **Downstream proxy** ([`DownstreamProxy`]): Accepts TCP connections from
 //!   clients and forwards them over iroh to an upstream proxy.
-//! - **Upstream proxy** ([`upstream::UpstreamProxy`]): Receives proxied streams from iroh
+//! - **Upstream proxy** ([`UpstreamProxy`]): Receives proxied streams from iroh
 //!   and forwards them to origin TCP servers.
 //!
 //! # Protocol
@@ -24,23 +24,39 @@
 //! # Example
 //!
 //! See the `examples/` directory for complete usage examples.
+//!
+//! # Features
+//!
+//! - `downstream` (default): [`DownstreamProxy`].
+//! - `upstream` (default): [`UpstreamProxy`], with `reqwest` for origin requests.
+// The first definition wins, so a link falls back to the feature list with its feature off.
+//!
+#![cfg_attr(
+    feature = "downstream",
+    doc = "[`DownstreamProxy`]: downstream::DownstreamProxy"
+)]
+#![cfg_attr(
+    feature = "upstream",
+    doc = "[`UpstreamProxy`]: upstream::UpstreamProxy"
+)]
+//! [`DownstreamProxy`]: #features
+//! [`UpstreamProxy`]: #features
 
 /// Downstream proxying from TCP clients to iroh endpoints.
+#[cfg(feature = "downstream")]
 pub mod downstream;
 mod parse;
+mod traits;
 /// Upstream proxying from iroh streams to TCP origins.
+#[cfg(feature = "upstream")]
 pub mod upstream;
+#[cfg(any(feature = "downstream", feature = "upstream"))]
 mod util;
 
 pub use parse::{
     Authority, HttpProxyRequest, HttpProxyRequestKind, HttpRequest, HttpRequestKind, HttpResponse,
+    SrcAddr,
 };
-
-/// Maximum bytes to buffer when reading HTTP header sections.
-///
-/// Requests or responses with header sections exceeding this limit are rejected
-/// to prevent memory exhaustion attacks.
-pub(crate) const HEADER_SECTION_MAX_LENGTH: usize = 8192;
 
 /// HTTP header for routing requests to specific iroh endpoints.
 ///
@@ -54,5 +70,5 @@ pub const IROH_DESTINATION_HEADER: &str = "Iroh-Destination";
 /// compatible QUIC connections.
 pub const ALPN: &[u8] = b"iroh-http-proxy/1";
 
-#[cfg(test)]
+#[cfg(all(test, feature = "downstream", feature = "upstream"))]
 mod tests;
