@@ -70,13 +70,13 @@ impl Authority {
     ///
     /// # Errors
     ///
-    /// Returns an error if the URI contains a scheme, path, or lacks a port.
+    /// Returns an error if the URI contains a scheme, path, or lacks a valid port.
     pub fn from_authority_uri(uri: &Uri) -> Result<Self> {
         ensure_any!(uri.scheme().is_none(), "Expected URI without scheme");
         ensure_any!(uri.path_and_query().is_none(), "Expected URI without path");
         let authority = uri.authority().context("Expected URI with authority")?;
         let host = authority.host();
-        let port = authority.port_u16().context("Expected URI with port")?;
+        let port = parse_port(authority)?.context("Expected URI with port")?;
         Ok(Self {
             host: host.to_string(),
             port,
@@ -90,12 +90,12 @@ impl Authority {
     ///
     /// # Errors
     ///
-    /// Returns an error if the URI lacks an authority or has an unsupported scheme
-    /// without an explicit port.
+    /// Returns an error if the URI lacks an authority, has an invalid port, or
+    /// has an unsupported scheme without an explicit port.
     pub fn from_absolute_uri(uri: &Uri) -> Result<Self> {
         let authority = uri.authority().context("Expected URI with authority")?;
         let host = authority.host();
-        let port = match authority.port_u16() {
+        let port = match parse_port(authority)? {
             Some(port) => port,
             None => match uri.scheme() {
                 Some(scheme) if *scheme == Scheme::HTTP => 80,
@@ -695,6 +695,27 @@ pub enum SrcAddr {
     #[cfg(unix)]
     #[display("Unix({_0:?})")]
     Unix(std::os::unix::net::SocketAddr),
+}
+
+/// Parses the port of `authority`, or returns `None` if it is absent or empty.
+fn parse_port(authority: &http::uri::Authority) -> Result<Option<u16>> {
+    // `port_u16` also gives `None` for an invalid port, and that would pass as the default.
+    let host_and_port = authority
+        .as_str()
+        .rsplit_once('@')
+        .map_or(authority.as_str(), |(_userinfo, host_and_port)| {
+            host_and_port
+        });
+    let rest = host_and_port
+        .strip_prefix(authority.host())
+        .context("Invalid authority")?;
+    let port = match rest {
+        "" | ":" => return Ok(None),
+        rest => rest.strip_prefix(':').context("Invalid authority")?,
+    };
+    ensure_any!(port.bytes().all(|b| b.is_ascii_digit()), "Invalid port");
+    let port = port.parse().std_context("Invalid port")?;
+    Ok(Some(port))
 }
 
 /// Returns the header map of parsed `headers`, without those that are not valid fields.

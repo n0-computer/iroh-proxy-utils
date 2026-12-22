@@ -1291,6 +1291,41 @@ async fn test_upstream_checks_content_length() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_refuses_invalid_ports() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    for head in [
+        "GET http://127.0.0.1:abc/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        "GET http://127.0.0.1:65536/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        "CONNECT 127.0.0.1:65536 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        "CONNECT 127.0.0.1:abc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    ] {
+        let (response, _) = send_raw_to_upstream(upstream_id, head).await?;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{head}");
+    }
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[test]
+fn test_authority_refuses_invalid_ports() -> Result {
+    for uri in ["http://host:abc/", "http://host:65536/", "http://[::1]:1x/"] {
+        assert!(Authority::from_absolute_uri_str(uri).is_err(), "{uri}");
+    }
+    assert!(Authority::from_authority_str("host:65536").is_err());
+    for (uri, port) in [
+        ("http://host/", 80),
+        ("http://host:/", 80),
+        ("https://[::1]/", 443),
+        ("http://[::1]:8080/", 8080),
+        ("http://user:pw@host:81/", 81),
+    ] {
+        assert_eq!(Authority::from_absolute_uri_str(uri)?.port, port, "{uri}");
+    }
+    Ok(())
+}
+
 /// Origin-form request to forward-only proxy returns 400.
 #[tokio::test]
 #[traced_test]

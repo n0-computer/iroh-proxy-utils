@@ -407,9 +407,25 @@ impl UpstreamProxy {
         downstream_recv.discard(request_len);
 
         debug!(?req, "handle request");
-        let mut req = req
-            .try_into_proxy_request()
-            .context("Received origin-form request but expected proxy request")?;
+        let target = req.try_into_proxy_request().and_then(|req| {
+            let requested = req.kind.authority()?;
+            Ok((req, requested))
+        });
+        let (mut req, requested) = match target {
+            Ok(target) => target,
+            Err(err) => {
+                debug!("bad request target: {err:#}");
+                let response = HttpResponse::new(StatusCode::BAD_REQUEST);
+                let error = ProxyErrorType::HttpRequestError;
+                return respond_and_finish(
+                    &mut downstream_send,
+                    response,
+                    error,
+                    is_proxy_status_enabled,
+                )
+                .await;
+            }
+        };
         if let Err(err) = content_length(&mut req.headers) {
             debug!("bad request framing: {err:#}");
             let response = HttpResponse::new(StatusCode::BAD_REQUEST);
@@ -452,7 +468,6 @@ impl UpstreamProxy {
             )
             .await;
         }
-        let requested = req.kind.authority()?;
         // A proxy replaces `Host` with the target's authority (RFC 9112 Section 3.2.2).
         let host = HeaderValue::try_from(requested.to_uri_authority(&scheme)).anyerr()?;
         req.headers.insert(header::HOST, host);
