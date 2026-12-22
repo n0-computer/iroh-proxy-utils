@@ -17,6 +17,9 @@ use crate::{
     proxy_status::{DOWNSTREAM_PROXY_NAME, PROXY_STATUS},
 };
 
+/// The pseudonym of the downstream proxy in `Via`.
+const VIA_PSEUDONYM: &str = "iroh-proxy";
+
 /// Configuration for the upstream connection pool.
 ///
 /// Controls timeouts for establishing new connections and keeping idle
@@ -197,7 +200,7 @@ impl RequestHandler for StaticForwardProxy {
             }
         }
         req.set_forwarded_for_if_tcp(src_addr)?
-            .set_via("iroh-proxy")?;
+            .set_via(VIA_PSEUDONYM)?;
         Ok(self.0)
     }
 }
@@ -234,7 +237,7 @@ impl RequestHandler for StaticReverseProxy {
         }
         check_local_request(req)?;
         req.set_forwarded_for_if_tcp(src_addr)?
-            .set_via("iroh-proxy")?
+            .set_via(VIA_PSEUDONYM)?
             .set_absolute_http_authority(self.0.authority.clone())
             .map_err(|err| Deny::new(StatusCode::INTERNAL_SERVER_ERROR, err))?;
         Ok(self.0.endpoint_id)

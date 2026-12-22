@@ -3,11 +3,10 @@ use std::{collections::BTreeSet, net::Ipv6Addr};
 use http::{HeaderMap, HeaderName, HeaderValue, header, header::InvalidHeaderValue, uri::Scheme};
 use iroh::EndpointId;
 
-use crate::Authority;
-
-const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
-
-const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+use crate::{
+    Authority,
+    parse::{X_FORWARDED_FOR, X_FORWARDED_HOST},
+};
 
 const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 

@@ -1,7 +1,7 @@
 use std::{net::SocketAddr, str::FromStr};
 
 use http::{
-    HeaderMap, HeaderValue, Method, StatusCode, Version,
+    HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version,
     header::{self, AsHeaderName, InvalidHeaderValue},
     uri::{Scheme, Uri},
 };
@@ -12,8 +12,8 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::traits::Prebufferable;
 
-const X_FORWARDED_FOR: &str = "x-forwarded-for";
-pub(crate) const X_FORWARDED_HOST: &str = "x-forwarded-host";
+pub(crate) const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+pub(crate) const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
 
 /// Maximum number of headers in a request or response head.
 const MAX_HEADERS: usize = 100;
@@ -22,10 +22,10 @@ const MAX_HEADERS: usize = 100;
 ///
 /// `Keep-Alive` and `Proxy-Connection` are the legacy ones RFC 9110 names.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
-const HOP_BY_HOP_HEADERS: [http::HeaderName; 9] = [
+const HOP_BY_HOP_HEADERS: [HeaderName; 9] = [
     header::CONNECTION,
-    http::HeaderName::from_static("keep-alive"),
-    http::HeaderName::from_static("proxy-connection"),
+    HeaderName::from_static("keep-alive"),
+    HeaderName::from_static("proxy-connection"),
     header::PROXY_AUTHENTICATE,
     header::PROXY_AUTHORIZATION,
     header::TE,
@@ -701,7 +701,7 @@ pub enum SrcAddr {
 fn to_header_map(headers: &[httparse::Header]) -> HeaderMap {
     HeaderMap::from_iter(headers.iter().flat_map(|h| {
         let value = HeaderValue::from_bytes(h.value).ok()?;
-        let name = http::HeaderName::from_bytes(h.name.as_bytes()).ok()?;
+        let name = HeaderName::from_bytes(h.name.as_bytes()).ok()?;
         Some((name, value))
     }))
 }
@@ -724,12 +724,12 @@ async fn write_header_section(
 /// Removes the hop-by-hop headers and those `Connection` lists, per RFC 9110 Section 7.6.1.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
-    let listed: Vec<http::HeaderName> = headers
+    let listed: Vec<HeaderName> = headers
         .get_all(header::CONNECTION)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|s| s.split(','))
-        .filter_map(|name| name.trim().parse::<http::HeaderName>().ok())
+        .filter_map(|name| name.trim().parse::<HeaderName>().ok())
         .collect();
     for name in HOP_BY_HOP_HEADERS.iter().chain(&listed) {
         headers.remove(name);
