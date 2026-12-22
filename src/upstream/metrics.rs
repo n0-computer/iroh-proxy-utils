@@ -7,11 +7,16 @@ use iroh_metrics::Counter;
 
 use crate::Authority;
 
+/// Most targets with their own metrics, as a pass-through resolver lets remotes name any.
+const MAX_TARGETS: usize = 1024;
+
 /// Aggregate metrics for an [`super::UpstreamProxy`] instance.
 ///
 /// Tracks connection and request counts across all targets, and provides
 /// access to per-target metrics via [`UpstreamMetrics::get`] and [`UpstreamMetrics::for_each`].
-/// Targets are the origins requests were forwarded to.
+/// Targets are the origins requests were forwarded to. The first 1024 targets
+/// get their own metrics, and requests to later ones count in
+/// [`UpstreamMetrics::overflowed_requests`].
 #[derive(Debug, Default)]
 pub struct UpstreamMetrics {
     targets: RwLock<BTreeMap<Authority, Arc<TargetMetrics>>>,
@@ -21,9 +26,15 @@ pub struct UpstreamMetrics {
     pub(super) requests_denied: Counter,
     pub(super) requests_completed: Counter,
     pub(super) requests_failed: Counter,
+    requests_overflowed: Counter,
 }
 
 impl UpstreamMetrics {
+    /// Returns the number of requests to targets without their own metrics, past the first 1024.
+    pub fn overflowed_requests(&self) -> u64 {
+        self.requests_overflowed.get()
+    }
+
     /// Returns the total number of denied requests across all targets.
     pub fn denied_requests(&self) -> u64 {
         self.requests_denied.get()
@@ -72,6 +83,10 @@ impl UpstreamMetrics {
             }
         }
         let mut inner = self.targets.write().expect("poisoned");
+        if inner.len() >= MAX_TARGETS && !inner.contains_key(&target) {
+            self.requests_overflowed.inc();
+            return Arc::default();
+        }
         let value = inner.entry(target).or_default();
         value.clone()
     }
@@ -129,5 +144,26 @@ impl TargetMetrics {
     /// Returns the total bytes received from the origin server for this target.
     pub fn bytes_from_origin(&self) -> u64 {
         self.bytes_from_origin.get()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_TARGETS, UpstreamMetrics};
+    use crate::Authority;
+
+    #[test]
+    fn test_targets_past_the_limit_count_as_overflow() {
+        let metrics = UpstreamMetrics::default();
+        let target = |port| Authority::new("localhost".to_owned(), port);
+        let limit = MAX_TARGETS as u16;
+        for port in 0..limit {
+            metrics.get_or_insert(target(port));
+        }
+        metrics.get_or_insert(target(limit));
+        metrics.get_or_insert(target(0));
+        assert!(metrics.get(&target(limit)).is_none());
+        assert!(metrics.get(&target(0)).is_some());
+        assert_eq!(metrics.overflowed_requests(), 1);
     }
 }

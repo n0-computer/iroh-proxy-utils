@@ -291,7 +291,7 @@ impl UpstreamProxy {
             }
         };
         // Per-target metrics are keyed by the resolved origin. A pass-through
-        // resolver such as `AcceptAll` still lets remotes grow the map.
+        // resolver such as `AcceptAll` lets remotes fill the map to its limit.
         let req_metrics = metrics.get_or_insert(origin.authority().clone());
         req_metrics.requests_accepted.inc();
         req_metrics.bytes_to_origin.inc_by(request_len as u64);
