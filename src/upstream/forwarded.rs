@@ -19,7 +19,7 @@ const CLIENT_HEADERS: [HeaderName; 3] = [
 
 /// Handling of `Forwarded`, `X-Forwarded-*` and `X-Real-IP` from remote endpoints.
 ///
-/// The pseudonym of a remote endpoint is `X-Forwarded-For: 100::<first 8 bytes
+/// The address of a remote endpoint is `X-Forwarded-For: 100::<first 8 bytes
 /// of its id>`, in the RFC 6666 discard prefix, and `Forwarded: for="_<its
 /// id>"`. Unless headers pass through, only the upstream and trusted endpoints
 /// add addresses in `100::/64`, so origins can trust that range as proxies.
@@ -32,7 +32,7 @@ const CLIENT_HEADERS: [HeaderName; 3] = [
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ForwardedHeaders {
-    /// Replaces the headers of every remote endpoint with its pseudonym.
+    /// Replaces the headers of every remote endpoint with its address.
     ///
     /// The full id in `Forwarded` lets origins link an endpoint's requests
     /// across origins, and [`Self::Strip`] avoids that.
@@ -40,7 +40,7 @@ pub enum ForwardedHeaders {
     Replace,
     /// Removes the headers and adds none.
     Strip,
-    /// Appends the pseudonym to the headers of these endpoints, and replaces those of others.
+    /// Appends the address to the headers of these endpoints, and replaces those of others.
     Trust(BTreeSet<EndpointId>),
     /// Passes the headers on unchanged.
     PassThrough,
@@ -62,13 +62,14 @@ impl ForwardedHeaders {
             Self::Trust(trusted) if trusted.contains(&remote_id) => {}
             Self::Replace | Self::Trust(_) => remove_forwarded_headers(headers),
         }
-        append_to_list(headers, X_FORWARDED_FOR, &pseudonym(remote_id).to_string())?;
+        let addr = endpoint_addr(remote_id).to_string();
+        append_to_list(headers, X_FORWARDED_FOR, &addr)?;
         append_to_list(headers, header::FORWARDED, &format!("for=\"_{remote_id}\""))
     }
 
     /// Sets `scheme://authority` as the forwarded host and proto in `headers`, after [`Self::apply`].
     ///
-    /// `Forwarded` gets them in the element holding the pseudonym, or in a new
+    /// `Forwarded` gets them in the element holding the address, or in a new
     /// element if this policy adds none.
     pub(crate) fn set_public_url(
         &self,
@@ -80,17 +81,21 @@ impl ForwardedHeaders {
         let proto = scheme.as_str();
         headers.insert(X_FORWARDED_HOST, HeaderValue::try_from(&host)?);
         headers.insert(X_FORWARDED_PROTO, HeaderValue::try_from(proto)?);
-        let params = format!("host={};proto={}", to_value(&host), to_value(proto));
+        let params = format!(
+            "host={};proto={}",
+            to_forwarded_value(&host),
+            to_forwarded_value(proto)
+        );
         let separator = match self {
             Self::Replace | Self::Trust(_) => ";",
             Self::Strip | Self::PassThrough => ", ",
         };
-        append(headers, header::FORWARDED, separator, &params)
+        append_with_separator(headers, header::FORWARDED, separator, &params)
     }
 }
 
 /// Returns the address in `100::/64` standing for `endpoint_id`.
-fn pseudonym(endpoint_id: EndpointId) -> Ipv6Addr {
+fn endpoint_addr(endpoint_id: EndpointId) -> Ipv6Addr {
     let &[a, b, c, d, e, f, g, h, ..] = endpoint_id.as_bytes();
     let [w, x, y, z] = [[a, b], [c, d], [e, f], [g, h]].map(u16::from_be_bytes);
     Ipv6Addr::new(0x100, 0, 0, 0, w, x, y, z)
@@ -117,11 +122,11 @@ fn append_to_list(
     name: HeaderName,
     value: &str,
 ) -> Result<(), InvalidHeaderValue> {
-    append(headers, name, ", ", value)
+    append_with_separator(headers, name, ", ", value)
 }
 
 /// Appends `value` to the field lines of `name` after `separator`, as a single field line.
-fn append(
+fn append_with_separator(
     headers: &mut HeaderMap,
     name: HeaderName,
     separator: &str,
@@ -142,7 +147,7 @@ fn append(
 }
 
 /// Returns `value` as an RFC 7239 value, a token or else a quoted-string.
-fn to_value(value: &str) -> String {
+fn to_forwarded_value(value: &str) -> String {
     let is_token = !value.is_empty()
         && value
             .bytes()
