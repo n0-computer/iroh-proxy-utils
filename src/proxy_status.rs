@@ -30,7 +30,6 @@ pub(crate) enum ProxyErrorType {
     #[cfg(feature = "upstream")]
     DestinationIpUnroutable,
     DestinationUnavailable,
-    #[cfg(feature = "upstream")]
     HttpProtocolError,
     HttpRequestDenied,
     HttpRequestError,

@@ -1608,11 +1608,13 @@ dependencies = [
 name = "iroh-proxy-utils"
 version = "0.3.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "clap",
  "derive_more",
  "dynosaur",
  "fastwebsockets",
+ "getrandom 0.4.2",
  "http",
  "http-body-util",
  "httparse",
@@ -1630,6 +1632,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "rustls-platform-verifier",
+ "sha1_smol",
  "tokio",
  "tokio-rustls",
  "tokio-stream",

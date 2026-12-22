@@ -2535,6 +2535,115 @@ async fn test_h2_extended_connect_refused_by_origin() -> Result {
     Ok(())
 }
 
+/// Returns the `Sec-WebSocket-Accept` for the key in `request`, per RFC 6455 Section 4.2.2.
+fn websocket_accept(request: &str) -> String {
+    use base64::Engine;
+    let key = request
+        .lines()
+        .find_map(|line| line.strip_prefix("sec-websocket-key: "))
+        .unwrap_or_default();
+    let mut sha1 = sha1_smol::Sha1::new();
+    sha1.update(key.as_bytes());
+    sha1.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    base64::engine::general_purpose::STANDARD.encode(sha1.digest().bytes())
+}
+
+/// Sends an HTTP/2 WebSocket request for `protocol` to a reverse proxy for `origin_addr`.
+async fn send_h2_websocket_request(
+    upstream_id: EndpointId,
+    origin_addr: SocketAddr,
+    protocol: &'static str,
+) -> Result<http::Response<hyper::body::Incoming>> {
+    use hyper_util::rt::TokioIo;
+
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
+    let stream = TcpStream::connect(proxy_addr).await?;
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .anyerr()?;
+    let _conn_task = AbortOnDropHandle::new(tokio::spawn(conn));
+    let request = hyper::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(format!("http://{proxy_addr}/ws"))
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-protocol", "chat, superchat")
+        .extension(hyper::ext::Protocol::from_static(protocol))
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .anyerr()?;
+    let response = sender.send_request(request).await.anyerr()?;
+    Ok(response)
+}
+
+/// The handshake fields an origin answers a WebSocket request with.
+type OriginHandshake = fn(&str) -> String;
+
+#[tokio::test]
+#[traced_test]
+async fn test_h2_websockets_check_the_origin_handshake() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let cases: [(OriginHandshake, StatusCode, Option<&str>); 5] = [
+        (
+            |_| "Sec-WebSocket-Accept: wrong\r\n".to_owned(),
+            StatusCode::BAD_GATEWAY,
+            None,
+        ),
+        (|_| String::new(), StatusCode::BAD_GATEWAY, None),
+        (
+            |request| {
+                let accept = websocket_accept(request);
+                format!("Sec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: other\r\n")
+            },
+            StatusCode::BAD_GATEWAY,
+            None,
+        ),
+        (
+            |request| format!("Sec-WebSocket-Accept: {}\r\n", websocket_accept(request)),
+            StatusCode::OK,
+            None,
+        ),
+        (
+            |request| {
+                let accept = websocket_accept(request);
+                format!("Sec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: chat\r\n")
+            },
+            StatusCode::OK,
+            Some("chat"),
+        ),
+    ];
+    for (handshake, status, protocol) in cases {
+        let (origin_addr, _origin_task) = spawn_canned_origin(
+            move |_, request| {
+                format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\n\
+                     Upgrade: websocket\r\n{}\r\n",
+                    handshake(request)
+                )
+            },
+            Duration::from_secs(1),
+        )
+        .await?;
+        let response = send_h2_websocket_request(upstream_id, origin_addr, "websocket").await?;
+        assert_eq!(response.status(), status, "{protocol:?}");
+        let headers = response.headers();
+        let selected = headers.get("sec-websocket-protocol");
+        assert_eq!(selected.and_then(|value| value.to_str().ok()), protocol);
+        for name in ["sec-websocket-accept", "upgrade", "connection"] {
+            assert!(!headers.contains_key(name), "{name}");
+        }
+    }
+    let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
+    let response = send_h2_websocket_request(upstream_id, origin_addr, "foo").await?;
+    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 #[tokio::test]
 #[traced_test]
 async fn test_downstream_joins_h2_cookies() -> Result {
@@ -2585,7 +2694,7 @@ async fn test_downstream_joins_h2_cookies() -> Result {
 #[traced_test]
 async fn test_websocket_h2_reverse() -> Result {
     use bytes::Bytes;
-    use fastwebsockets::{FragmentCollector, Frame, OpCode, handshake};
+    use fastwebsockets::{FragmentCollector, Frame, OpCode};
     use http_body_util::Empty;
     use hyper::Request;
     use hyper_util::rt::TokioIo;
@@ -2612,7 +2721,6 @@ async fn test_websocket_h2_reverse() -> Result {
     let req = Request::builder()
         .method(http::Method::CONNECT)
         .uri(format!("http://{}/ws", proxy_addr))
-        .header("Sec-WebSocket-Key", handshake::generate_key())
         .header("Sec-WebSocket-Version", "13")
         .extension(hyper::ext::Protocol::from_static("websocket"))
         .body(Empty::<Bytes>::new())
@@ -2622,6 +2730,7 @@ async fn test_websocket_h2_reverse() -> Result {
     debug!("HTTP/2 extended CONNECT response status: {}", res.status());
     // Per RFC 8441, HTTP/2 extended CONNECT returns 200 OK (not 101)
     assert_eq!(res.status(), http::StatusCode::OK);
+    assert!(!res.headers().contains_key("sec-websocket-accept"));
 
     // Upgrade to WebSocket
     let upgraded = hyper::upgrade::on(res).await.anyerr()?;

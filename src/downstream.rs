@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header, uri::Scheme};
 use http_body_util::{BodyExt, Empty, StreamBody, combinators::BoxBody};
@@ -43,8 +44,9 @@ pub use crate::parse::SrcAddr;
 use crate::{
     ALPN, Authority, inc_by_delta,
     parse::{
-        HttpRequest, HttpResponse, X_FORWARDED_HOST, connection_options,
-        filter_hop_by_hop_request_headers, set_upgrade, upgrade_protocol,
+        HttpRequest, HttpResponse, X_FORWARDED_HOST, connection_options, filter_hop_by_hop_headers,
+        filter_hop_by_hop_request_headers, is_supported_upgrade, list_items, set_upgrade,
+        upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType},
     traits::Prebufferable,
@@ -60,6 +62,9 @@ pub(crate) mod opts;
 
 /// Time allowed to open a stream on a connection to an upstream proxy.
 const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The GUID a WebSocket key is hashed with, per RFC 6455 Section 1.3.
+const WEBSOCKET_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 /// Time a client has to pick a protocol and send a request head, hyper's default.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -377,7 +382,7 @@ impl DownstreamProxy {
         B: Body<Data = Bytes> + Send + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let (mut request, body, upgrade, flags) = split_request(request);
+        let (mut request, body, upgrade, flags) = split_request(request)?;
         if flags.is_connect && !flags.is_h2_extended_connect {
             return Err(Deny::bad_request(anyerr!("CONNECT requests are not supported")).into());
         }
@@ -413,7 +418,9 @@ impl DownstreamProxy {
             self.metrics.requests_denied.inc();
             return Err(Deny::bad_request(anyerr!("Connection names Host or Origin")).into());
         }
-        let (mut request, body, upgrade, flags) = split_request(request);
+        let (mut request, body, upgrade, flags) = split_request(request).inspect_err(|_| {
+            self.metrics.requests_denied.inc();
+        })?;
         let destination = match opts
             .request_handler
             .handle_request(src_addr, &mut request)
@@ -494,6 +501,15 @@ impl DownstreamProxy {
         if original_version == Version::HTTP_2 {
             join_cookies(&mut request.headers);
         }
+        let websocket_accept = match is_h2_extended_connect {
+            true => {
+                let accept = set_websocket_key(&mut request.headers).inspect_err(|_| {
+                    metrics.requests_failed.inc();
+                })?;
+                Some(accept)
+            }
+            false => None,
+        };
         // Now we shouldn't mutate the request anymore.
         let request = request;
 
@@ -535,10 +551,14 @@ impl DownstreamProxy {
                         || is_upgrade && response.status == StatusCode::SWITCHING_PROTOCOLS
                 }
             };
-            if is_h2_extended_connect && is_ok {
+            if let Some(accept) = websocket_accept.as_ref().filter(|_| is_ok) {
+                check_websocket_handshake(&request.headers, &response.headers, accept)
+                    .inspect_err(|_| {
+                        metrics.requests_failed.inc();
+                    })?;
                 response.status = StatusCode::OK;
-                response.headers.remove(header::UPGRADE);
-                response.headers.remove(header::CONNECTION);
+                filter_hop_by_hop_headers(&mut response.headers);
+                response.headers.remove(header::SEC_WEBSOCKET_ACCEPT);
             } else if is_h2_extended_connect && response.status.is_success() {
                 // An extended CONNECT client reads any 2xx as an open tunnel.
                 metrics.requests_failed.inc();
@@ -571,6 +591,16 @@ impl DownstreamProxy {
                 status = %response.status,
                 "received response header from upstream"
             );
+            if response.status == StatusCode::SWITCHING_PROTOCOLS {
+                metrics.requests_failed.inc();
+                let error_type = ProxyErrorType::HttpProtocolError;
+                let err = anyerr!("Upstream switched protocols unasked");
+                return Err(ProxyError::with_cause(
+                    StatusCode::BAD_GATEWAY,
+                    error_type,
+                    err,
+                ));
+            }
             response_to_hyper(response, Some(upstream_recv), metrics)
         };
 
@@ -579,21 +609,27 @@ impl DownstreamProxy {
 }
 
 /// Splits `request` into the parts sent upstream, with HTTP/2 extended CONNECT as an upgrade.
+///
+/// Fails with 501 Not Implemented on an extended CONNECT for a protocol other
+/// than WebSocket.
 fn split_request<B: Body>(
     mut request: Request<B>,
-) -> (
-    HttpRequest,
-    B,
-    Option<hyper::upgrade::OnUpgrade>,
-    RequestFlags,
-) {
+) -> Result<
+    (
+        HttpRequest,
+        B,
+        Option<hyper::upgrade::OnUpgrade>,
+        RequestFlags,
+    ),
+    ProxyError,
+> {
     let original_version = request.version();
     let is_upgrade = upgrade_protocol(request.headers()).is_some();
     if !is_upgrade {
         request.headers_mut().remove(header::UPGRADE);
     }
     let is_connect = request.method() == Method::CONNECT;
-    let is_h2_extended_connect = convert_h2_extended_connect_to_upgrade(&mut request);
+    let is_h2_extended_connect = convert_h2_extended_connect_to_upgrade(&mut request)?;
     let upgrade = (is_connect || is_upgrade).then(|| hyper::upgrade::on(&mut request));
     let (parts, body) = request.into_parts();
     let mut request = HttpRequest::from_parts(parts);
@@ -607,7 +643,7 @@ fn split_request<B: Body>(
         is_h2_extended_connect,
         is_upgrade,
     };
-    (request, body, upgrade, flags)
+    Ok((request, body, upgrade, flags))
 }
 
 /// Adds the framing of `body` to `headers` if they have none.
@@ -649,27 +685,82 @@ fn join_cookies(headers: &mut http::HeaderMap) {
     }
 }
 
-fn convert_h2_extended_connect_to_upgrade<B>(request: &mut Request<B>) -> bool {
+/// Turns an HTTP/2 extended CONNECT (RFC 8441) into an HTTP/1 upgrade, and returns whether it did.
+fn convert_h2_extended_connect_to_upgrade<B>(request: &mut Request<B>) -> Result<bool, ProxyError> {
     if request.version() != Version::HTTP_2 {
-        return false;
+        return Ok(false);
     }
-    // Handle HTTP/2 extended CONNECT (RFC 8441) - convert to upgrade-style request.
-    // Extended CONNECT uses :protocol pseudo-header instead of Upgrade header.
-    // A `:protocol` with bytes a header cannot hold keeps the request a plain CONNECT.
-    let protocol = request
-        .extensions()
-        .get::<hyper::ext::Protocol>()
-        .and_then(|protocol| HeaderValue::from_str(protocol.as_str()).ok());
-    let Some(protocol) = protocol else {
-        return false;
+    let Some(protocol) = request.extensions().get::<hyper::ext::Protocol>() else {
+        return Ok(false);
     };
+    // The bridge does the HTTP/1 handshake of WebSocket alone.
+    let protocol = Some(protocol.as_str())
+        .filter(|protocol| is_supported_upgrade(protocol))
+        .and_then(|protocol| HeaderValue::from_str(protocol).ok())
+        .ok_or_else(|| {
+            let error_type = ProxyErrorType::HttpRequestError;
+            let err = anyerr!("Extended CONNECT to an unsupported protocol");
+            ProxyError::with_cause(StatusCode::NOT_IMPLEMENTED, error_type, err)
+        })?;
     debug!(
         ?protocol,
         "extended CONNECT request, converting to upgrade request"
     );
     *request.method_mut() = Method::GET;
     set_upgrade(request.headers_mut(), protocol);
-    true
+    Ok(true)
+}
+
+/// Sets a new `Sec-WebSocket-Key` in `headers` and returns the `Sec-WebSocket-Accept` it needs.
+fn set_websocket_key(headers: &mut http::HeaderMap) -> Result<HeaderValue, ProxyError> {
+    let internal_error = |err: AnyError| {
+        let error_type = ProxyErrorType::ProxyInternalError;
+        ProxyError::with_cause(StatusCode::INTERNAL_SERVER_ERROR, error_type, err)
+    };
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce)
+        .map_err(|err| internal_error(anyerr!("Failed to make a WebSocket key: {err}")))?;
+    let key = BASE64.encode(nonce);
+    let mut sha1 = sha1_smol::Sha1::new();
+    sha1.update(key.as_bytes());
+    sha1.update(WEBSOCKET_GUID);
+    let accept = BASE64.encode(sha1.digest().bytes());
+    let key = HeaderValue::try_from(key).map_err(|err| internal_error(anyerr!(err)))?;
+    headers.insert(header::SEC_WEBSOCKET_KEY, key);
+    HeaderValue::try_from(accept).map_err(|err| internal_error(anyerr!(err)))
+}
+
+/// Checks that the origin's 101 completes the WebSocket handshake, per RFC 6455 Section 4.1.
+///
+/// `accept` must be the only `Sec-WebSocket-Accept`, and a selected protocol
+/// one the request offered.
+fn check_websocket_handshake(
+    request: &http::HeaderMap,
+    response: &http::HeaderMap,
+    accept: &HeaderValue,
+) -> Result<(), ProxyError> {
+    let mut accepts = response.get_all(header::SEC_WEBSOCKET_ACCEPT).iter();
+    let is_accepted = accepts.next() == Some(accept) && accepts.next().is_none();
+    let mut selected = list_items(response, header::SEC_WEBSOCKET_PROTOCOL);
+    let is_offered = match (selected.next(), selected.next()) {
+        (None, _) => true,
+        (Some(protocol), None) => {
+            list_items(request, header::SEC_WEBSOCKET_PROTOCOL).any(|offered| offered == protocol)
+        }
+        (Some(_), Some(_)) => false,
+    };
+    match is_accepted && is_offered {
+        true => Ok(()),
+        false => {
+            let error_type = ProxyErrorType::HttpProtocolError;
+            let err = anyerr!("Origin did not complete the WebSocket handshake");
+            Err(ProxyError::with_cause(
+                StatusCode::BAD_GATEWAY,
+                error_type,
+                err,
+            ))
+        }
+    }
 }
 
 trait SplittableStream: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static {
@@ -1069,7 +1160,7 @@ mod tests {
                 request = request.header(name, value);
             }
             let request = request.body(body).unwrap();
-            let (request, ..) = split_request(request);
+            let (request, ..) = split_request(request).unwrap();
             let header = |name| request.headers.get(name).and_then(|v| v.to_str().ok());
             assert_eq!(header(header::CONTENT_LENGTH), length, "{method}");
             assert_eq!(header(header::TRANSFER_ENCODING), coding, "{method}");

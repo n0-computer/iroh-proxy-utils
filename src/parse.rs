@@ -748,20 +748,27 @@ async fn write_header_section(
     writer.write_all(b"\r\n").await
 }
 
-/// Returns the options the `Connection` fields in `headers` list.
+/// Returns the items of the comma-separated lists in the `name` fields of `headers`.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
-pub(crate) fn connection_options(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+pub(crate) fn list_items(headers: &HeaderMap, name: HeaderName) -> impl Iterator<Item = &str> {
     headers
-        .get_all(header::CONNECTION)
+        .get_all(name)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
         .map(str::trim)
+        .filter(|item| !item.is_empty())
+}
+
+/// Returns the options the `Connection` fields in `headers` list.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn connection_options(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    list_items(headers, header::CONNECTION)
 }
 
 /// Returns whether both proxies forward upgrades to `protocol`.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
-fn is_supported_upgrade(protocol: &str) -> bool {
+pub(crate) fn is_supported_upgrade(protocol: &str) -> bool {
     SUPPORTED_UPGRADE_PROTOCOLS
         .iter()
         .any(|supported| supported.eq_ignore_ascii_case(protocol))
