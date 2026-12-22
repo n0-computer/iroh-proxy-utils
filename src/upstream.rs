@@ -48,7 +48,7 @@ use crate::{
     Authority, HttpResponse,
     parse::{
         HttpProxyRequestKind, HttpRequest, filter_hop_by_hop_headers,
-        filter_hop_by_hop_request_headers, set_upgrade, upgrade_protocol,
+        filter_hop_by_hop_request_headers, is_chunked, set_upgrade, upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
     util::{
@@ -423,9 +423,16 @@ impl UpstreamProxy {
                 .await;
             }
         };
-        if let Err(err) = content_length(&mut req.headers) {
-            debug!("bad request framing: {err:#}");
-            let response = HttpResponse::new(StatusCode::BAD_REQUEST);
+        let framing = match content_length(&mut req.headers) {
+            Ok(_) => is_chunked(&req.headers).map(|_| ()),
+            Err(err) => {
+                debug!("bad request framing: {err:#}");
+                Err(StatusCode::BAD_REQUEST)
+            }
+        };
+        if let Err(status) = framing {
+            debug!(%status, "refused request framing");
+            let response = HttpResponse::new(status);
             let error = ProxyErrorType::HttpRequestError;
             return respond_and_finish(
                 &mut downstream_send,
@@ -874,20 +881,18 @@ async fn forward_response(
         headers: parts.headers,
     };
     // hyper decodes only `chunked`, and frames by it over `Content-Length` (RFC 9112 Section 6.3).
-    if head.headers.contains_key(header::TRANSFER_ENCODING) {
-        let is_chunked = head
-            .headers
-            .get_all(header::TRANSFER_ENCODING)
-            .iter()
-            .all(|coding| coding.as_bytes().eq_ignore_ascii_case(b"chunked"));
-        if !is_chunked {
+    match is_chunked(&head.headers) {
+        Ok(true) => {
+            head.headers.remove(header::CONTENT_LENGTH);
+        }
+        Ok(false) => {}
+        Err(_) => {
             let response =
                 HttpResponse::with_reason(StatusCode::BAD_GATEWAY, "Bad Transfer-Encoding");
             let error = ProxyErrorType::HttpProtocolError;
             respond_and_finish(send, response, error, is_proxy_status_enabled).await?;
             return Err(anyerr!("Origin sent a transfer coding other than chunked"));
         }
-        head.headers.remove(header::CONTENT_LENGTH);
     }
     filter_hop_by_hop_headers(&mut head.headers);
     debug!(?head, "received response from origin");

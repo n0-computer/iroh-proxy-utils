@@ -45,8 +45,8 @@ use crate::{
     ALPN, Authority, inc_by_delta,
     parse::{
         HttpRequest, HttpResponse, X_FORWARDED_HOST, connection_options, filter_hop_by_hop_headers,
-        filter_hop_by_hop_request_headers, is_supported_upgrade, list_items, set_upgrade,
-        upgrade_protocol,
+        filter_hop_by_hop_request_headers, is_chunked, is_supported_upgrade, list_items,
+        set_upgrade, upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType},
     traits::Prebufferable,
@@ -610,8 +610,8 @@ impl DownstreamProxy {
 
 /// Splits `request` into the parts sent upstream, with HTTP/2 extended CONNECT as an upgrade.
 ///
-/// Fails with 501 Not Implemented on an extended CONNECT for a protocol other
-/// than WebSocket.
+/// Fails on a transfer coding other than a single `chunked`, and with 501 on
+/// an extended CONNECT for a protocol other than WebSocket.
 fn split_request<B: Body>(
     mut request: Request<B>,
 ) -> Result<
@@ -623,6 +623,12 @@ fn split_request<B: Body>(
     ),
     ProxyError,
 > {
+    // hyper removes only the chunked framing, so the marker would drop any other coding.
+    is_chunked(request.headers()).map_err(|status| {
+        let error_type = ProxyErrorType::HttpRequestError;
+        let err = anyerr!("Unsupported Transfer-Encoding");
+        ProxyError::with_cause(status, error_type, err)
+    })?;
     let original_version = request.version();
     let is_upgrade = upgrade_protocol(request.headers()).is_some();
     if !is_upgrade {

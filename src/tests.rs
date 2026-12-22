@@ -1382,6 +1382,14 @@ async fn test_upstream_checks_origin_transfer_codings() -> Result {
             "Transfer-Encoding: gzip\r\n\r\nhello",
             StatusCode::BAD_GATEWAY,
         ),
+        (
+            "Transfer-Encoding: chunked, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            StatusCode::BAD_GATEWAY,
+        ),
     ] {
         let (origin_addr, _origin_task) = spawn_canned_origin(
             move |_, _| format!("HTTP/1.1 200 OK\r\n{framing}"),
@@ -1412,6 +1420,51 @@ async fn test_chunked_get_reaches_the_origin_with_its_body() -> Result {
     let (response, body) = send_raw_to_upstream(upstream_id, &head).await?;
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(body, b"origin GET /: hello");
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_proxies_refuse_request_transfer_codings() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
+    for (codings, expected) in [
+        ("Transfer-Encoding: chunked\r\n", StatusCode::OK),
+        (
+            "Transfer-Encoding: gzip, chunked\r\n",
+            StatusCode::NOT_IMPLEMENTED,
+        ),
+        (
+            "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n",
+            StatusCode::NOT_IMPLEMENTED,
+        ),
+        (
+            "Transfer-Encoding: chunked, chunked\r\n",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let head =
+            format!("POST http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n{codings}\r\n");
+        let mut stream = TcpStream::connect(proxy_addr).await?;
+        let request = format!("{head}5\r\nhello\r\n0\r\n\r\n");
+        stream.write_all(request.as_bytes()).await?;
+        let (status, body) = read_http_response(&mut stream).await?;
+        assert_eq!(status, expected.as_u16(), "downstream {codings}");
+        let (response, upstream_body) =
+            send_raw_to_upstream(upstream_id, &format!("{head}hello")).await?;
+        assert_eq!(response.status, expected, "upstream {codings}");
+        if expected == StatusCode::OK {
+            assert_eq!(body, b"origin POST /: hello");
+            assert_eq!(upstream_body, b"origin POST /: hello");
+        }
+    }
     upstream_router.shutdown().await.anyerr()?;
     Ok(())
 }

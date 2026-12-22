@@ -794,6 +794,37 @@ pub(crate) fn upgrade_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
     (lists_upgrade && !has_body && is_supported).then(|| protocol.clone())
 }
 
+/// Returns whether `headers` mark a chunked body, the only transfer coding the proxies forward.
+///
+/// # Errors
+///
+/// Returns 501 Not Implemented for a coding before `chunked`, and 400 Bad
+/// Request for any other list than a single `chunked` (RFC 9112 Section 6).
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn is_chunked(headers: &HeaderMap) -> Result<bool, StatusCode> {
+    if !headers.contains_key(header::TRANSFER_ENCODING) {
+        return Ok(false);
+    }
+    let mut codings = Vec::new();
+    for value in headers.get_all(header::TRANSFER_ENCODING) {
+        let value = value.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+        codings.extend(
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty()),
+        );
+    }
+    let is_chunked = |coding: &&str| coding.eq_ignore_ascii_case("chunked");
+    match codings.as_slice() {
+        [coding] if is_chunked(coding) => Ok(true),
+        [rest @ .., last] if is_chunked(last) && !rest.iter().any(is_chunked) => {
+            Err(StatusCode::NOT_IMPLEMENTED)
+        }
+        _ => Err(StatusCode::BAD_REQUEST),
+    }
+}
+
 /// Sets `Connection: upgrade` and `Upgrade: protocol` in `headers`.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn set_upgrade(headers: &mut HeaderMap, protocol: HeaderValue) {
@@ -815,7 +846,8 @@ pub(crate) fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
 /// Removes the hop-by-hop headers except `Proxy-Authorization`, and `Upgrade` unless `is_upgrade`.
 ///
 /// A proxy calls this on a request it receives, before it sets its own headers.
-/// A chunked body stays marked `chunked`.
+/// A chunked body keeps a single `chunked`, since between the proxies it marks
+/// a body ending at FIN.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn filter_hop_by_hop_request_headers(headers: &mut HeaderMap, is_upgrade: bool) {
     // Transfer-Encoding overrides Content-Length, and the body ends at FIN upstream.
