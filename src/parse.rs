@@ -721,15 +721,29 @@ async fn write_header_section(
     writer.write_all(b"\r\n").await
 }
 
+/// Returns the options the `Connection` fields in `headers` list.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn connection_options(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+}
+
+/// Sets `Connection: upgrade` and `Upgrade: protocol` in `headers`.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn set_upgrade(headers: &mut HeaderMap, protocol: HeaderValue) {
+    headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    headers.insert(header::UPGRADE, protocol);
+}
+
 /// Removes the hop-by-hop headers and those `Connection` lists, per RFC 9110 Section 7.6.1.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
-    let listed: Vec<HeaderName> = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|s| s.split(','))
-        .filter_map(|name| name.trim().parse::<HeaderName>().ok())
+    let listed: Vec<HeaderName> = connection_options(headers)
+        .filter_map(|name| name.parse().ok())
         .collect();
     for name in HOP_BY_HOP_HEADERS.iter().chain(&listed) {
         headers.remove(name);
@@ -761,8 +775,7 @@ pub(crate) fn filter_hop_by_hop_request_headers(headers: &mut HeaderMap, is_upgr
         );
     }
     if let Some(protocol) = protocol {
-        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
-        headers.insert(header::UPGRADE, protocol);
+        set_upgrade(headers, protocol);
     }
 }
 

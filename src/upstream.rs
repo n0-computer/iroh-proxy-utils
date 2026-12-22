@@ -48,7 +48,7 @@ use crate::{
     Authority, HttpResponse,
     parse::{
         HttpProxyRequestKind, HttpRequest, filter_hop_by_hop_headers,
-        filter_hop_by_hop_request_headers,
+        filter_hop_by_hop_request_headers, set_upgrade,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
     util::{
@@ -895,9 +895,7 @@ async fn forward_response(
     if let Some((protocol, recv)) =
         upgrade.filter(|_| head.status == StatusCode::SWITCHING_PROTOCOLS)
     {
-        head.headers
-            .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
-        head.headers.insert(header::UPGRADE, protocol);
+        set_upgrade(&mut head.headers, protocol);
         head.write(&mut tracked).await?;
         let upgraded = on_upgrade.await.std_context("Origin upgrade failed")?;
         let (mut origin_recv, mut origin_send) = tokio::io::split(TokioIo::new(upgraded));

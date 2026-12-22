@@ -42,7 +42,10 @@ pub use self::opts::{
 pub use crate::parse::SrcAddr;
 use crate::{
     ALPN, Authority, inc_by_delta,
-    parse::{HttpRequest, HttpResponse, X_FORWARDED_HOST, filter_hop_by_hop_request_headers},
+    parse::{
+        HttpRequest, HttpResponse, X_FORWARDED_HOST, connection_options,
+        filter_hop_by_hop_request_headers, set_upgrade,
+    },
     proxy_status::{PROXY_STATUS, ProxyErrorType},
     traits::Prebufferable,
     util::{
@@ -626,12 +629,8 @@ fn join_cookies(headers: &mut http::HeaderMap) {
 
 /// Returns whether `headers` ask for an upgrade, with `Connection: upgrade` and no body.
 fn is_upgrade_request(headers: &http::HeaderMap) -> bool {
-    let lists_upgrade = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
+    let lists_upgrade =
+        connection_options(headers).any(|option| option.eq_ignore_ascii_case("upgrade"));
     // An upgrade's body goes out after the response, and an origin may answer only after it.
     let has_body = headers.contains_key(header::TRANSFER_ENCODING)
         || headers
@@ -660,10 +659,7 @@ fn convert_h2_extended_connect_to_upgrade<B>(request: &mut Request<B>) -> bool {
         "extended CONNECT request, converting to upgrade request"
     );
     *request.method_mut() = Method::GET;
-    request.headers_mut().insert(header::UPGRADE, protocol);
-    request
-        .headers_mut()
-        .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    set_upgrade(request.headers_mut(), protocol);
     true
 }
 
