@@ -462,17 +462,13 @@ impl DownstreamProxy {
         let (mut request, body, upgrade, flags) = split_request(request).inspect_err(|_| {
             self.metrics.requests_denied.inc();
         })?;
-        let destination = match opts
+        let destination = opts
             .request_handler
             .handle_request(src_addr, &mut request)
             .await
-        {
-            Ok(destination) => destination,
-            Err(deny) => {
+            .inspect_err(|_| {
                 self.metrics.requests_denied.inc();
-                return Err(ProxyError::from(deny));
-            }
-        };
+            })?;
         // A client sends `Proxy-Authorization` for this proxy, so it stays here.
         request.headers.remove(header::PROXY_AUTHORIZATION);
 
