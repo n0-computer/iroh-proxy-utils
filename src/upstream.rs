@@ -82,7 +82,7 @@ const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const POOL_MAX_IDLE_PER_HOST: usize = 8;
 
 /// Time allowed for a request head.
-const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
+const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Default time an origin may take for a response head once it has the request.
 const RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -211,8 +211,8 @@ impl UpstreamProxy {
                 plain: pooled_client(TimedConnector::new(tcp_connector())),
                 #[cfg(feature = "origin-tls")]
                 tls: None,
-                head_timeout: Some(RESPONSE_HEAD_TIMEOUT),
-                body_timeout: None,
+                response_head_timeout: Some(RESPONSE_HEAD_TIMEOUT),
+                response_body_timeout: None,
                 request_body_timeout: None,
                 tunnel_idle_timeout: None,
             },
@@ -228,7 +228,7 @@ impl UpstreamProxy {
     ///
     /// `None` waits forever, as a long poll may need.
     pub fn with_response_head_timeout(mut self, timeout: Option<Duration>) -> Self {
-        self.http_client.head_timeout = timeout;
+        self.http_client.response_head_timeout = timeout;
         self
     }
 
@@ -237,7 +237,7 @@ impl UpstreamProxy {
     /// The stream to the downstream is reset when the limit passes, as nginx's
     /// `proxy_read_timeout` does.
     pub fn with_response_body_timeout(mut self, timeout: Option<Duration>) -> Self {
-        self.http_client.body_timeout = timeout;
+        self.http_client.response_body_timeout = timeout;
         self
     }
 
@@ -416,7 +416,7 @@ impl UpstreamProxy {
     ) -> Result<()> {
         let mut downstream_recv = Prebuffered::new(downstream_recv, HEADER_SECTION_MAX_LENGTH);
         let peeked = HttpRequest::peek(&mut downstream_recv)
-            .timeout(HEAD_TIMEOUT)
+            .timeout(REQUEST_HEAD_TIMEOUT)
             .await
             .std_context("Timed out reading the request head")?;
         let (request_len, req) = match peeked {
@@ -653,7 +653,7 @@ impl UpstreamProxy {
 
                 let silence = async {
                     is_sent.await.ok();
-                    match http_client.head_timeout {
+                    match http_client.response_head_timeout {
                         Some(timeout) => tokio::time::sleep(timeout).await,
                         None => std::future::pending().await,
                     }
@@ -702,7 +702,7 @@ impl UpstreamProxy {
                     response,
                     upgrade,
                     downstream_send,
-                    http_client.body_timeout,
+                    http_client.response_body_timeout,
                     http_client.tunnel_idle_timeout,
                     &req_metrics,
                     is_proxy_status_enabled,
@@ -723,8 +723,8 @@ struct OriginClient {
     plain: Client<TimedConnector<HttpConnector>, RequestBody>,
     #[cfg(feature = "origin-tls")]
     tls: Option<tls::TlsClients>,
-    head_timeout: Option<Duration>,
-    body_timeout: Option<Duration>,
+    response_head_timeout: Option<Duration>,
+    response_body_timeout: Option<Duration>,
     request_body_timeout: Option<Duration>,
     tunnel_idle_timeout: Option<Duration>,
 }
