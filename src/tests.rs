@@ -712,7 +712,6 @@ async fn test_http_reverse_refuses_ambiguous_hosts_and_origins() -> Result {
 #[traced_test]
 async fn test_http_reverse_checks_the_h2_authority() -> Result {
     use bytes::Bytes;
-    use http_body_util::Empty;
     use hyper::Request;
 
     let listener = TcpListener::bind("localhost:0").await?;
@@ -2458,7 +2457,6 @@ async fn test_listener_closes_clients_without_a_request_head() -> Result {
 #[traced_test]
 async fn test_listener_keeps_long_streams() -> Result {
     use bytes::Bytes;
-    use http_body_util::Empty;
     use hyper::Request;
 
     let listener = TcpListener::bind("localhost:0").await?;
@@ -3004,7 +3002,6 @@ async fn test_websocket_http1_reverse() -> Result {
 async fn test_websocket_h2_forward_connect() -> Result {
     use bytes::Bytes;
     use fastwebsockets::{FragmentCollector, Frame, OpCode, Payload, handshake};
-    use http_body_util::Empty;
     use hyper::Request;
     use hyper_util::rt::TokioIo;
 
@@ -3083,7 +3080,6 @@ async fn test_websocket_h2_forward_connect() -> Result {
 #[traced_test]
 async fn test_h2_extended_connect_refused_by_origin() -> Result {
     use bytes::Bytes;
-    use http_body_util::Empty;
     use hyper::Request;
 
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
@@ -3243,7 +3239,6 @@ async fn test_websocket_upgrades_check_the_switched_protocol() -> Result {
 #[traced_test]
 async fn test_downstream_joins_h2_cookies() -> Result {
     use bytes::Bytes;
-    use http_body_util::Empty;
     use hyper::Request;
 
     let listener = TcpListener::bind("localhost:0").await?;
@@ -3284,7 +3279,6 @@ async fn test_downstream_joins_h2_cookies() -> Result {
 async fn test_websocket_h2_reverse() -> Result {
     use bytes::Bytes;
     use fastwebsockets::{FragmentCollector, Frame, OpCode};
-    use http_body_util::Empty;
     use hyper::Request;
     use hyper_util::rt::TokioIo;
 
