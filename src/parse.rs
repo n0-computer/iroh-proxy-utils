@@ -175,9 +175,7 @@ impl Authority {
 
     #[cfg(feature = "downstream")]
     pub(crate) fn to_connect_request(&self) -> String {
-        let host = &self.host;
-        let port = &self.port;
-        format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n")
+        format!("CONNECT {self} HTTP/1.1\r\nHost: {self}\r\n\r\n")
     }
 }
 
