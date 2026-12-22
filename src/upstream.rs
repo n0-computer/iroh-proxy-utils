@@ -441,7 +441,11 @@ impl UpstreamProxy {
                     respond_and_finish(&mut downstream_send, response).await?;
                     metrics.requests_failed.inc();
                     req_metrics.requests_failed.inc();
-                    return Err(anyerr!("{reason} for {target}"));
+                    return Err(anyerr!(
+                        "{reason} for {}://{}",
+                        origin.scheme(),
+                        origin.authority()
+                    ));
                 }
                 let protocol = req
                     .headers
