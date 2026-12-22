@@ -64,15 +64,15 @@ pub(crate) async fn forward_bidi(
     Ok((r1, r2))
 }
 
-/// Tracks bytes read and reports them via `inc`.
-pub(crate) struct TrackedRead<R, F, G = ()> {
-    inner: R,
+/// An I/O wrapper reporting the bytes read from or written to `inner` via `inc`.
+pub(crate) struct TrackedIo<T, F, G = ()> {
+    inner: T,
     inc: F,
     _guard: Option<G>,
 }
 
-impl<R: AsyncRead + Unpin, F: Fn(u64) + Unpin> TrackedRead<R, F> {
-    pub(crate) fn new(inner: R, inc: F) -> Self {
+impl<T: Unpin, F: Fn(u64) + Unpin> TrackedIo<T, F> {
+    pub(crate) fn new(inner: T, inc: F) -> Self {
         Self {
             inner,
             inc,
@@ -81,14 +81,20 @@ impl<R: AsyncRead + Unpin, F: Fn(u64) + Unpin> TrackedRead<R, F> {
     }
 }
 
-impl<R: AsyncRead + Unpin, F: Fn(u64) + Unpin, G: Unpin> TrackedRead<R, F, G> {
-    // pub(crate) fn into_parts(self) -> (R, F) {
-    //     (self.inner, self.inc)
-    // }
+impl<T: Unpin, F: Fn(u64) + Unpin, G: Unpin> TrackedIo<T, F, G> {
+    #[cfg(feature = "downstream")]
+    pub(crate) fn get_ref(&self) -> &T {
+        &self.inner
+    }
 
     #[cfg(feature = "downstream")]
-    pub(crate) fn with_guard<GG>(self, guard: GG) -> TrackedRead<R, F, GG> {
-        TrackedRead {
+    pub(crate) fn into_inner(self) -> T {
+        self.inner
+    }
+
+    #[cfg(feature = "downstream")]
+    pub(crate) fn with_guard<GG>(self, guard: GG) -> TrackedIo<T, F, GG> {
+        TrackedIo {
             inner: self.inner,
             inc: self.inc,
             _guard: Some(guard),
@@ -97,7 +103,7 @@ impl<R: AsyncRead + Unpin, F: Fn(u64) + Unpin, G: Unpin> TrackedRead<R, F, G> {
 }
 
 impl<R: AsyncRead + Unpin + Send, F: Fn(u64) + Unpin + Send, G: Unpin + Send> Prebufferable
-    for TrackedRead<Prebuffered<R>, F, G>
+    for TrackedIo<Prebuffered<R>, F, G>
 {
     fn is_full(&self) -> bool {
         self.inner.is_full()
@@ -112,17 +118,13 @@ impl<R: AsyncRead + Unpin + Send, F: Fn(u64) + Unpin + Send, G: Unpin + Send> Pr
     }
 
     async fn buffer_more(&mut self) -> tokio::io::Result<usize> {
-        match self.inner.buffer_more().await {
-            Ok(n) => {
-                (self.inc)(n as u64);
-                Ok(n)
-            }
-            Err(err) => Err(err),
-        }
+        let n = self.inner.buffer_more().await?;
+        (self.inc)(n as u64);
+        Ok(n)
     }
 }
 
-impl<R: AsyncRead + Unpin, F: Fn(u64) + Unpin, G: Unpin> AsyncRead for TrackedRead<R, F, G> {
+impl<R: AsyncRead + Unpin, F: Fn(u64) + Unpin, G: Unpin> AsyncRead for TrackedIo<R, F, G> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -178,44 +180,7 @@ impl<R: AsyncRead + Unpin, F: Future> AsyncRead for StoppableRead<R, F> {
     }
 }
 
-/// Tracks bytes written and reports them via `inc`.
-pub(crate) struct TrackedWrite<W, F, G = ()> {
-    inner: W,
-    inc: F,
-    _guard: Option<G>,
-}
-
-impl<W: AsyncWrite + Unpin, F: Fn(u64) + Unpin> TrackedWrite<W, F> {
-    pub(crate) fn new(inner: W, inc: F) -> Self {
-        Self {
-            inner,
-            inc,
-            _guard: None,
-        }
-    }
-}
-impl<W: AsyncWrite + Unpin, F: Fn(u64) + Unpin, G: Unpin> TrackedWrite<W, F, G> {
-    #[cfg(feature = "downstream")]
-    pub(crate) fn get_ref(&self) -> &W {
-        &self.inner
-    }
-
-    #[cfg(feature = "downstream")]
-    pub(crate) fn into_inner(self) -> W {
-        self.inner
-    }
-
-    #[cfg(feature = "downstream")]
-    pub(crate) fn with_guard<GG>(self, guard: GG) -> TrackedWrite<W, F, GG> {
-        TrackedWrite {
-            inner: self.inner,
-            inc: self.inc,
-            _guard: Some(guard),
-        }
-    }
-}
-
-impl<W: AsyncWrite + Unpin, F: Fn(u64) + Unpin, G: Unpin> AsyncWrite for TrackedWrite<W, F, G> {
+impl<W: AsyncWrite + Unpin, F: Fn(u64) + Unpin, G: Unpin> AsyncWrite for TrackedIo<W, F, G> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

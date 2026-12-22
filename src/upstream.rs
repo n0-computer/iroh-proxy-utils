@@ -49,13 +49,13 @@ use crate::{
     Authority, HttpResponse,
     parse::{
         HttpProxyRequestKind, HttpRequest, filter_hop_by_hop_headers,
-        filter_hop_by_hop_request_headers, is_chunked, list_items, set_upgrade, strip_userinfo,
-        upgrade_protocol,
+        filter_hop_by_hop_request_headers, is_chunked, list_items, response_has_content,
+        set_upgrade, strip_userinfo, upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
     util::{
-        HEADER_SECTION_MAX_LENGTH, Prebuffered, StoppableRead, TrackedRead, TrackedWrite,
-        finish_or_reset, forward_bidi,
+        HEADER_SECTION_MAX_LENGTH, Prebuffered, StoppableRead, TrackedIo, finish_or_reset,
+        forward_bidi,
     },
 };
 
@@ -338,16 +338,14 @@ impl UpstreamProxy {
             };
             // A stream is open for the downstream before it is accepted, so waiting
             // for a permit would leave its request hanging.
-            let connection_permit = match &connection_streams {
-                Some(streams) => match streams.clone().try_acquire_owned() {
-                    Ok(permit) => Some(permit),
-                    Err(_) => {
-                        debug!("connection stream limit reached, answering 503");
-                        self.refuse_stream(&mut send).await;
-                        continue;
-                    }
-                },
-                None => None,
+            let connection_permit = connection_streams
+                .as_ref()
+                .map(|streams| streams.clone().try_acquire_owned())
+                .transpose();
+            let Ok(connection_permit) = connection_permit else {
+                debug!("connection stream limit reached, answering 503");
+                self.refuse_stream(&mut send).await;
+                continue;
             };
             let Ok(permit) = self.streams.clone().try_acquire_owned() else {
                 debug!("stream cap reached, answering 503");
@@ -575,10 +573,10 @@ impl UpstreamProxy {
                         let mut origin_recv =
                             StoppableRead::new(origin_recv, downstream_send.stopped());
 
-                        let mut downstream_recv = TrackedRead::new(&mut downstream_recv, |d| {
+                        let mut downstream_recv = TrackedIo::new(&mut downstream_recv, |d| {
                             req_metrics.bytes_to_origin.inc_by(d);
                         });
-                        let mut downstream_send = TrackedWrite::new(downstream_send, |d| {
+                        let mut downstream_send = TrackedIo::new(downstream_send, |d| {
                             req_metrics.bytes_from_origin.inc_by(d);
                         });
 
@@ -830,8 +828,8 @@ async fn forward_bidi_until_idle(
     };
     // Bytes in both directions pass the downstream side, so it alone is watched.
     let activity = Notify::new();
-    let mut downstream_recv = TrackedRead::new(downstream_recv, |_| activity.notify_one());
-    let mut downstream_send = TrackedWrite::new(downstream_send, |_| activity.notify_one());
+    let mut downstream_recv = TrackedIo::new(downstream_recv, |_| activity.notify_one());
+    let mut downstream_send = TrackedIo::new(downstream_send, |_| activity.notify_one());
     let forward = forward_bidi(
         &mut downstream_recv,
         &mut downstream_send,
@@ -865,10 +863,7 @@ async fn write_bytes_response(
     let mut head = HttpResponse::new(parts.status);
     head.headers = parts.headers;
     filter_hop_by_hop_headers(&mut head.headers);
-    // These responses have no content (RFC 9110 Section 6.4.1).
-    let has_content = method != Method::HEAD
-        && parts.status != StatusCode::NO_CONTENT
-        && parts.status != StatusCode::NOT_MODIFIED;
+    let has_content = response_has_content(method, parts.status);
     match has_content {
         true => head
             .headers
@@ -940,7 +935,7 @@ async fn forward_response(
     filter_hop_by_hop_headers(&mut head.headers);
     debug!(status = %head.status, "received response from origin");
     let stopped = send.stopped();
-    let mut tracked = TrackedWrite::new(&mut *send, |d| {
+    let mut tracked = TrackedIo::new(&mut *send, |d| {
         req_metrics.bytes_from_origin.inc_by(d);
     });
     if let Some((protocol, recv)) = upgrade {
@@ -949,7 +944,7 @@ async fn forward_response(
         let upgraded = on_upgrade.await.std_context("Origin upgrade failed")?;
         let (origin_recv, mut origin_send) = tokio::io::split(TokioIo::new(upgraded));
         let mut origin_recv = StoppableRead::new(origin_recv, stopped);
-        let mut recv = TrackedRead::new(recv, |d| {
+        let mut recv = TrackedIo::new(recv, |d| {
             req_metrics.bytes_to_origin.inc_by(d);
         });
         let (to_origin, from_origin) = forward_bidi_until_idle(
@@ -1069,25 +1064,18 @@ fn recv_to_stream(
     let (init, recv) = recv.into_parts();
     let state = (Some(init), recv, stall_timeout);
     stream::unfold(state, async |(mut init, mut recv, stall_timeout)| {
-        let item: io::Result<Bytes> = if let Some(init) = init.take() {
-            Ok(init)
-        } else {
-            let chunk = match stall_timeout {
-                Some(timeout) => match recv.read_chunk(8192).timeout(timeout).await {
-                    Ok(chunk) => chunk,
-                    Err(_) => {
-                        let stalled = Err(io::ErrorKind::TimedOut.into());
-                        return Some((stalled, (None, recv, stall_timeout)));
-                    }
-                },
-                None => recv.read_chunk(8192).await,
-            };
-            match chunk {
-                Err(err) => Err(err.into()),
-                Ok(None) => {
-                    return None;
-                }
-                Ok(Some(chunk)) => Ok(chunk),
+        let item = match init.take() {
+            Some(init) => Ok(init),
+            None => {
+                let read = async { recv.read_chunk(8192).await.map_err(io::Error::from) };
+                let chunk = match stall_timeout {
+                    Some(timeout) => read
+                        .timeout(timeout)
+                        .await
+                        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
+                    None => read.await,
+                };
+                chunk.transpose()?
             }
         };
         Some((item, (None, recv, stall_timeout)))

@@ -177,9 +177,7 @@ impl Authority {
 
     #[cfg(feature = "downstream")]
     pub(crate) fn to_connect_request(&self) -> String {
-        let host = &self.host;
-        let port = &self.port;
-        format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n")
+        format!("CONNECT {self} HTTP/1.1\r\nHost: {self}\r\n\r\n")
     }
 }
 
@@ -303,7 +301,7 @@ impl HttpRequest {
                     return Err(anyerr!("Missing absolute-form request target"));
                 }
                 HttpProxyRequestKind::Absolute {
-                    target: self.uri.clone(),
+                    target: self.uri,
                     method: self.method,
                 }
             }
@@ -344,7 +342,6 @@ impl HttpRequest {
                 ensure_any!(
                     uri.scheme().is_none()
                         && uri.path_and_query().is_none()
-                        && uri.authority().is_some()
                         && uri.authority().and_then(|a| a.port_u16()).is_some(),
                     "Invalid request-target form for CONNECT request"
                 );
@@ -804,12 +801,6 @@ pub(crate) fn list_items(headers: &HeaderMap, name: HeaderName) -> impl Iterator
         .filter(|item| !item.is_empty())
 }
 
-/// Returns the options the `Connection` fields in `headers` list.
-#[cfg(any(feature = "downstream", feature = "upstream"))]
-pub(crate) fn connection_options(headers: &HeaderMap) -> impl Iterator<Item = &str> {
-    list_items(headers, header::CONNECTION)
-}
-
 /// Returns whether both proxies forward upgrades to `protocol`.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn is_supported_upgrade(protocol: &str) -> bool {
@@ -824,8 +815,8 @@ pub(crate) fn is_supported_upgrade(protocol: &str) -> bool {
 /// Any other upgrade is an ordinary request.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn upgrade_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
-    let lists_upgrade =
-        connection_options(headers).any(|option| option.eq_ignore_ascii_case("upgrade"));
+    let lists_upgrade = list_items(headers, header::CONNECTION)
+        .any(|option| option.eq_ignore_ascii_case("upgrade"));
     // An upgrade's body goes out after the response, and an origin may answer only after it.
     let has_body = headers.contains_key(header::TRANSFER_ENCODING)
         || headers
@@ -869,6 +860,14 @@ pub(crate) fn is_chunked(headers: &HeaderMap) -> Result<bool, StatusCode> {
     }
 }
 
+/// Returns whether a `status` response to `method` has content.
+///
+/// Responses to HEAD, 204 No Content and 304 Not Modified have none.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn response_has_content(method: &Method, status: StatusCode) -> bool {
+    method != Method::HEAD && !matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+}
+
 /// Sets `Connection: upgrade` and `Upgrade: protocol` in `headers`.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn set_upgrade(headers: &mut HeaderMap, protocol: HeaderValue) {
@@ -879,7 +878,7 @@ pub(crate) fn set_upgrade(headers: &mut HeaderMap, protocol: HeaderValue) {
 /// Removes the hop-by-hop headers and those `Connection` lists, per RFC 9110 Section 7.6.1.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
-    let listed: Vec<HeaderName> = connection_options(headers)
+    let listed: Vec<HeaderName> = list_items(headers, header::CONNECTION)
         .filter_map(|name| name.parse().ok())
         .collect();
     for name in HOP_BY_HOP_HEADERS.iter().chain(&listed) {
