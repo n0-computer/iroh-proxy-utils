@@ -357,6 +357,46 @@ impl OriginResolver for RejectAsBadRequest {
     }
 }
 
+/// Origin resolver that answers every request with `status` and a body framed wrong.
+struct RespondWith(StatusCode);
+
+impl OriginResolver for RespondWith {
+    async fn resolve(
+        &self,
+        _remote_id: EndpointId,
+        _req: &HttpProxyRequest,
+    ) -> Result<Resolution, Rejection> {
+        let response = http::Response::builder()
+            .status(self.0)
+            .header(http::header::CONTENT_LENGTH, "99")
+            .header(http::header::TRANSFER_ENCODING, "chunked")
+            .header(http::header::CONNECTION, "x-hop")
+            .header("x-hop", "1")
+            .header("x-kept", "1")
+            .body(bytes::Bytes::from_static(b"denied"))
+            .map_err(|_| Rejection::BadRequest)?;
+        Ok(Resolution::Respond(response))
+    }
+}
+
+/// Origin resolver that answers every request with its target as the body.
+struct RespondWithTarget;
+
+impl OriginResolver for RespondWithTarget {
+    async fn resolve(
+        &self,
+        _remote_id: EndpointId,
+        req: &HttpProxyRequest,
+    ) -> Result<Resolution, Rejection> {
+        let target = match &req.kind {
+            HttpProxyRequestKind::Tunnel { target } => target.to_string(),
+            HttpProxyRequestKind::Absolute { target, .. } => target.to_string(),
+        };
+        let response = http::Response::new(bytes::Bytes::from(target));
+        Ok(Resolution::Respond(response))
+    }
+}
+
 // -- Tests --
 
 /// TCP mode: downstream proxy tunnels raw TCP to a fixed upstream destination.
@@ -2051,6 +2091,75 @@ async fn test_cut_off_request_body_never_completes() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_send_request_forwards_bodies_without_framing() -> Result {
+    use http_body_util::BodyExt;
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let full = || http_body_util::Full::new(bytes::Bytes::from_static(b"hello")).boxed();
+    let streaming = || {
+        let frame = Ok(hyper::body::Frame::data(bytes::Bytes::from_static(
+            b"hello",
+        )));
+        http_body_util::StreamBody::new(n0_future::stream::iter([frame])).boxed()
+    };
+    let empty = || http_body_util::Empty::new().boxed();
+    for (method, body, expected) in [
+        (http::Method::GET, full(), "origin GET /body: hello"),
+        (http::Method::POST, streaming(), "origin POST /body: hello"),
+        (http::Method::GET, empty(), "origin GET /body: "),
+    ] {
+        let request = http::Request::builder()
+            .method(method)
+            .uri("/body")
+            .body(body)
+            .anyerr()?;
+        let response = proxy.send_request(&destination, request).await.anyerr()?;
+        let body = response.into_body().collect().await.anyerr()?.to_bytes();
+        assert_eq!(&body[..], expected.as_bytes());
+    }
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_send_request_keeps_an_https_scheme() -> Result {
+    let (upstream_router, upstream_id, _) =
+        spawn_upstream_proxy_with_auth(RespondWithTarget).await?;
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    for (port, uri, target) in [
+        (443, "https://visitor.example/a", "https://site.example/a"),
+        (
+            8443,
+            "https://visitor.example/a",
+            "https://site.example:8443/a",
+        ),
+        (443, "/a", "http://site.example:443/a"),
+        (80, "http://visitor.example/a", "http://site.example/a"),
+    ] {
+        let authority = Authority::new("site.example".to_owned(), port);
+        let destination = EndpointAuthority::new(upstream_id, authority);
+        let request = http::Request::get(uri)
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .anyerr()?;
+        let response = proxy.send_request(&destination, request).await.anyerr()?;
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .anyerr()?
+            .to_bytes();
+        assert_eq!(&body[..], target.as_bytes(), "{uri}");
+    }
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// Redirects from the origin reach the client instead of being followed upstream.
 #[tokio::test]
 #[traced_test]
@@ -2433,6 +2542,60 @@ fn test_target_authority_keeps_the_origin_port() -> Result {
     };
     req.set_target_authority(Authority::new("10.0.0.5".to_owned(), 80))?;
     assert_eq!(req.kind.authority()?.port, 80);
+    Ok(())
+}
+
+const GET_REQUEST: &str = "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
+const HEAD_REQUEST: &str = "HEAD http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
+const CONNECT_REQUEST: &str = "CONNECT site.example:80 HTTP/1.1\r\nHost: site.example:80\r\n\r\n";
+
+#[tokio::test]
+#[traced_test]
+async fn test_direct_responses_are_framed_by_their_body() -> Result {
+    for (head, status, length, body) in [
+        (
+            GET_REQUEST,
+            StatusCode::FORBIDDEN,
+            Some("6"),
+            &b"denied"[..],
+        ),
+        (CONNECT_REQUEST, StatusCode::FORBIDDEN, Some("6"), b"denied"),
+        (HEAD_REQUEST, StatusCode::OK, None, b""),
+        (GET_REQUEST, StatusCode::NO_CONTENT, None, b""),
+        (GET_REQUEST, StatusCode::NOT_MODIFIED, None, b""),
+    ] {
+        let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(RespondWith(status)).await?;
+        let (response, received) = send_raw_to_upstream(upstream_id, head).await?;
+        assert_eq!(response.status, status, "{head}");
+        let header = |name| response.headers.get(name).and_then(|v| v.to_str().ok());
+        assert_eq!(
+            header(http::header::CONTENT_LENGTH.as_str()),
+            length,
+            "{head}"
+        );
+        assert_eq!(received, body, "{head}");
+        assert_eq!(header("x-kept"), Some("1"));
+        for name in ["transfer-encoding", "connection", "x-hop"] {
+            assert_eq!(header(name), None, "{name}");
+        }
+        router.shutdown().await.anyerr()?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_direct_responses_claiming_a_handoff_get_500() -> Result {
+    for (head, status) in [
+        (CONNECT_REQUEST, StatusCode::OK),
+        (GET_REQUEST, StatusCode::SWITCHING_PROTOCOLS),
+    ] {
+        let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(RespondWith(status)).await?;
+        let (response, received) = send_raw_to_upstream(upstream_id, head).await?;
+        assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR, "{head}");
+        assert!(received.is_empty());
+        router.shutdown().await.anyerr()?;
+    }
     Ok(())
 }
 
