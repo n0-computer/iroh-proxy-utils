@@ -68,10 +68,6 @@ async fn spawn_upstream_proxy() -> Result<(Router, EndpointId)> {
     Ok((router, id))
 }
 
-async fn spawn_upstream_proxy_with_metrics() -> Result<(Router, EndpointId, Arc<UpstreamMetrics>)> {
-    spawn_upstream_proxy_with_auth(AcceptAll).await
-}
-
 /// Spawns an upstream iroh proxy with a custom auth handler.
 async fn spawn_upstream_proxy_with_auth(
     auth: impl OriginResolver + 'static,
@@ -91,14 +87,8 @@ async fn spawn_upstream_proxy_with_auth(
 async fn spawn_downstream_proxy(
     mode: ProxyMode,
 ) -> Result<(SocketAddr, EndpointId, AbortOnDropHandle<Result>)> {
-    let endpoint = bind_endpoint().await?;
-    let endpoint_id = endpoint.id();
-    let proxy = DownstreamProxy::new(endpoint, Default::default());
-    let listener = TcpListener::bind("localhost:0").await?;
-    let tcp_addr = listener.local_addr()?;
-    debug!(endpoint_id=%endpoint_id.fmt_short(), %tcp_addr, "spawned downstream proxy");
-    let task = tokio::spawn(async move { proxy.forward_tcp_listener(listener, mode).await });
-    Ok((tcp_addr, endpoint_id, AbortOnDropHandle::new(task)))
+    let (tcp_addr, endpoint_id, _metrics, task) = spawn_downstream_proxy_with_metrics(mode).await?;
+    Ok((tcp_addr, endpoint_id, task))
 }
 
 async fn spawn_downstream_proxy_with_metrics(
@@ -5297,7 +5287,7 @@ mod metrics {
     async fn http_metrics_track_requests() -> Result {
         let (origin_addr, origin_task) = spawn_origin_server_echo_body("origin").await?;
         let (upstream_router, upstream_id, upstream_metrics) =
-            spawn_upstream_proxy_with_metrics().await?;
+            spawn_upstream_proxy_with_auth(AcceptAll).await?;
         let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
         let (proxy_addr, _, downstream_metrics, proxy_task) =
             spawn_downstream_proxy_with_metrics(mode).await?;
@@ -5513,7 +5503,7 @@ mod metrics {
     #[tokio::test]
     #[traced_test]
     async fn upstream_settles_each_request_once() -> Result {
-        let (router, upstream_id, metrics) = spawn_upstream_proxy_with_metrics().await?;
+        let (router, upstream_id, metrics) = spawn_upstream_proxy_with_auth(AcceptAll).await?;
         let (echo_addr, _echo_task) = spawn_echo_server().await?;
         let closed_addr = TcpListener::bind("localhost:0").await?.local_addr()?;
 
