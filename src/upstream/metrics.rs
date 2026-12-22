@@ -91,6 +91,23 @@ impl UpstreamMetrics {
         value.clone()
     }
 
+    /// Counts a request forwarded to `target` as failed.
+    pub(super) fn count_failure(&self, target: &TargetMetrics) {
+        self.requests_failed.inc();
+        target.requests_failed.inc();
+    }
+
+    /// Counts a request forwarded to `target` as completed or failed, by its `result`.
+    pub(super) fn count_outcome<T, E>(&self, target: &TargetMetrics, result: &Result<T, E>) {
+        match result {
+            Ok(_) => {
+                self.requests_completed.inc();
+                target.requests_completed.inc();
+            }
+            Err(_) => self.count_failure(target),
+        }
+    }
+
     /// Calls `f` for each tracked target and its metrics.
     ///
     /// Holds a read lock on the target map for the duration of the call.

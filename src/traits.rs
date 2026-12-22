@@ -4,6 +4,7 @@ use tokio::io;
 
 /// A reader with a buffer for inspecting data before consuming it.
 pub trait Prebufferable: Send + Unpin {
+    /// Returns whether the buffer has reached its size limit.
     fn is_full(&self) -> bool;
     /// Returns the unconsumed buffered bytes.
     fn buffer(&self) -> &[u8];

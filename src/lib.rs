@@ -18,8 +18,8 @@
 //! Communication between downstream and upstream uses HTTP/1.1 over QUIC bidirectional
 //! streams. The protocol supports:
 //!
-//! - **CONNECT tunneling** (RFC 9110 §9.3.6): For opaque TCP tunnels
-//! - **Absolute-form requests** (RFC 9110 §7.1): For HTTP forward proxying
+//! - **CONNECT tunneling** (RFC 9110 Section 9.3.6): For opaque TCP tunnels
+//! - **Absolute-form requests** (RFC 9112 Section 3.2.2): For HTTP forward proxying
 //!
 //! # Example
 //!

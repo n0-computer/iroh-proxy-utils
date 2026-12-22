@@ -1878,10 +1878,6 @@ async fn test_websocket_http1_forward_absolute() -> Result {
 }
 
 /// WebSocket through HTTP/1.1 reverse proxy (upgrade passthrough).
-///
-/// NOTE: This test is currently ignored because the proxy strips Connection/Upgrade
-/// headers as hop-by-hop headers per RFC 9110. For WebSocket upgrade passthrough to work,
-/// the proxy would need special handling to preserve these headers for upgrade requests.
 #[tokio::test]
 #[traced_test]
 async fn test_websocket_http1_reverse() -> Result {
@@ -1938,12 +1934,6 @@ async fn test_websocket_http1_reverse() -> Result {
 /// WebSocket through HTTP/2 forward proxy using CONNECT tunnel.
 /// HTTP/2 clients establish a CONNECT tunnel first, then do HTTP/1.1 WebSocket
 /// upgrade inside the tunnel.
-///
-/// NOTE: This test is currently ignored because hyper's HTTP/2 CONNECT tunnel
-/// doesn't properly support WebSocket upgrade in the tunnel. The CONNECT
-/// succeeds but the subsequent HTTP/1.1 WebSocket handshake fails.
-/// For HTTP/2 WebSocket support, use extended CONNECT (RFC 8441) which
-/// the proxy doesn't currently support.
 #[tokio::test]
 #[traced_test]
 async fn test_websocket_h2_forward_connect() -> Result {
@@ -2029,8 +2019,6 @@ async fn test_websocket_h2_forward_connect() -> Result {
 }
 
 /// WebSocket through HTTP/2 reverse proxy using extended CONNECT (RFC 8441).
-///
-/// Tests HTTP/2 extended CONNECT (RFC 8441) for WebSocket via reverse proxy.
 #[tokio::test]
 #[traced_test]
 async fn test_websocket_h2_reverse() -> Result {
@@ -3399,164 +3387,123 @@ async fn test_direct_responses_claiming_a_handoff_get_500() -> Result {
 }
 
 mod origin_server {
-    use std::{convert::Infallible, sync::Arc};
+    use std::{convert::Infallible, error::Error};
 
     use fastwebsockets::{FragmentCollector, Frame, OpCode, Payload, WebSocketError};
     use http::HeaderValue;
     use http_body_util::{BodyExt, Empty, Full};
-    use hyper::{Request, Response, body::Bytes, server::conn::http1, service::service_fn};
+    use hyper::{
+        Request, Response,
+        body::{Body, Bytes, Incoming},
+        server::conn::http1,
+        service::service_fn,
+    };
     use hyper_util::rt::TokioIo;
     use tokio::net::TcpListener;
     use tracing::debug;
 
-    /// Returns "{label} {METHOD} {PATH}" as response body.
-    pub(super) async fn run(listener: TcpListener, label: &'static str) {
-        let label = Arc::new(label);
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let io = TokioIo::new(stream);
-            let label = label.clone();
+    /// Serves each connection to `listener` with `handler`, with upgrades.
+    async fn serve<F, Fut, B, E>(listener: TcpListener, handler: F)
+    where
+        F: Fn(Request<Incoming>) -> Fut + Clone + Send + 'static,
+        Fut: Future<Output = Result<Response<B>, E>> + Send + 'static,
+        B: Body + Send + 'static,
+        B::Data: Send,
+        B::Error: Into<Box<dyn Error + Send + Sync>>,
+        E: Into<Box<dyn Error + Send + Sync>>,
+    {
+        while let Ok((stream, _)) = listener.accept().await {
+            let handler = handler.clone();
             tokio::task::spawn(async move {
-                let handler = move |req: Request<hyper::body::Incoming>| {
-                    let label = label.clone();
-                    debug!("origin {label}: {req:?}");
-                    async move {
-                        let body = format!("{} {} {}", *label, req.method(), req.uri().path());
-                        let len = body.len();
-                        let mut res = Response::new(Full::new(Bytes::from(body)));
-                        res.headers_mut().insert(
-                            http::header::CONTENT_LENGTH,
-                            HeaderValue::from_str(&len.to_string()).unwrap(),
-                        );
-
-                        Ok::<_, Infallible>(res)
-                    }
-                };
                 let _ = http1::Builder::new()
-                    .serve_connection(io, service_fn(handler))
+                    .serve_connection(TokioIo::new(stream), service_fn(handler))
+                    .with_upgrades()
                     .await;
             });
         }
+    }
+
+    /// Returns "{label} {METHOD} {PATH}" as response body.
+    pub(super) async fn run(listener: TcpListener, label: &'static str) {
+        serve(listener, move |req| async move {
+            debug!("origin {label}: {req:?}");
+            let body = format!("{label} {} {}", req.method(), req.uri().path());
+            let len = body.len();
+            let mut res = Response::new(Full::new(Bytes::from(body)));
+            res.headers_mut().insert(
+                http::header::CONTENT_LENGTH,
+                HeaderValue::from_str(&len.to_string()).unwrap(),
+            );
+            Ok::<_, Infallible>(res)
+        })
+        .await
     }
 
     /// Returns the request's `Host` as response body.
     pub(super) async fn run_echo_host(listener: TcpListener) {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::task::spawn(async move {
-                let handler = |req: Request<hyper::body::Incoming>| async move {
-                    let host = req.headers()[http::header::HOST].as_bytes().to_vec();
-                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(host))))
-                };
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service_fn(handler))
-                    .await;
-            });
-        }
+        serve(listener, |req| async move {
+            let host = req.headers()[http::header::HOST].as_bytes().to_vec();
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(host))))
+        })
+        .await
     }
 
     /// Returns the request's headers as `name: value` lines.
     pub(super) async fn run_echo_headers(listener: TcpListener) {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::task::spawn(async move {
-                let handler = |req: Request<hyper::body::Incoming>| async move {
-                    let lines: String = req
-                        .headers()
-                        .iter()
-                        .map(|(name, value)| format!("{name}: {}\n", value.to_str().unwrap()))
-                        .collect();
-                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(lines))))
-                };
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service_fn(handler))
-                    .await;
-            });
-        }
+        serve(listener, |req| async move {
+            let lines: String = req
+                .headers()
+                .iter()
+                .map(|(name, value)| format!("{name}: {}\n", value.to_str().unwrap()))
+                .collect();
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(lines))))
+        })
+        .await
     }
 
     /// Redirects every request to `/landed?a#b` on the request's `Host`, by https for `.../https`.
     pub(super) async fn run_redirect_to_host(listener: TcpListener) {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
+        serve(listener, |req| async move {
+            let host = req.headers()[http::header::HOST].to_str().unwrap();
+            let scheme = match req.uri().path().ends_with("/https") {
+                true => "https",
+                false => "http",
             };
-            tokio::task::spawn(async move {
-                let handler = |req: Request<hyper::body::Incoming>| async move {
-                    let host = req.headers()[http::header::HOST].to_str().unwrap();
-                    let scheme = match req.uri().path().ends_with("/https") {
-                        true => "https",
-                        false => "http",
-                    };
-                    let location = format!("{scheme}://{host}/landed?a#b");
-                    let mut res = Response::new(Empty::<Bytes>::new());
-                    *res.status_mut() = http::StatusCode::FOUND;
-                    res.headers_mut().insert(
-                        http::header::LOCATION,
-                        HeaderValue::from_str(&location).unwrap(),
-                    );
-                    Ok::<_, Infallible>(res)
-                };
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service_fn(handler))
-                    .await;
-            });
-        }
+            let location = format!("{scheme}://{host}/landed?a#b");
+            let mut res = Response::new(Empty::<Bytes>::new());
+            *res.status_mut() = http::StatusCode::FOUND;
+            res.headers_mut().insert(
+                http::header::LOCATION,
+                HeaderValue::from_str(&location).unwrap(),
+            );
+            Ok::<_, Infallible>(res)
+        })
+        .await
     }
 
     /// Redirects every request to `/landed`.
     pub(super) async fn run_redirect(listener: TcpListener) {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::task::spawn(async move {
-                let handler = |_req: Request<hyper::body::Incoming>| async {
-                    let mut res = Response::new(Empty::<Bytes>::new());
-                    *res.status_mut() = http::StatusCode::FOUND;
-                    res.headers_mut()
-                        .insert(http::header::LOCATION, HeaderValue::from_static("/landed"));
-                    Ok::<_, Infallible>(res)
-                };
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service_fn(handler))
-                    .await;
-            });
-        }
+        serve(listener, |_req| async {
+            let mut res = Response::new(Empty::<Bytes>::new());
+            *res.status_mut() = http::StatusCode::FOUND;
+            res.headers_mut()
+                .insert(http::header::LOCATION, HeaderValue::from_static("/landed"));
+            Ok::<_, Infallible>(res)
+        })
+        .await
     }
 
     /// Returns "{label} {METHOD} {PATH}: {BODY}" as response body.
     pub(super) async fn run_echo_body(listener: TcpListener, label: &'static str) {
-        let label = Arc::new(label);
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let io = TokioIo::new(stream);
-            let label = label.clone();
-            tokio::task::spawn(async move {
-                let handler = move |req: Request<hyper::body::Incoming>| {
-                    let label = label.clone();
-                    async move {
-                        let method = req.method().clone();
-                        let path = req.uri().path().to_string();
-                        let body_bytes = req.collect().await.unwrap().to_bytes();
-                        let body_str = String::from_utf8_lossy(&body_bytes);
-                        let response = format!("{} {} {}: {}", *label, method, path, body_str);
-                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(response))))
-                    }
-                };
-                let _ = http1::Builder::new()
-                    .serve_connection(io, service_fn(handler))
-                    .await;
-            });
-        }
+        serve(listener, move |req| async move {
+            let method = req.method().clone();
+            let path = req.uri().path().to_string();
+            let body_bytes = req.collect().await.unwrap().to_bytes();
+            let body_str = String::from_utf8_lossy(&body_bytes);
+            let response = format!("{label} {method} {path}: {body_str}");
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(response))))
+        })
+        .await
     }
 
     /// WebSocket echo server that echoes text messages back.
@@ -3564,53 +3511,33 @@ mod origin_server {
     /// - `/ws` - WebSocket upgrade endpoint that echoes text messages
     /// - Other paths - Returns normal HTTP response
     pub(super) async fn run_with_websocket(listener: TcpListener, label: &'static str) {
-        let label = Arc::new(label);
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let io = TokioIo::new(stream);
-            let label = label.clone();
-            tokio::task::spawn(async move {
-                let handler = move |mut req: Request<hyper::body::Incoming>| {
-                    let label = label.clone();
-                    debug!("origin {label}: {req:?}");
-                    async move {
-                        let path = req.uri().path().to_string();
+        serve(listener, move |mut req| async move {
+            debug!("origin {label}: {req:?}");
+            let path = req.uri().path().to_string();
 
-                        // Check if this is a WebSocket upgrade request to /ws
-                        if path == "/ws" && fastwebsockets::upgrade::is_upgrade_request(&req) {
-                            let (response, fut) =
-                                fastwebsockets::upgrade::upgrade(&mut req).unwrap();
-                            tokio::spawn(async move {
-                                if let Err(e) = handle_websocket(fut).await {
-                                    debug!("WebSocket error: {e:?}");
-                                }
-                            });
-                            return Ok(
-                                response.map(|_| Empty::new().map_err(|e| match e {}).boxed())
-                            );
-                        }
-
-                        // Normal HTTP response
-                        let body = format!("{} {} {}", *label, req.method(), path);
-                        let len = body.len();
-                        let mut res = Response::new(
-                            Full::new(Bytes::from(body)).map_err(|e| match e {}).boxed(),
-                        );
-                        res.headers_mut().insert(
-                            http::header::CONTENT_LENGTH,
-                            HeaderValue::from_str(&len.to_string()).unwrap(),
-                        );
-                        Ok::<_, WebSocketError>(res)
+            // Check if this is a WebSocket upgrade request to /ws
+            if path == "/ws" && fastwebsockets::upgrade::is_upgrade_request(&req) {
+                let (response, fut) = fastwebsockets::upgrade::upgrade(&mut req).unwrap();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_websocket(fut).await {
+                        debug!("WebSocket error: {e:?}");
                     }
-                };
-                let _ = http1::Builder::new()
-                    .serve_connection(io, service_fn(handler))
-                    .with_upgrades()
-                    .await;
-            });
-        }
+                });
+                return Ok(response.map(|_| Empty::new().map_err(|e| match e {}).boxed()));
+            }
+
+            // Normal HTTP response
+            let body = format!("{label} {} {path}", req.method());
+            let len = body.len();
+            let mut res =
+                Response::new(Full::new(Bytes::from(body)).map_err(|e| match e {}).boxed());
+            res.headers_mut().insert(
+                http::header::CONTENT_LENGTH,
+                HeaderValue::from_str(&len.to_string()).unwrap(),
+            );
+            Ok::<_, WebSocketError>(res)
+        })
+        .await
     }
 
     async fn handle_websocket(

@@ -78,7 +78,7 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default time an origin may take for a response head once it has the request.
 const RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Supported HTTP upgrade protocols. Only these will be forwarded with upgrade support.
+/// Upgrade protocols the upstream forwards as upgrades.
 const SUPPORTED_UPGRADE_PROTOCOLS: &[&str] = &["websocket"];
 
 /// Hop-by-hop headers that MUST NOT be forwarded by proxies per RFC 9110 Section 7.6.1.
@@ -115,11 +115,11 @@ type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
 ///
 /// # TLS
 ///
-/// Origins are plain HTTP unless the resolver returns one
-/// [with TLS](Origin::with_tls), and TLS is off until
-/// `with_origin_tls` of the `origin-tls` feature enables it. A TLS
-/// origin while TLS is off, or an `https` target forwarded to a plain origin,
-/// answers 502 Bad Gateway.
+/// Origins use plain HTTP unless the resolver returns one
+/// [with TLS](Origin::with_tls). TLS to origins is off until
+/// `with_origin_tls`, from the `origin-tls` feature, enables it. The proxy
+/// answers 502 Bad Gateway for a TLS origin while TLS is off, and for an
+/// `https` target forwarded to a plain origin.
 ///
 /// # Timeouts
 ///
@@ -240,7 +240,7 @@ impl UpstreamProxy {
         self
     }
 
-    /// Enables TLS to origins [with TLS](Origin::with_tls), off by default.
+    /// Enables TLS for origins marked [with TLS](Origin::with_tls), off by default.
     #[cfg(feature = "origin-tls")]
     pub fn with_origin_tls(mut self, tls: OriginTls) -> Self {
         self.http_client.tls = Some(tls::TlsClients::new(tls));
@@ -466,8 +466,7 @@ impl UpstreamProxy {
                 match connect_origin(&authority).await {
                     Err(err) => {
                         warn!("Failed to connect to origin server: {err:#}");
-                        metrics.requests_failed.inc();
-                        req_metrics.requests_failed.inc();
+                        metrics.count_failure(&req_metrics);
                         let error = ProxyErrorType::from_connect_error(&err);
                         error_response_and_finish(downstream_send, error, is_proxy_status_enabled)
                             .await?;
@@ -476,7 +475,7 @@ impl UpstreamProxy {
                     Ok(tcp_stream) => {
                         debug!(%authority, "connected to origin");
                         HttpResponse::with_reason(StatusCode::OK, "Connection Established")
-                            .write(&mut downstream_send, true)
+                            .write(&mut downstream_send)
                             .await
                             .context("Failed to write CONNECT response to downstream")?;
                         let (mut origin_recv, mut origin_send) = tcp_stream.into_split();
@@ -488,26 +487,17 @@ impl UpstreamProxy {
                             req_metrics.bytes_from_origin.inc_by(d);
                         });
 
-                        match forward_bidi(
+                        let res = forward_bidi(
                             &mut downstream_recv,
                             &mut downstream_send,
                             &mut origin_recv,
                             &mut origin_send,
                         )
-                        .await
-                        {
-                            Ok((to_origin, from_origin)) => {
-                                metrics.requests_completed.inc();
-                                req_metrics.requests_completed.inc();
-                                debug!(to_origin, from_origin, "finish");
-                                Ok(())
-                            }
-                            Err(err) => {
-                                metrics.requests_failed.inc();
-                                req_metrics.requests_failed.inc();
-                                Err(err)
-                            }
-                        }
+                        .await;
+                        metrics.count_outcome(&req_metrics, &res);
+                        let (to_origin, from_origin) = res?;
+                        debug!(to_origin, from_origin, "finish");
+                        Ok(())
                     }
                 }
             }
@@ -527,8 +517,7 @@ impl UpstreamProxy {
                         is_proxy_status_enabled,
                     )
                     .await?;
-                    metrics.requests_failed.inc();
-                    req_metrics.requests_failed.inc();
+                    metrics.count_failure(&req_metrics);
                     return Err(anyerr!(
                         "{reason} for {}://{}",
                         origin.scheme(),
@@ -610,8 +599,7 @@ impl UpstreamProxy {
                             is_proxy_status_enabled,
                         )
                         .await?;
-                        metrics.requests_failed.inc();
-                        req_metrics.requests_failed.inc();
+                        metrics.count_failure(&req_metrics);
                         bail_any!("Timed out waiting for the origin's response head");
                     }
                 };
@@ -627,16 +615,14 @@ impl UpstreamProxy {
                             is_proxy_status_enabled,
                         )
                         .await?;
-                        metrics.requests_failed.inc();
-                        req_metrics.requests_failed.inc();
+                        metrics.count_failure(&req_metrics);
                         return Err(err).std_context("Request body stalled");
                     }
                     Err(err) => {
                         let error = ProxyErrorType::from_client_error(&err);
                         error_response_and_finish(downstream_send, error, is_proxy_status_enabled)
                             .await?;
-                        metrics.requests_failed.inc();
-                        req_metrics.requests_failed.inc();
+                        metrics.count_failure(&req_metrics);
                         return Err(err).anyerr();
                     }
                 };
@@ -650,18 +636,8 @@ impl UpstreamProxy {
                     is_proxy_status_enabled,
                 )
                 .await;
-                match res {
-                    Ok(()) => {
-                        metrics.requests_completed.inc();
-                        req_metrics.requests_completed.inc();
-                        Ok(())
-                    }
-                    Err(err) => {
-                        metrics.requests_failed.inc();
-                        req_metrics.requests_failed.inc();
-                        Err(err)
-                    }
-                }
+                metrics.count_outcome(&req_metrics, &res);
+                res
             }
         }
     }
@@ -777,34 +753,24 @@ async fn connect_origin(authority: &Authority) -> io::Result<TcpStream> {
 /// Removes hop-by-hop headers and frames the response by its body.
 async fn write_bytes_response(
     method: &Method,
-    response: http::Response<bytes::Bytes>,
+    response: Response<Bytes>,
     send: &mut SendStream,
 ) -> Result<()> {
-    let (mut parts, body) = response.into_parts();
-    filter_hop_by_hop_headers(&mut parts.headers);
+    let (parts, body) = response.into_parts();
+    let mut head = HttpResponse::new(parts.status);
+    head.headers = parts.headers;
+    filter_hop_by_hop_headers(&mut head.headers);
     // These responses have no content (RFC 9110 Section 6.4.1).
     let has_content = method != Method::HEAD
         && parts.status != StatusCode::NO_CONTENT
         && parts.status != StatusCode::NOT_MODIFIED;
     match has_content {
-        true => parts
+        true => head
             .headers
-            .insert(http::header::CONTENT_LENGTH, HeaderValue::from(body.len())),
-        false => parts.headers.remove(http::header::CONTENT_LENGTH),
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(body.len())),
+        false => head.headers.remove(header::CONTENT_LENGTH),
     };
-    let mut head = format!(
-        "HTTP/1.1 {} {}\r\n",
-        parts.status.as_u16(),
-        parts.status.canonical_reason().unwrap_or("")
-    );
-    for (name, value) in parts.headers.iter() {
-        head.push_str(name.as_str());
-        head.push_str(": ");
-        head.push_str(value.to_str().unwrap_or_default());
-        head.push_str("\r\n");
-    }
-    head.push_str("\r\n");
-    send.write_all(head.as_bytes()).await.anyerr()?;
+    head.write(send).await.anyerr()?;
     if has_content {
         send.write_all(&body).await.anyerr()?;
     }
@@ -860,7 +826,7 @@ async fn forward_response(
         head.headers
             .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
         head.headers.insert(header::UPGRADE, protocol);
-        head.write(&mut tracked, true).await?;
+        head.write(&mut tracked).await?;
         let upgraded = on_upgrade.await.std_context("Origin upgrade failed")?;
         let (mut origin_recv, mut origin_send) = tokio::io::split(TokioIo::new(upgraded));
         let mut recv = TrackedRead::new(recv, |d| {
@@ -871,7 +837,7 @@ async fn forward_response(
         debug!(to_origin, from_origin, "upgrade connection finished");
         return Ok(());
     }
-    head.write(&mut tracked, true).await?;
+    head.write(&mut tracked).await?;
     let result = async {
         let mut total = 0;
         loop {
@@ -909,7 +875,7 @@ async fn error_response_and_finish(
     respond_and_finish(&mut send, response, error, is_proxy_status_enabled).await
 }
 
-/// Writes `response` with no body and a `Proxy-Status` for `error` if on, then finishes `send`.
+/// Writes `response` with no body and an optional `Proxy-Status` for `error`, then finishes `send`.
 async fn respond_and_finish(
     send: &mut SendStream,
     mut response: HttpResponse,
@@ -923,7 +889,7 @@ async fn respond_and_finish(
     }
     response
         .no_body()
-        .write(send, true)
+        .write(send)
         .await
         .inspect_err(|err| warn!("Failed to write response to downstream: {err:#}"))
         .ok();
@@ -931,10 +897,10 @@ async fn respond_and_finish(
     Ok(())
 }
 
-/// Returns the length `Content-Length` gives, collapsed to a single value per RFC 9112 Section 6.3.
+/// Collapses `Content-Length` to a single value per RFC 9112 Section 6.3, and returns it.
 ///
-/// Fails on ambiguous framing: conflicting or invalid values, or one next to
-/// `Transfer-Encoding`.
+/// Fails on ambiguous framing: conflicting or invalid values, or a length
+/// next to `Transfer-Encoding`.
 fn content_length(headers: &mut HeaderMap<HeaderValue>) -> Result<Option<u64>> {
     let mut length = None;
     for value in headers.get_all(header::CONTENT_LENGTH) {
@@ -977,7 +943,9 @@ fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
     }
 }
 
-// Converts a [`Prebuffered`] recv stream into a stream of [`Bytes`], failing a read stalled for `stall_timeout`.
+/// Converts a [`Prebuffered`] recv stream into a stream of [`Bytes`].
+///
+/// A read that stalls for `stall_timeout` fails.
 fn recv_to_stream(
     recv: Prebuffered<RecvStream>,
     stall_timeout: Option<Duration>,

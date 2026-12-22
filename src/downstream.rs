@@ -131,7 +131,10 @@ impl DownstreamProxy {
 
     /// Opens a CONNECT tunnel to the upstream proxy and returns the client streams.
     ///
-    /// Note: any non-`200 OK` response from upstream is returned as a `ProxyError`.
+    /// # Errors
+    ///
+    /// Fails if the upstream cannot be reached, or answers with a status other
+    /// than 200 OK. [`ProxyError::response_status`] then holds that status.
     pub async fn create_tunnel(
         &self,
         destination: &EndpointAuthority,
@@ -143,9 +146,7 @@ impl DownstreamProxy {
         send.write_all(destination.authority.to_connect_request().as_bytes())
             .await?;
         let mut recv = Prebuffered::new(recv, HEADER_SECTION_MAX_LENGTH);
-        let response = HttpResponse::read(&mut recv)
-            .await
-            .map_err(ProxyError::bad_gateway)?;
+        let response = read_response(&mut recv).await?;
         debug!(status=%response.status, "response from upstream");
         if response.status != StatusCode::OK {
             Err(ProxyError::new(
@@ -305,30 +306,31 @@ impl DownstreamProxy {
 
     /// Sends `request` to `destination` over iroh and returns the upstream's response.
     ///
-    /// The request target is rewritten to absolute form for the destination's
-    /// authority. `X-Forwarded-Host` is replaced by the original `Host`, or else
-    /// the URI authority, unless turned off with [`Self::with_forwarded_host`].
-    /// The caller filters the client's other forwarded headers. An `https`
-    /// request URI keeps its scheme, and any other becomes `http`. The
-    /// upstream's resolver must forward an `https` request to an origin with
-    /// `Origin::with_tls`, or it gets 502 Bad Gateway.
-    /// No `X-Forwarded-For` or `Via` is added. A request upgrading its
-    /// connection, such as a WebSocket handshake or an HTTP/2 extended
-    /// CONNECT, is joined with the upstream once the upgrade is accepted. The
-    /// join needs hyper's `OnUpgrade` extension, as set by a hyper server with
-    /// upgrades enabled. Plain CONNECT requests are refused, see
-    /// [`Self::create_tunnel`] for tunnels.
+    /// The request target becomes an absolute-form URI with the destination's
+    /// authority. An `https` request URI keeps its scheme, and any other
+    /// becomes `http`. The upstream's resolver must forward an `https` request
+    /// to an origin with `Origin::with_tls`, or it gets 502 Bad Gateway.
     ///
-    /// The upstream's own refusals, such as 403 Forbidden from its resolver,
+    /// `X-Forwarded-Host` gets the original `Host`, or the URI authority if
+    /// there is no `Host`. [`Self::with_forwarded_host`] turns this off. The
+    /// caller filters the client's other forwarded headers, and no
+    /// `X-Forwarded-For` or `Via` is added.
+    ///
+    /// A WebSocket handshake, an HTTP/2 extended CONNECT or another upgrade is
+    /// joined with the upstream once the upstream accepts it. The join needs
+    /// hyper's `OnUpgrade` extension. A hyper server sets it when upgrades are
+    /// enabled. Use [`Self::create_tunnel`] for CONNECT tunnels.
+    ///
+    /// Refusals from the upstream, such as 403 Forbidden from its resolver,
     /// arrive as responses with an RFC 9209 `Proxy-Status`.
-    /// [`HttpProxyOpts::proxy_status`] does not apply, and the caller keeps or
-    /// removes the header.
+    /// [`HttpProxyOpts::proxy_status`] does not apply here, so the caller keeps
+    /// or removes the header.
     ///
     /// # Errors
     ///
     /// Fails with 400 Bad Request on a plain CONNECT, or if the destination's
-    /// authority is not a valid URI authority. Fails if the destination cannot
-    /// be reached or sends no valid response head.
+    /// authority is not a valid URI authority. Also fails if the destination
+    /// cannot be reached or sends no valid response head.
     /// [`ProxyError::response_status`] gives the status for the client.
     pub async fn send_request<B>(
         &self,
@@ -473,13 +475,9 @@ impl DownstreamProxy {
         let response = if let Some(upgrade_fut) = upgrade {
             // For upgrade requests: First read the response to see if the upgrade was accepted.
             // Only then forward the request body as upgrade stream.
-            let mut response = match read_response(&mut upstream_recv).await {
-                Ok(response) => response,
-                Err(err) => {
-                    metrics.requests_failed.inc();
-                    return Err(err.into());
-                }
-            };
+            let mut response = read_response(&mut upstream_recv).await.inspect_err(|_| {
+                metrics.requests_failed.inc();
+            })?;
             debug!(?response, "read connect response");
 
             if is_h2_extended_connect && response.status == StatusCode::SWITCHING_PROTOCOLS {
@@ -507,13 +505,9 @@ impl DownstreamProxy {
         } else {
             // For non-upgrade requests: Forward the body and read the response concurrently.
             spawn(forward_hyper_body_and_finish(body, upstream_send));
-            let response = match read_response(&mut upstream_recv).await {
-                Ok(response) => response,
-                Err(err) => {
-                    metrics.requests_failed.inc();
-                    return Err(err.into());
-                }
-            };
+            let response = read_response(&mut upstream_recv).await.inspect_err(|_| {
+                metrics.requests_failed.inc();
+            })?;
             debug!(
                 status = %response.status,
                 "received response header from upstream"
@@ -763,7 +757,7 @@ struct ProxyErrorCause {
 /// Body of the responses the downstream proxy returns, as from [`DownstreamProxy::send_request`].
 pub type ResponseBody = BoxBody<Bytes, io::Error>;
 
-/// Kind of a request being forwarded, for logs and the upgrade handling.
+/// The version and kind of a forwarded request, for metrics, logs and upgrade handling.
 #[derive(Debug, Clone, Copy)]
 struct RequestFlags {
     original_version: Version,
