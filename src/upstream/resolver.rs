@@ -217,9 +217,9 @@ impl Origin {
         Ok(())
     }
 
-    /// Maps `Location` and `Content-Location` naming the origin in `headers` of its response.
+    /// Maps the `Location` and `Content-Location` in response `headers` if they name the origin.
     ///
-    /// Without a public URL, they map to `scheme` URLs of `requested`.
+    /// Without a public URL, they map to a `scheme` URL at `requested`.
     pub(crate) fn map_locations(
         &self,
         headers: &mut HeaderMap,
@@ -314,7 +314,7 @@ pub enum Rejection {
     TokenExpired,
     /// The resolver denied this request.
     Forbidden,
-    /// Request is invalid for the authentication scheme.
+    /// The request is invalid.
     BadRequest,
 }
 

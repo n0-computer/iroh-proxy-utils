@@ -91,7 +91,9 @@ impl HttpProxyOpts {
         self
     }
 
-    /// Sets whether the proxy adds a `Proxy-Status` and forwards the upstream's, on by default.
+    /// Sets whether the proxy adds `Proxy-Status` to its error responses, on by default.
+    ///
+    /// The upstream's `Proxy-Status` is kept when on and removed when off.
     pub fn proxy_status(mut self, is_enabled: bool) -> Self {
         self.is_proxy_status_enabled = is_enabled;
         self

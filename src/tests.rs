@@ -1878,10 +1878,6 @@ async fn test_websocket_http1_forward_absolute() -> Result {
 }
 
 /// WebSocket through HTTP/1.1 reverse proxy (upgrade passthrough).
-///
-/// NOTE: This test is currently ignored because the proxy strips Connection/Upgrade
-/// headers as hop-by-hop headers per RFC 9110. For WebSocket upgrade passthrough to work,
-/// the proxy would need special handling to preserve these headers for upgrade requests.
 #[tokio::test]
 #[traced_test]
 async fn test_websocket_http1_reverse() -> Result {
@@ -1938,12 +1934,6 @@ async fn test_websocket_http1_reverse() -> Result {
 /// WebSocket through HTTP/2 forward proxy using CONNECT tunnel.
 /// HTTP/2 clients establish a CONNECT tunnel first, then do HTTP/1.1 WebSocket
 /// upgrade inside the tunnel.
-///
-/// NOTE: This test is currently ignored because hyper's HTTP/2 CONNECT tunnel
-/// doesn't properly support WebSocket upgrade in the tunnel. The CONNECT
-/// succeeds but the subsequent HTTP/1.1 WebSocket handshake fails.
-/// For HTTP/2 WebSocket support, use extended CONNECT (RFC 8441) which
-/// the proxy doesn't currently support.
 #[tokio::test]
 #[traced_test]
 async fn test_websocket_h2_forward_connect() -> Result {
@@ -2029,8 +2019,6 @@ async fn test_websocket_h2_forward_connect() -> Result {
 }
 
 /// WebSocket through HTTP/2 reverse proxy using extended CONNECT (RFC 8441).
-///
-/// Tests HTTP/2 extended CONNECT (RFC 8441) for WebSocket via reverse proxy.
 #[tokio::test]
 #[traced_test]
 async fn test_websocket_h2_reverse() -> Result {

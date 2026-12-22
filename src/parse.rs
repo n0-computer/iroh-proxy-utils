@@ -18,7 +18,7 @@ pub(crate) const X_FORWARDED_HOST: &str = "x-forwarded-host";
 /// Maximum number of headers in a request or response head.
 const MAX_HEADERS: usize = 100;
 
-/// Host and port extracted from HTTP request targets (RFC 9110 §7.2).
+/// Host and port extracted from HTTP request targets (RFC 9110 Section 7.2).
 ///
 /// Represents the authority component of a URI, containing the host (domain name
 /// or IP address) and port number. Used for routing proxy requests to origin servers.
@@ -48,7 +48,7 @@ impl Authority {
         Self { host, port }
     }
 
-    /// Parses an authority-form request target (RFC 9110 §7.1).
+    /// Parses an authority-form request target (RFC 9112 Section 3.2.3).
     ///
     /// Authority-form is used with CONNECT requests: `host:port` with no scheme or path.
     ///
@@ -67,7 +67,7 @@ impl Authority {
         })
     }
 
-    /// Parses an absolute-form request target (RFC 9110 §7.1).
+    /// Parses an absolute-form request target (RFC 9112 Section 3.2.2).
     ///
     /// Absolute-form includes scheme, host, and optional port: `http://host:port/path`.
     /// If no port is specified, defaults to 80 for HTTP or 443 for HTTPS.
@@ -127,7 +127,7 @@ impl Authority {
 
 /// Parsed HTTP request with method, URI, headers, and version.
 ///
-/// Contains the request-line and header section of an HTTP message (RFC 9110 §6).
+/// Contains the request-line and header section of an HTTP message (RFC 9110 Section 6).
 /// The message body is handled separately via streaming.
 #[derive(Debug)]
 pub struct HttpRequest {
@@ -152,9 +152,8 @@ impl HttpRequest {
         }
     }
 
-    /// Parses a request from a buffer, returning `None` if incomplete.
+    /// Parses a request and the length of its head from a buffer, returning `None` if incomplete.
     ///
-    /// On success, returns the byte length consumed and the parsed request.
     /// Use this for incremental parsing when data arrives in chunks.
     pub fn parse_with_len(buf: &[u8]) -> Result<Option<(usize, Self)>> {
         let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
@@ -191,6 +190,9 @@ impl HttpRequest {
     ///
     /// Does not remove the header section from `reader`.
     /// Returns the length of the header section and the request.
+    ///
+    /// # Errors
+    ///
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
     /// or holds more than 100 headers.
     pub async fn peek(reader: &mut impl Prebufferable) -> Result<(usize, Self)> {
@@ -210,6 +212,9 @@ impl HttpRequest {
     /// Reads and parses the request line and header section.
     ///
     /// Removes the header section from `reader`.
+    ///
+    /// # Errors
+    ///
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
     /// or holds more than 100 headers.
     pub async fn read(reader: &mut impl Prebufferable) -> Result<Self> {
@@ -268,7 +273,7 @@ impl HttpRequest {
         self.headers.get(name).and_then(|x| x.to_str().ok())
     }
 
-    /// Classifies the request by its target form (RFC 9110 §7.1).
+    /// Classifies the request by its target form (RFC 9112 Section 3.2).
     ///
     /// # Errors
     ///
@@ -289,8 +294,8 @@ impl HttpRequest {
                 Ok(HttpRequestKind::Tunnel)
             }
             _ => {
-                // Absolute-form requests are only support for HTTP/1. In HTTP/2, absolute-form and origin-form
-                // requests are indistinguishable, so we always report origin-form.
+                // Only HTTP/1 has absolute-form requests. HTTP/2 cannot tell them
+                // from origin-form, so we always report origin-form.
                 if self.uri.scheme().is_some() && self.version < Version::HTTP_2 {
                     ensure_any!(
                         self.uri.authority().is_some(),
@@ -318,7 +323,7 @@ impl HttpRequest {
 
     /// Appends an `X-Forwarded-For` header with the client address if the source is a TCP address.
     ///
-    /// Does nothing if `src_addr` is [`SrcAddr::Unix`]
+    /// Does nothing if `src_addr` is [`SrcAddr::Unix`].
     pub fn set_forwarded_for_if_tcp(&mut self, src_addr: SrcAddr) -> &mut Self {
         match src_addr {
             SrcAddr::Tcp(addr) => self.set_forwarded_for(addr),
@@ -338,7 +343,7 @@ impl HttpRequest {
         self
     }
 
-    /// Appends a `Via` header indicating this proxy (RFC 9110 §7.6.3).
+    /// Appends a `Via` header indicating this proxy (RFC 9110 Section 7.6.3).
     ///
     /// The header value includes the protocol version and the given pseudonym.
     pub fn set_via(
@@ -354,8 +359,9 @@ impl HttpRequest {
 
     /// Sets the request target URI and updates the `Host` header.
     ///
-    /// `X-Forwarded-Host` is replaced by the original `Host`, or else the
-    /// original URI authority as in HTTP/2, and removed if there is neither.
+    /// Sets `X-Forwarded-Host` to the original `Host`, or to the original URI
+    /// authority if there is no `Host`, as in HTTP/2. Removes `X-Forwarded-Host`
+    /// if there is neither.
     pub fn set_target(&mut self, target: Uri) -> Result<&mut Self, InvalidHeaderValue> {
         let original_host = match self.headers.remove(header::HOST) {
             Some(host) => Some(host),
@@ -429,20 +435,21 @@ impl HttpRequest {
     }
 }
 
-/// Classification of HTTP request target forms (RFC 9110 §7.1).
+/// Classification of HTTP request target forms (RFC 9112 Section 3.2).
 #[derive(Debug, Eq, PartialEq)]
 pub enum HttpRequestKind {
     /// CONNECT method with authority-form target (`host:port`).
     Tunnel,
     /// Request with absolute-form target (`http://host/path`).
     ///
-    /// Only available in HTTP/1, because in HTTP/2 origin-form request usually have the authority set as well.
+    /// Only available in HTTP/1, because in HTTP/2 origin-form requests usually
+    /// have the authority set as well.
     Http1Absolute,
     /// Request with origin-form target (`/path`).
     Origin,
 }
 
-/// Proxy-specific request target classification (RFC 9110 §7.1).
+/// Proxy-specific request target classification (RFC 9112 Section 3.2).
 ///
 /// Distinguishes between CONNECT tunneling and absolute-form forwarding,
 /// both of which are valid for forward proxies.
@@ -465,7 +472,10 @@ pub enum HttpProxyRequestKind {
 impl HttpProxyRequestKind {
     /// Returns the [`Authority`] for this request.
     ///
-    /// Returns an error if the absolute-form URI does not contain a port and does not have an HTTP(s) scheme.
+    /// # Errors
+    ///
+    /// Returns an error if the absolute-form URI has neither a port nor an
+    /// `http` or `https` scheme.
     pub fn authority(&self) -> Result<Authority> {
         match self {
             HttpProxyRequestKind::Tunnel { target } => Ok(target.clone()),
@@ -493,8 +503,6 @@ impl HttpProxyRequest {
     /// Rewrites the request target to point at `authority`.
     ///
     /// Preserves the method and, for absolute-form targets, the path and query.
-    /// Used by resolvers to redirect a forwarded request to a different origin
-    /// than the one named in the request.
     ///
     /// # Errors
     ///
@@ -527,7 +535,7 @@ impl HttpProxyRequest {
 
 /// Parsed HTTP response with status line and headers.
 ///
-/// Contains the status-line and header section of an HTTP response (RFC 9110 §6).
+/// Contains the status-line and header section of an HTTP response (RFC 9110 Section 6).
 /// The message body is handled separately via streaming.
 #[derive(derive_more::Debug)]
 pub struct HttpResponse {
@@ -588,14 +596,12 @@ impl HttpResponse {
         format!("HTTP/1.1 {} {}\r\n", self.status.as_u16(), self.reason())
     }
 
-    /// Parses a response from a buffer and returns `None` when incomplete.
+    /// Parses a response from a buffer, returning `None` if incomplete.
     pub fn parse(buf: &[u8]) -> Result<Option<Self>> {
         Ok(Self::parse_with_len(buf)?.map(|(_len, res)| res))
     }
 
-    /// Parses a response from a buffer and returns `None` when incomplete.
-    ///
-    /// Returns the length of the header section and the response.
+    /// Parses a response and the length of its head from a buffer, returning `None` if incomplete.
     pub fn parse_with_len(buf: &[u8]) -> Result<Option<(usize, Self)>> {
         let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
         let mut res = httparse::Response::new(&mut headers);
@@ -622,6 +628,10 @@ impl HttpResponse {
     /// Reads and parses the response status line and header section.
     ///
     /// Does not remove the header section from `reader`.
+    /// Returns the length of the header section and the response.
+    ///
+    /// # Errors
+    ///
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
     /// or holds more than 100 headers.
     pub async fn peek(reader: &mut impl Prebufferable) -> Result<(usize, Self)> {
@@ -644,7 +654,12 @@ impl HttpResponse {
 
     /// Reads and parses the response status line and header section.
     ///
-    /// Removes the header section from the reader.
+    /// Removes the header section from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
+    /// or holds more than 100 headers.
     pub async fn read(reader: &mut impl Prebufferable) -> Result<Self> {
         let (len, response) = Self::peek(reader).await?;
         reader.discard(len);
@@ -655,10 +670,10 @@ impl HttpResponse {
 /// Source address for downstream client streams.
 #[derive(derive_more::From, Debug, Clone, derive_more::Display)]
 pub enum SrcAddr {
-    /// TCP source address
+    /// A TCP source address.
     #[display("{_0}")]
     Tcp(SocketAddr),
-    /// UDS source address
+    /// A Unix domain socket source address.
     #[cfg(unix)]
     #[display("Unix({_0:?})")]
     Unix(std::os::unix::net::SocketAddr),
@@ -688,7 +703,7 @@ async fn write_header_section(
     writer.write_all(b"\r\n").await
 }
 
-/// Adds `context` to an `httparse` error, with too many headers as a head over the limit.
+/// Adds `context` to an `httparse` error, and maps too many headers to `OutOfMemory`.
 fn check_parsed(
     status: Result<httparse::Status<usize>, httparse::Error>,
     context: &'static str,

@@ -78,7 +78,7 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default time an origin may take for a response head once it has the request.
 const RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Supported HTTP upgrade protocols. Only these will be forwarded with upgrade support.
+/// Upgrade protocols the upstream forwards as upgrades.
 const SUPPORTED_UPGRADE_PROTOCOLS: &[&str] = &["websocket"];
 
 /// Hop-by-hop headers that MUST NOT be forwarded by proxies per RFC 9110 Section 7.6.1.
@@ -115,11 +115,11 @@ type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
 ///
 /// # TLS
 ///
-/// Origins are plain HTTP unless the resolver returns one
-/// [with TLS](Origin::with_tls), and TLS is off until
-/// `with_origin_tls` of the `origin-tls` feature enables it. A TLS
-/// origin while TLS is off, or an `https` target forwarded to a plain origin,
-/// answers 502 Bad Gateway.
+/// Origins use plain HTTP unless the resolver returns one
+/// [with TLS](Origin::with_tls). TLS to origins is off until
+/// `with_origin_tls`, from the `origin-tls` feature, enables it. The proxy
+/// answers 502 Bad Gateway for a TLS origin while TLS is off, and for an
+/// `https` target forwarded to a plain origin.
 ///
 /// # Timeouts
 ///
@@ -240,7 +240,7 @@ impl UpstreamProxy {
         self
     }
 
-    /// Enables TLS to origins [with TLS](Origin::with_tls), off by default.
+    /// Enables TLS for origins marked [with TLS](Origin::with_tls), off by default.
     #[cfg(feature = "origin-tls")]
     pub fn with_origin_tls(mut self, tls: OriginTls) -> Self {
         self.http_client.tls = Some(tls::TlsClients::new(tls));
@@ -875,7 +875,7 @@ async fn error_response_and_finish(
     respond_and_finish(&mut send, response, error, is_proxy_status_enabled).await
 }
 
-/// Writes `response` with no body and a `Proxy-Status` for `error` if on, then finishes `send`.
+/// Writes `response` with no body and an optional `Proxy-Status` for `error`, then finishes `send`.
 async fn respond_and_finish(
     send: &mut SendStream,
     mut response: HttpResponse,
@@ -897,10 +897,10 @@ async fn respond_and_finish(
     Ok(())
 }
 
-/// Returns the length `Content-Length` gives, collapsed to a single value per RFC 9112 Section 6.3.
+/// Collapses `Content-Length` to a single value per RFC 9112 Section 6.3, and returns it.
 ///
-/// Fails on ambiguous framing: conflicting or invalid values, or one next to
-/// `Transfer-Encoding`.
+/// Fails on ambiguous framing: conflicting or invalid values, or a length
+/// next to `Transfer-Encoding`.
 fn content_length(headers: &mut HeaderMap<HeaderValue>) -> Result<Option<u64>> {
     let mut length = None;
     for value in headers.get_all(header::CONTENT_LENGTH) {
@@ -943,7 +943,9 @@ fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
     }
 }
 
-// Converts a [`Prebuffered`] recv stream into a stream of [`Bytes`], failing a read stalled for `stall_timeout`.
+/// Converts a [`Prebuffered`] recv stream into a stream of [`Bytes`].
+///
+/// A read that stalls for `stall_timeout` fails.
 fn recv_to_stream(
     recv: Prebuffered<RecvStream>,
     stall_timeout: Option<Duration>,
