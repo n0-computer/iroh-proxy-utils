@@ -9,13 +9,15 @@ use std::{
 };
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version, header, uri::Scheme};
+use http::{
+    HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version, header, uri::Scheme,
+};
 use iroh::{
     EndpointId,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
     protocol::{AcceptError, ProtocolHandler},
 };
-use n0_error::{Result, StackResultExt, StdResultExt, anyerr, ensure_any};
+use n0_error::{Result, StackResultExt, StdResultExt, anyerr, bail_any, ensure_any};
 use n0_future::{
     Stream,
     stream::{self, StreamExt},
@@ -279,7 +281,23 @@ impl UpstreamProxy {
 
         let origin = match resolved {
             Resolution::Respond(response) => {
-                write_bytes_response(response, &mut downstream_send).await?;
+                let method = match &req.kind {
+                    HttpProxyRequestKind::Tunnel { .. } => Method::CONNECT,
+                    HttpProxyRequestKind::Absolute { method, .. } => method.clone(),
+                };
+                let status = response.status();
+                // No protocol switch or tunnel follows a direct response.
+                if status.is_informational() || (method == Method::CONNECT && status.is_success()) {
+                    HttpResponse::new(StatusCode::INTERNAL_SERVER_ERROR)
+                        .no_body()
+                        .write(&mut downstream_send, true)
+                        .await
+                        .ok();
+                    downstream_send.finish().anyerr()?;
+                    metrics.requests_failed.inc();
+                    bail_any!("Resolver answered {method} with {status} without a handoff");
+                }
+                write_bytes_response(&method, response, &mut downstream_send).await?;
                 downstream_send.finish().anyerr()?;
                 metrics.requests_completed.inc();
                 return Ok(());
@@ -561,33 +579,42 @@ async fn connect_origin(authority: &Authority) -> io::Result<TcpStream> {
         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
 }
 
-/// Writes an in-memory HTTP response to the downstream stream.
+/// Writes an in-memory HTTP response to `method` to the downstream stream.
 ///
-/// Adds a `content-length` header when the response does not already carry one.
+/// Removes hop-by-hop headers and frames the response by its body.
 async fn write_bytes_response(
+    method: &Method,
     response: http::Response<bytes::Bytes>,
     send: &mut SendStream,
 ) -> Result<()> {
-    let (parts, body) = response.into_parts();
+    let (mut parts, body) = response.into_parts();
+    filter_hop_by_hop_headers(&mut parts.headers);
+    // These responses have no content (RFC 9110 Section 6.4.1).
+    let has_content = method != Method::HEAD
+        && parts.status != StatusCode::NO_CONTENT
+        && parts.status != StatusCode::NOT_MODIFIED;
+    match has_content {
+        true => parts
+            .headers
+            .insert(http::header::CONTENT_LENGTH, HeaderValue::from(body.len())),
+        false => parts.headers.remove(http::header::CONTENT_LENGTH),
+    };
     let mut head = format!(
         "HTTP/1.1 {} {}\r\n",
         parts.status.as_u16(),
         parts.status.canonical_reason().unwrap_or("")
     );
-    let mut has_content_length = false;
     for (name, value) in parts.headers.iter() {
-        has_content_length |= name == http::header::CONTENT_LENGTH;
         head.push_str(name.as_str());
         head.push_str(": ");
         head.push_str(value.to_str().unwrap_or_default());
         head.push_str("\r\n");
     }
-    if !has_content_length {
-        head.push_str(&format!("content-length: {}\r\n", body.len()));
-    }
     head.push_str("\r\n");
     send.write_all(head.as_bytes()).await.anyerr()?;
-    send.write_all(&body).await.anyerr()?;
+    if has_content {
+        send.write_all(&body).await.anyerr()?;
+    }
     Ok(())
 }
 
