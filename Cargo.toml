@@ -9,7 +9,7 @@ authors = ["n0 team"]
 documentation = "https://docs.rs/iroh-proxy-utils"
 keywords = ["iroh", "proxy", "http", "quic", "p2p"]
 categories = ["network-programming"]
-rust-version = "1.85"
+rust-version = "1.91"
 
 [package.metadata.docs.rs]
 all-features = true
