@@ -30,6 +30,9 @@ pub enum Resolution {
     /// `content-length` is set from the body. A 1xx status, or a 2xx to CONNECT,
     /// is answered with 500 Internal Server Error, as no switch or tunnel follows.
     /// Envoy calls this a direct response.
+    ///
+    /// No `Proxy-Status` is added, so set one naming
+    /// [`UPSTREAM_PROXY_NAME`](crate::UPSTREAM_PROXY_NAME) if wanted.
     Respond(Response<Bytes>),
 }
 

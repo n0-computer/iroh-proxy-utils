@@ -44,6 +44,7 @@ use tracing::{Instrument, debug, error_span, instrument, warn};
 use crate::{
     Authority, HttpResponse,
     parse::{HttpProxyRequestKind, HttpRequest},
+    proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
     util::{
         HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedRead, TrackedWrite, finish_or_reset,
         forward_bidi,
@@ -135,6 +136,9 @@ type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
 /// as `X-Forwarded-For` follow [`ForwardedHeaders`], set with
 /// [`Self::with_forwarded_headers`].
 ///
+/// Each error response the proxy generates carries an RFC 9209 `Proxy-Status`,
+/// unless turned off with [`Self::with_proxy_status`].
+///
 /// # Usage
 ///
 /// Implements [`ProtocolHandler`] for use with iroh's [`Router`](iroh::protocol::Router):
@@ -155,6 +159,7 @@ pub struct UpstreamProxy {
     http_client: OriginClient,
     metrics: Arc<UpstreamMetrics>,
     forwarded_headers: Arc<ForwardedHeaders>,
+    is_proxy_status_enabled: bool,
 }
 
 impl ProtocolHandler for UpstreamProxy {
@@ -205,6 +210,7 @@ impl UpstreamProxy {
             },
             metrics: Default::default(),
             forwarded_headers: Default::default(),
+            is_proxy_status_enabled: true,
         })
     }
 
@@ -248,6 +254,12 @@ impl UpstreamProxy {
         self
     }
 
+    /// Sets whether the proxy's own error responses carry a `Proxy-Status`, on by default.
+    pub fn with_proxy_status(mut self, is_enabled: bool) -> Self {
+        self.is_proxy_status_enabled = is_enabled;
+        self
+    }
+
     /// Returns the metrics tracker for this upstream proxy.
     pub fn metrics(&self) -> Arc<UpstreamMetrics> {
         self.metrics.clone()
@@ -262,7 +274,7 @@ impl UpstreamProxy {
         let remote_id = connection.remote_id();
         let mut stream_id = 0;
         loop {
-            let (send, recv) = match connection
+            let streams = match connection
                 .accept_bi()
                 .with_cancellation_token(&self.shutdown)
                 .await
@@ -282,6 +294,7 @@ impl UpstreamProxy {
             let http_client = self.http_client.clone();
             let metrics = self.metrics.clone();
             let forwarded_headers = self.forwarded_headers.clone();
+            let is_proxy_status_enabled = self.is_proxy_status_enabled;
             self.tasks.spawn(
                 // We don't actually shutdown the stream task. If it didn't end by the time we stop waiting at shutdown,
                 // the connection will be closed, which causes the task to finish.
@@ -289,11 +302,11 @@ impl UpstreamProxy {
                     if let Err(err) = Self::handle_remote_streams(
                         auth,
                         remote_id,
-                        send,
-                        recv,
+                        streams,
                         http_client,
                         metrics,
                         &forwarded_headers,
+                        is_proxy_status_enabled,
                     )
                     .await
                     {
@@ -313,11 +326,11 @@ impl UpstreamProxy {
     async fn handle_remote_streams(
         auth: Arc<DynOriginResolver<'static>>,
         remote_id: EndpointId,
-        mut downstream_send: SendStream,
-        downstream_recv: RecvStream,
+        (mut downstream_send, downstream_recv): (SendStream, RecvStream),
         http_client: OriginClient,
         metrics: Arc<UpstreamMetrics>,
         forwarded_headers: &ForwardedHeaders,
+        is_proxy_status_enabled: bool,
     ) -> Result<()> {
         let mut downstream_recv = Prebuffered::new(downstream_recv, HEADER_SECTION_MAX_LENGTH);
         let peeked = HttpRequest::peek(&mut downstream_recv)
@@ -332,7 +345,14 @@ impl UpstreamProxy {
                     .is_some_and(|err| err.kind() == io::ErrorKind::OutOfMemory);
                 if is_too_large {
                     let response = HttpResponse::new(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
-                    respond_and_finish(&mut downstream_send, response).await?;
+                    let error = ProxyErrorType::HttpRequestError;
+                    respond_and_finish(
+                        &mut downstream_send,
+                        response,
+                        error,
+                        is_proxy_status_enabled,
+                    )
+                    .await?;
                 }
                 return Err(err);
             }
@@ -346,7 +366,14 @@ impl UpstreamProxy {
         if let Err(err) = content_length(&mut req.headers) {
             debug!("bad request framing: {err:#}");
             let response = HttpResponse::new(StatusCode::BAD_REQUEST);
-            return respond_and_finish(&mut downstream_send, response).await;
+            let error = ProxyErrorType::HttpRequestError;
+            return respond_and_finish(
+                &mut downstream_send,
+                response,
+                error,
+                is_proxy_status_enabled,
+            )
+            .await;
         }
 
         let scheme = match &req.kind {
@@ -357,7 +384,14 @@ impl UpstreamProxy {
         if scheme != Scheme::HTTP && scheme != Scheme::HTTPS {
             debug!(%scheme, "unsupported scheme");
             let response = HttpResponse::new(StatusCode::BAD_REQUEST);
-            return respond_and_finish(&mut downstream_send, response).await;
+            let error = ProxyErrorType::HttpRequestError;
+            return respond_and_finish(
+                &mut downstream_send,
+                response,
+                error,
+                is_proxy_status_enabled,
+            )
+            .await;
         }
         let requested = req.kind.authority()?;
         // A proxy replaces `Host` with the target's authority (RFC 9112 Section 3.2.2).
@@ -376,7 +410,14 @@ impl UpstreamProxy {
                 metrics.requests_denied.inc();
                 debug!(?reason, "request rejected, abort");
                 let response = HttpResponse::new(reason.status());
-                return respond_and_finish(&mut downstream_send, response).await;
+                let error = ProxyErrorType::from_refusal(reason.status());
+                return respond_and_finish(
+                    &mut downstream_send,
+                    response,
+                    error,
+                    is_proxy_status_enabled,
+                )
+                .await;
             }
         };
 
@@ -389,12 +430,15 @@ impl UpstreamProxy {
                 let status = response.status();
                 // No protocol switch or tunnel follows a direct response.
                 if status.is_informational() || (method == Method::CONNECT && status.is_success()) {
-                    HttpResponse::new(StatusCode::INTERNAL_SERVER_ERROR)
-                        .no_body()
-                        .write(&mut downstream_send, true)
-                        .await
-                        .ok();
-                    downstream_send.finish().anyerr()?;
+                    let response = HttpResponse::new(StatusCode::INTERNAL_SERVER_ERROR);
+                    let error = ProxyErrorType::ProxyConfigurationError;
+                    respond_and_finish(
+                        &mut downstream_send,
+                        response,
+                        error,
+                        is_proxy_status_enabled,
+                    )
+                    .await?;
                     metrics.requests_failed.inc();
                     bail_any!("Resolver answered {method} with {status} without a handoff");
                 }
@@ -423,7 +467,9 @@ impl UpstreamProxy {
                         warn!("Failed to connect to origin server: {err:#}");
                         metrics.requests_failed.inc();
                         req_metrics.requests_failed.inc();
-                        error_response_and_finish(downstream_send).await?;
+                        let error = ProxyErrorType::from_connect_error(&err);
+                        error_response_and_finish(downstream_send, error, is_proxy_status_enabled)
+                            .await?;
                         Ok(())
                     }
                     Ok(tcp_stream) => {
@@ -472,7 +518,14 @@ impl UpstreamProxy {
                 };
                 if let Some(reason) = refusal {
                     let response = HttpResponse::with_reason(StatusCode::BAD_GATEWAY, reason);
-                    respond_and_finish(&mut downstream_send, response).await?;
+                    let error = ProxyErrorType::ProxyConfigurationError;
+                    respond_and_finish(
+                        &mut downstream_send,
+                        response,
+                        error,
+                        is_proxy_status_enabled,
+                    )
+                    .await?;
                     metrics.requests_failed.inc();
                     req_metrics.requests_failed.inc();
                     return Err(anyerr!(
@@ -545,23 +598,45 @@ impl UpstreamProxy {
                     }
                 };
                 let response = tokio::select! {
-                    response = http_client.request(request) => response.anyerr(),
-                    () = silence => Err(anyerr!("Timed out waiting for the origin's response head")),
+                    response = http_client.request(request) => response,
+                    () = silence => {
+                        let response = HttpResponse::new(StatusCode::GATEWAY_TIMEOUT);
+                        let error = ProxyErrorType::HttpResponseTimeout;
+                        respond_and_finish(
+                            &mut downstream_send,
+                            response,
+                            error,
+                            is_proxy_status_enabled,
+                        )
+                        .await?;
+                        metrics.requests_failed.inc();
+                        req_metrics.requests_failed.inc();
+                        bail_any!("Timed out waiting for the origin's response head");
+                    }
                 };
                 let mut response = match response {
                     Ok(response) => response,
                     Err(err) if is_stalled.load(Ordering::Relaxed) => {
                         let response = HttpResponse::new(StatusCode::REQUEST_TIMEOUT);
-                        respond_and_finish(&mut downstream_send, response).await?;
+                        let error = ProxyErrorType::HttpRequestError;
+                        respond_and_finish(
+                            &mut downstream_send,
+                            response,
+                            error,
+                            is_proxy_status_enabled,
+                        )
+                        .await?;
                         metrics.requests_failed.inc();
                         req_metrics.requests_failed.inc();
-                        return Err(err).context("Request body stalled");
+                        return Err(err).std_context("Request body stalled");
                     }
                     Err(err) => {
-                        error_response_and_finish(downstream_send).await?;
+                        let error = ProxyErrorType::from_client_error(&err);
+                        error_response_and_finish(downstream_send, error, is_proxy_status_enabled)
+                            .await?;
                         metrics.requests_failed.inc();
                         req_metrics.requests_failed.inc();
-                        return Err(err);
+                        return Err(err).anyerr();
                     }
                 };
                 rewrite_redirect(
@@ -576,6 +651,7 @@ impl UpstreamProxy {
                     &mut downstream_send,
                     http_client.body_timeout,
                     &req_metrics,
+                    is_proxy_status_enabled,
                 )
                 .await;
                 match res {
@@ -748,6 +824,7 @@ async fn forward_response(
     send: &mut SendStream,
     body_timeout: Option<Duration>,
     req_metrics: &TargetMetrics,
+    is_proxy_status_enabled: bool,
 ) -> Result<()> {
     let on_upgrade = hyper::upgrade::on(&mut response);
     let (parts, mut body) = response.into_parts();
@@ -770,7 +847,8 @@ async fn forward_response(
         if !is_chunked {
             let response =
                 HttpResponse::with_reason(StatusCode::BAD_GATEWAY, "Bad Transfer-Encoding");
-            respond_and_finish(send, response).await?;
+            let error = ProxyErrorType::HttpProtocolError;
+            respond_and_finish(send, response, error, is_proxy_status_enabled).await?;
             return Err(anyerr!("Origin sent a transfer coding other than chunked"));
         }
         head.headers.remove(header::CONTENT_LENGTH);
@@ -826,13 +904,27 @@ async fn forward_response(
     Ok(())
 }
 
-async fn error_response_and_finish(mut send: SendStream) -> Result<(), n0_error::AnyError> {
+async fn error_response_and_finish(
+    mut send: SendStream,
+    error: ProxyErrorType,
+    is_proxy_status_enabled: bool,
+) -> Result<()> {
     let response = HttpResponse::with_reason(StatusCode::BAD_GATEWAY, "Origin Is Unreachable");
-    respond_and_finish(&mut send, response).await
+    respond_and_finish(&mut send, response, error, is_proxy_status_enabled).await
 }
 
-/// Writes `response` without a body and finishes the stream.
-async fn respond_and_finish(send: &mut SendStream, response: HttpResponse) -> Result<()> {
+/// Writes `response` with no body and a `Proxy-Status` for `error` if on, then finishes `send`.
+async fn respond_and_finish(
+    send: &mut SendStream,
+    mut response: HttpResponse,
+    error: ProxyErrorType,
+    is_proxy_status_enabled: bool,
+) -> Result<()> {
+    if is_proxy_status_enabled {
+        response
+            .headers
+            .insert(PROXY_STATUS, error.header_value(UPSTREAM_PROXY_NAME));
+    }
     response
         .no_body()
         .write(send, true)

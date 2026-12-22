@@ -8,8 +8,9 @@ use iroh_util::connection_pool;
 use n0_error::{AnyError, Result};
 
 use crate::{
-    downstream::{EndpointAuthority, ResponseBody, SrcAddr},
+    downstream::{EndpointAuthority, ProxyError, ResponseBody, SrcAddr},
     parse::HttpRequest,
+    proxy_status::{DOWNSTREAM_PROXY_NAME, PROXY_STATUS},
 };
 
 /// Configuration for the upstream connection pool.
@@ -68,6 +69,7 @@ pub struct HttpProxyOpts {
     pub(crate) request_handler: Arc<DynRequestHandler<'static>>,
     #[debug("{:?}", response_writer.as_ref().map(|_| "DynWriteErrorResponse"))]
     response_writer: Option<Arc<DynErrorResponder<'static>>>,
+    pub(crate) is_proxy_status_enabled: bool,
 }
 
 impl HttpProxyOpts {
@@ -76,6 +78,7 @@ impl HttpProxyOpts {
         Self {
             request_handler: DynRequestHandler::new_arc(request_handler),
             response_writer: None,
+            is_proxy_status_enabled: true,
         }
     }
 
@@ -88,15 +91,27 @@ impl HttpProxyOpts {
         self
     }
 
-    pub(crate) async fn error_response<'a>(
-        &'a self,
-        status: StatusCode,
-    ) -> hyper::Response<ResponseBody> {
+    /// Sets whether the proxy adds a `Proxy-Status` and forwards the upstream's, on by default.
+    pub fn proxy_status(mut self, is_enabled: bool) -> Self {
+        self.is_proxy_status_enabled = is_enabled;
+        self
+    }
+
+    /// Returns the response to `err`, with a `Proxy-Status` if enabled and the responder set none.
+    pub(crate) async fn error_response(&self, err: &ProxyError) -> hyper::Response<ResponseBody> {
         let response_writer: &DynErrorResponder = match self.response_writer.as_ref() {
             Some(writer) => writer.as_ref(),
             None => DynErrorResponder::from_ref(&DefaultResponseWriter),
         };
-        response_writer.error_response(status).await
+        let status = err.response_status().unwrap_or(StatusCode::BAD_GATEWAY);
+        let mut response = response_writer.error_response(status).await;
+        if self.is_proxy_status_enabled {
+            response
+                .headers_mut()
+                .entry(PROXY_STATUS)
+                .or_insert_with(|| err.proxy_error_type().header_value(DOWNSTREAM_PROXY_NAME));
+        }
+        response
     }
 }
 
@@ -104,7 +119,8 @@ impl HttpProxyOpts {
 /// Generates HTTP error responses for proxy failures.
 ///
 /// Implement this trait to customize error pages shown to clients when
-/// proxy operations fail.
+/// proxy operations fail. The proxy adds an RFC 9209 `Proxy-Status` to the
+/// response unless it carries one or [`HttpProxyOpts::proxy_status`] is off.
 pub trait ErrorResponder: Send + Sync {
     /// Generates an HTTP response for the given error status code.
     fn error_response<'a>(

@@ -33,7 +33,7 @@ use crate::{
         opts::{RequestHandlerChain, StaticForwardProxy, StaticReverseProxy},
     },
     upstream::{
-        AcceptAll, ForwardedHeaders, Origin, OriginResolver, Rejection, Resolution,
+        AcceptAll, DenyAll, ForwardedHeaders, Origin, OriginResolver, Rejection, Resolution,
         UpstreamMetrics, UpstreamProxy,
     },
     util::Prebuffered,
@@ -345,6 +345,21 @@ impl OriginResolver for Remap {
     }
 }
 
+/// Origin resolver that answers every request with an empty 200 OK.
+struct RespondDirectly;
+
+impl OriginResolver for RespondDirectly {
+    async fn resolve(
+        &self,
+        _remote_id: EndpointId,
+        _req: &HttpProxyRequest,
+    ) -> Result<Resolution, Rejection> {
+        Ok(Resolution::Respond(
+            http::Response::new(bytes::Bytes::new()),
+        ))
+    }
+}
+
 /// Origin resolver that rejects every request as malformed.
 struct RejectAsBadRequest;
 
@@ -648,6 +663,10 @@ async fn test_http_reverse_dynamic_unknown_subdomain() -> Result {
         .await
         .anyerr()?;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        res.headers().get("proxy-status").unwrap(),
+        "iroh-proxy-downstream; error=http_request_denied"
+    );
 
     Ok(())
 }
@@ -1270,6 +1289,212 @@ async fn test_connect_unreachable_origin() -> Result {
     assert_eq!(status, 502);
 
     upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// Returns the `Proxy-Status` of `response`, if any.
+fn proxy_status(response: &HttpResponse) -> Option<&str> {
+    response
+        .headers
+        .get("proxy-status")
+        .and_then(|value| value.to_str().ok())
+}
+
+/// A rejection by the resolver names the denial in `Proxy-Status`.
+#[tokio::test]
+#[traced_test]
+async fn test_proxy_status_on_rejection() -> Result {
+    let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(DenyAll).await?;
+    let head = "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
+    let (response, _) = send_raw_to_upstream(upstream_id, head).await?;
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        proxy_status(&response),
+        Some("iroh-proxy-upstream; error=http_request_denied")
+    );
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// An unreachable origin gets `connection_refused`, for tunnels and forwarded requests.
+#[tokio::test]
+#[traced_test]
+async fn test_proxy_status_on_unreachable_origin() -> Result {
+    let (router, upstream_id) = spawn_upstream_proxy().await?;
+    for head in [
+        "CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n",
+        "GET http://127.0.0.1:1/ HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n",
+    ] {
+        let (response, _) = send_raw_to_upstream(upstream_id, head).await?;
+        assert_eq!(response.status, StatusCode::BAD_GATEWAY, "{head}");
+        assert_eq!(
+            proxy_status(&response),
+            Some("iroh-proxy-upstream; error=connection_refused"),
+            "{head}"
+        );
+    }
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_proxy_status_on_silent_origin() -> Result {
+    let (origin_addr, _origin_task) =
+        spawn_canned_origin(|_, _| String::new(), Duration::from_secs(10)).await?;
+    let proxy =
+        UpstreamProxy::new(AcceptAll)?.with_response_head_timeout(Some(Duration::from_millis(100)));
+    let router = Router::builder(bind_endpoint().await?)
+        .accept(ALPN, proxy)
+        .spawn();
+    let head = format!("GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n");
+    let (response, _) = send_raw_to_upstream(router.endpoint().id(), &head).await?;
+    assert_eq!(response.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        proxy_status(&response),
+        Some("iroh-proxy-upstream; error=http_response_timeout")
+    );
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// An unknown upstream endpoint gets 504 with the downstream's `destination_unavailable`.
+#[tokio::test]
+#[traced_test]
+async fn test_proxy_status_on_unknown_upstream() -> Result {
+    let unknown = iroh::SecretKey::generate().public();
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(unknown)));
+    let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
+    let mut stream = TcpStream::connect(proxy_addr).await?;
+    stream
+        .write_all(b"GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n")
+        .await?;
+    let mut recv = Prebuffered::new(stream, 8192);
+    let response = HttpResponse::read(&mut recv)
+        .timeout(Duration::from_secs(15))
+        .await
+        .anyerr()??;
+    assert_eq!(response.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        proxy_status(&response),
+        Some("iroh-proxy-downstream; error=destination_unavailable")
+    );
+    Ok(())
+}
+
+/// A direct response from the resolver gets no `Proxy-Status`.
+#[tokio::test]
+#[traced_test]
+async fn test_no_proxy_status_on_direct_response() -> Result {
+    let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(RespondDirectly).await?;
+    let head = "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
+    let (response, _) = send_raw_to_upstream(upstream_id, head).await?;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(proxy_status(&response), None);
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// An origin's own 403 passes through without `Proxy-Status`.
+#[tokio::test]
+#[traced_test]
+async fn test_no_proxy_status_on_origin_response() -> Result {
+    let (origin_addr, _origin_task) = spawn_canned_origin(
+        |_, _| "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_owned(),
+        Duration::from_secs(10),
+    )
+    .await?;
+    let (router, upstream_id) = spawn_upstream_proxy().await?;
+    let head = format!("GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n");
+    let (response, _) = send_raw_to_upstream(upstream_id, &head).await?;
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+    assert_eq!(proxy_status(&response), None);
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_adds_proxy_status_if_on() -> Result {
+    let denied = "iroh-proxy-upstream; error=http_request_denied";
+    for (is_enabled, expected) in [(true, Some(denied)), (false, None)] {
+        let proxy = UpstreamProxy::new(DenyAll)?.with_proxy_status(is_enabled);
+        let router = Router::builder(bind_endpoint().await?)
+            .accept(ALPN, proxy)
+            .spawn();
+        let head = "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
+        let (response, _) = send_raw_to_upstream(router.endpoint().id(), head).await?;
+        assert_eq!(response.status, StatusCode::FORBIDDEN);
+        assert_eq!(proxy_status(&response), expected);
+        router.shutdown().await.anyerr()?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_keeps_the_origin_proxy_status_if_off() -> Result {
+    let response = concat!(
+        "HTTP/1.1 503 Service Unavailable\r\n",
+        "Proxy-Status: origin-cache; error=connection_refused\r\n",
+        "Content-Length: 0\r\n\r\n",
+    );
+    let (origin_addr, _origin_task) =
+        spawn_canned_origin(|_, _| response.to_owned(), Duration::from_secs(10)).await?;
+    let proxy = UpstreamProxy::new(AcceptAll)?.with_proxy_status(false);
+    let router = Router::builder(bind_endpoint().await?)
+        .accept(ALPN, proxy)
+        .spawn();
+    let head = format!("GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n");
+    let (response, _) = send_raw_to_upstream(router.endpoint().id(), &head).await?;
+    assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        proxy_status(&response),
+        Some("origin-cache; error=connection_refused")
+    );
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_downstream_adds_proxy_status_if_on() -> Result {
+    let denied = "iroh-proxy-downstream; error=http_request_denied";
+    for (is_enabled, expected) in [(true, Some(denied)), (false, None)] {
+        let routes = HashMap::new();
+        let opts = HttpProxyOpts::new(SubdomainRouter { routes }).proxy_status(is_enabled);
+        let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(ProxyMode::Http(opts)).await?;
+        let res = reqwest::Client::new()
+            .get(format!("http://{proxy_addr}/path"))
+            .header("Host", "unknown.example.com")
+            .send()
+            .await
+            .anyerr()?;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let header = res.headers().get("proxy-status");
+        assert_eq!(header.and_then(|value| value.to_str().ok()), expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_downstream_forwards_the_upstream_proxy_status_if_on() -> Result {
+    let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(DenyAll).await?;
+    let denied = "iroh-proxy-upstream; error=http_request_denied";
+    for (is_enabled, expected) in [(true, Some(denied)), (false, None)] {
+        let opts = HttpProxyOpts::new(StaticForwardProxy(upstream_id)).proxy_status(is_enabled);
+        let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(ProxyMode::Http(opts)).await?;
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::http(format!("http://{proxy_addr}")).anyerr()?)
+            .build()
+            .anyerr()?;
+        let res = client.get("http://site.example/").send().await.anyerr()?;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let header = res.headers().get("proxy-status");
+        assert_eq!(header.and_then(|value| value.to_str().ok()), expected);
+    }
+    router.shutdown().await.anyerr()?;
     Ok(())
 }
 
@@ -2904,6 +3129,43 @@ mod tls {
             let proxy = UpstreamProxy::new(Remap(origin))?.with_origin_tls(tls);
             let (status, _) = get_through_upstream(proxy).await?;
             assert_eq!(status, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_proxy_status_on_tls_failures() -> Result {
+        let (tls_origin, _, _tls_task) = spawn_tls_origin().await?;
+        let (plain_addr, _plain_task) = spawn_origin_server("plain").await?;
+        let platform = OriginTls::platform()?;
+        for (origin, tls, expected) in [
+            (
+                Origin::new(tls_origin.clone()),
+                Some(platform.clone()),
+                "tls_certificate_error",
+            ),
+            (
+                Origin::from(plain_addr),
+                Some(platform),
+                "tls_protocol_error",
+            ),
+            (Origin::new(tls_origin), None, "proxy_configuration_error"),
+        ] {
+            let proxy = UpstreamProxy::new(Remap(origin.with_tls()))?;
+            let proxy = match tls {
+                Some(tls) => proxy.with_origin_tls(tls),
+                None => proxy,
+            };
+            let router = Router::builder(bind_endpoint().await?)
+                .accept(ALPN, proxy)
+                .spawn();
+            let head = "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
+            let (response, _) = send_raw_to_upstream(router.endpoint().id(), head).await?;
+            assert_eq!(response.status, StatusCode::BAD_GATEWAY, "{expected}");
+            let status = format!("iroh-proxy-upstream; error={expected}");
+            assert_eq!(proxy_status(&response), Some(status.as_str()));
+            router.shutdown().await.anyerr()?;
         }
         Ok(())
     }

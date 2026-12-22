@@ -23,7 +23,7 @@ use iroh::{
     Endpoint, EndpointId,
     endpoint::{ConnectionError, RecvStream, SendStream},
 };
-use iroh_util::connection_pool::{self, ConnectionPool, ConnectionRef};
+use iroh_util::connection_pool::{self, ConnectionPool, ConnectionRef, PoolConnectError};
 use n0_error::{AnyError, Result, StdResultExt, anyerr, stack_error};
 use n0_future::{Stream, TryStreamExt};
 use pin_project::{pin_project, pinned_drop};
@@ -42,6 +42,7 @@ pub use crate::parse::SrcAddr;
 use crate::{
     ALPN, Authority, inc_by_delta,
     parse::{HttpRequest, HttpResponse, X_FORWARDED_HOST},
+    proxy_status::{PROXY_STATUS, ProxyErrorType},
     traits::Prebufferable,
     util::{
         HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedRead, TrackedWrite, finish_or_reset,
@@ -265,9 +266,7 @@ impl DownstreamProxy {
                             Ok(res) => res,
                             Err(err) => {
                                 warn!("Error while forwarding HTTP/2 request: {err:#}");
-                                let status =
-                                    err.response_status().unwrap_or(StatusCode::BAD_GATEWAY);
-                                opts.error_response(status).await
+                                opts.error_response(&err).await
                             }
                         };
                         Ok::<_, Infallible>(res)
@@ -290,15 +289,17 @@ impl DownstreamProxy {
         &self,
         destination: EndpointId,
     ) -> Result<(ConnectionRef, SendStream, RecvStream), ProxyError> {
-        let conn = self
-            .pool
-            .get_or_connect(destination)
-            .await
-            .map_err(|err| ProxyError::gateway_timeout(anyerr!(err)))?;
-        let (send, recv) = conn
-            .open_bi()
-            .await
-            .map_err(|err| ProxyError::bad_gateway(anyerr!(err)))?;
+        let conn = self.pool.get_or_connect(destination).await.map_err(|err| {
+            let error_type = match err {
+                PoolConnectError::Timeout { .. } => ProxyErrorType::ConnectionTimeout,
+                _ => ProxyErrorType::DestinationUnavailable,
+            };
+            ProxyError::with_cause(StatusCode::GATEWAY_TIMEOUT, error_type, anyerr!(err))
+        })?;
+        let (send, recv) = conn.open_bi().await.map_err(|err| {
+            let error_type = ProxyErrorType::ConnectionTerminated;
+            ProxyError::with_cause(StatusCode::BAD_GATEWAY, error_type, anyerr!(err))
+        })?;
         Ok((conn, send, recv))
     }
 
@@ -319,7 +320,9 @@ impl DownstreamProxy {
     /// [`Self::create_tunnel`] for tunnels.
     ///
     /// The upstream's own refusals, such as 403 Forbidden from its resolver,
-    /// arrive as responses.
+    /// arrive as responses with an RFC 9209 `Proxy-Status`.
+    /// [`HttpProxyOpts::proxy_status`] does not apply, and the caller keeps or
+    /// removes the header.
     ///
     /// # Errors
     ///
@@ -346,7 +349,10 @@ impl DownstreamProxy {
         };
         request
             .set_absolute_authority(scheme, destination.authority.clone())
-            .map_err(|err| ProxyError::new(Some(StatusCode::BAD_REQUEST), err))?;
+            .map_err(|err| {
+                let error_type = ProxyErrorType::HttpRequestError;
+                ProxyError::with_cause(StatusCode::BAD_REQUEST, error_type, err)
+            })?;
         if !self.is_host_forwarded {
             request.headers.remove(X_FORWARDED_HOST);
         }
@@ -376,8 +382,13 @@ impl DownstreamProxy {
         };
 
         self.count_accepted(flags);
-        self.forward_request(destination, request, body, upgrade, flags)
-            .await
+        let mut response = self
+            .forward_request(destination, request, body, upgrade, flags)
+            .await?;
+        if !opts.is_proxy_status_enabled {
+            response.headers_mut().remove(PROXY_STATUS);
+        }
+        Ok(response)
     }
 
     /// Counts an accepted request in the metrics.
@@ -674,7 +685,11 @@ pub struct ProxyError {
 impl From<Deny> for ProxyError {
     #[track_caller]
     fn from(value: Deny) -> Self {
-        ProxyError::new(Some(value.code), value.reason)
+        let error_type = match value.code.is_client_error() {
+            true => ProxyErrorType::from_refusal(value.code),
+            false => ProxyErrorType::ProxyInternalError,
+        };
+        ProxyError::with_cause(value.code, error_type, value.reason)
     }
 }
 
@@ -696,6 +711,33 @@ impl ProxyError {
         self.response_status
     }
 
+    /// Creates an error answered with `status`, recording `error_type` for `Proxy-Status`.
+    #[track_caller]
+    fn with_cause(
+        status: StatusCode,
+        error_type: ProxyErrorType,
+        source: impl Into<AnyError>,
+    ) -> Self {
+        // The derive makes every field of `ProxyError` an argument of the public
+        // `new`, so the cause sits in the source.
+        let cause = ProxyErrorCause::new(error_type, source.into());
+        Self::new(Some(status), cause.into())
+    }
+
+    /// Returns the error type the proxy's `Proxy-Status` names.
+    fn proxy_error_type(&self) -> ProxyErrorType {
+        if let Some(cause) = self.source.downcast_ref::<ProxyErrorCause>() {
+            return cause.error_type;
+        }
+        // Errors from `new` record no cause, so their status stands in for the cause.
+        match self.response_status {
+            Some(status) if status.is_client_error() => ProxyErrorType::from_refusal(status),
+            Some(StatusCode::GATEWAY_TIMEOUT) => ProxyErrorType::DestinationUnavailable,
+            Some(StatusCode::BAD_GATEWAY) | None => ProxyErrorType::ConnectionTerminated,
+            Some(_) => ProxyErrorType::ProxyInternalError,
+        }
+    }
+
     fn gateway_timeout(source: impl Into<AnyError>) -> Self {
         Self::new(Some(StatusCode::GATEWAY_TIMEOUT), source.into())
     }
@@ -707,6 +749,15 @@ impl ProxyError {
     fn io(source: impl Into<AnyError>) -> Self {
         Self::new(None, source.into())
     }
+}
+
+/// The cause of a [`ProxyError`] the proxy creates itself.
+#[stack_error(derive)]
+#[error(transparent)]
+struct ProxyErrorCause {
+    error_type: ProxyErrorType,
+    #[error(source)]
+    source: AnyError,
 }
 
 /// Body of the responses the downstream proxy returns, as from [`DownstreamProxy::send_request`].
