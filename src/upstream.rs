@@ -48,7 +48,7 @@ use crate::{
     Authority, HttpResponse,
     parse::{
         HttpProxyRequestKind, HttpRequest, filter_hop_by_hop_headers,
-        filter_hop_by_hop_request_headers, is_chunked, set_upgrade, strip_userinfo,
+        filter_hop_by_hop_request_headers, is_chunked, list_items, set_upgrade, strip_userinfo,
         upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
@@ -934,15 +934,31 @@ async fn forward_response(
             return Err(anyerr!("Origin sent a transfer coding other than chunked"));
         }
     }
+    let upgrade = upgrade.filter(|_| head.status == StatusCode::SWITCHING_PROTOCOLS);
+    // The origin's 101 must name the requested protocol (RFC 9110 Section 7.8).
+    if let Some((protocol, _)) = &upgrade {
+        let mut switched = list_items(&head.headers, header::UPGRADE);
+        let is_requested = switched.next().is_some_and(|switched| {
+            switched
+                .as_bytes()
+                .eq_ignore_ascii_case(protocol.as_bytes())
+        }) && switched.next().is_none();
+        if !is_requested {
+            let response = HttpResponse::with_reason(StatusCode::BAD_GATEWAY, "Bad Upgrade");
+            let error = ProxyErrorType::HttpProtocolError;
+            respond_and_finish(send, response, error, is_proxy_status_enabled).await?;
+            return Err(anyerr!(
+                "Origin switched to another protocol than requested"
+            ));
+        }
+    }
     filter_hop_by_hop_headers(&mut head.headers);
     debug!(status = %head.status, "received response from origin");
     let stopped = send.stopped();
     let mut tracked = TrackedWrite::new(&mut *send, |d| {
         req_metrics.bytes_from_origin.inc_by(d);
     });
-    if let Some((protocol, recv)) =
-        upgrade.filter(|_| head.status == StatusCode::SWITCHING_PROTOCOLS)
-    {
+    if let Some((protocol, recv)) = upgrade {
         set_upgrade(&mut head.headers, protocol);
         head.write(&mut tracked).await?;
         let upgraded = on_upgrade.await.std_context("Origin upgrade failed")?;
