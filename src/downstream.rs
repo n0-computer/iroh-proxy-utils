@@ -381,10 +381,11 @@ impl DownstreamProxy {
     /// client's other forwarded headers, and no `X-Forwarded-For` or `Via` is
     /// added.
     ///
-    /// A WebSocket handshake, an HTTP/2 extended CONNECT or another upgrade is
-    /// joined with the upstream once the upstream accepts it. The join needs
-    /// hyper's `OnUpgrade` extension. A hyper server sets it when upgrades are
-    /// enabled. Use [`Self::create_tunnel`] for CONNECT tunnels.
+    /// A WebSocket handshake, also as an HTTP/2 extended CONNECT, is joined
+    /// with the upstream once the upstream accepts it. Other upgrades go out
+    /// as ordinary requests. The join needs hyper's `OnUpgrade` extension. A
+    /// hyper server sets it when upgrades are enabled. Use
+    /// [`Self::create_tunnel`] for CONNECT tunnels.
     ///
     /// Refusals from the upstream, such as 403 Forbidden from its resolver,
     /// arrive as responses with an RFC 9209 `Proxy-Status`.
@@ -394,9 +395,11 @@ impl DownstreamProxy {
     /// # Errors
     ///
     /// Fails with 400 Bad Request on a plain CONNECT, or if the destination's
-    /// authority is not a valid URI authority. Also fails if the destination
-    /// cannot be reached or sends no valid response head.
-    /// [`ProxyError::response_status`] gives the status for the client.
+    /// authority is not a valid URI authority. A transfer coding other than a
+    /// single `chunked` fails with 501 Not Implemented or 400 Bad Request, and
+    /// an extended CONNECT for a protocol other than WebSocket with 501. Also
+    /// fails if the destination cannot be reached or sends no valid response
+    /// head. [`ProxyError::response_status`] gives the status for the client.
     pub async fn send_request<B>(
         &self,
         destination: &EndpointAuthority,
