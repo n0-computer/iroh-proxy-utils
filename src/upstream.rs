@@ -675,8 +675,11 @@ impl UpstreamProxy {
                         None => std::future::pending().await,
                     }
                 };
+                // A quiet origin would hold the request after the downstream stops reading.
+                let stopped = downstream_send.stopped();
                 let response = tokio::select! {
                     response = http_client.request(request) => response,
+                    _ = stopped => bail_any!("Downstream stopped reading before the response head"),
                     () = silence => {
                         let response = HttpResponse::new(StatusCode::GATEWAY_TIMEOUT);
                         let error = ProxyErrorType::HttpResponseTimeout;

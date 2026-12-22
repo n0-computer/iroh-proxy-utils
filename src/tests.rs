@@ -2144,6 +2144,55 @@ async fn test_upstream_drops_responses_the_downstream_stops() -> Result {
 
 #[tokio::test]
 #[traced_test]
+async fn test_upstream_drops_requests_the_downstream_stops_before_the_head() -> Result {
+    let upstream = UpstreamProxy::new(AcceptAll)?
+        .with_max_total_streams(1)
+        .with_response_head_timeout(None);
+    let router = Router::builder(bind_endpoint().await?)
+        .accept(ALPN, upstream)
+        .spawn();
+    let upstream_id = router.endpoint().id();
+    let listener = TcpListener::bind("localhost:0").await?;
+    let silent_addr = listener.local_addr()?;
+    let (received_tx, received_rx) = oneshot::channel();
+    let (closed_tx, closed_rx) = oneshot::channel();
+    let _silent_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        assert!(stream.read(&mut buf).await.unwrap() > 0);
+        received_tx.send(()).ok();
+        while stream.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+        closed_tx.send(()).ok();
+    }));
+    let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
+
+    let endpoint = bind_endpoint().await?;
+    let connection = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
+    let (mut send, recv) = connection.open_bi().await.anyerr()?;
+    let head = format!("GET http://{silent_addr}/poll HTTP/1.1\r\nHost: {silent_addr}\r\n\r\n");
+    send.write_all(head.as_bytes()).await.anyerr()?;
+    send.finish().anyerr()?;
+    received_rx
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()?
+        .anyerr()?;
+    drop(recv);
+    closed_rx
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()?
+        .anyerr()?;
+    let head = format!("GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n");
+    let (response, _) = send_raw_to_upstream(upstream_id, &head).await?;
+    assert_eq!(response.status, StatusCode::OK);
+    drop(connection);
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_upstream_ends_tunnels_the_downstream_stops() -> Result {
     let upstream = UpstreamProxy::new(AcceptAll)?.with_max_total_streams(1);
     let router = Router::builder(bind_endpoint().await?)
