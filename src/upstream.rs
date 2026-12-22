@@ -458,8 +458,8 @@ impl UpstreamProxy {
                 .await;
             }
         };
-        let framing = match content_length(&mut req.headers) {
-            Ok(_) => is_chunked(&req.headers).map(|_| ()),
+        let framing = match normalize_content_length(&mut req.headers) {
+            Ok(()) => is_chunked(&req.headers).map(|_| ()),
             Err(err) => {
                 debug!("bad request framing: {err:#}");
                 Err(StatusCode::BAD_REQUEST)
@@ -1022,11 +1022,11 @@ async fn respond_and_finish(
     Ok(())
 }
 
-/// Collapses `Content-Length` to a single value per RFC 9112 Section 6.3, and returns it.
+/// Collapses `Content-Length` to a single value per RFC 9112 Section 6.3.
 ///
 /// Fails on ambiguous framing: conflicting or invalid values, or a length
 /// next to `Transfer-Encoding`.
-fn content_length(headers: &mut HeaderMap<HeaderValue>) -> Result<Option<u64>> {
+fn normalize_content_length(headers: &mut HeaderMap<HeaderValue>) -> Result<()> {
     let mut length = None;
     for value in headers.get_all(header::CONTENT_LENGTH) {
         let value = value.to_str().std_context("Invalid Content-Length")?;
@@ -1044,14 +1044,14 @@ fn content_length(headers: &mut HeaderMap<HeaderValue>) -> Result<Option<u64>> {
         }
     }
     let Some(length) = length else {
-        return Ok(None);
+        return Ok(());
     };
     ensure_any!(
         !headers.contains_key(header::TRANSFER_ENCODING),
         "Content-Length with Transfer-Encoding"
     );
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
-    Ok(Some(length))
+    Ok(())
 }
 
 /// Converts a [`Prebuffered`] recv stream into a stream of [`Bytes`].
