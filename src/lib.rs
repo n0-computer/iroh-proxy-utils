@@ -48,6 +48,8 @@
 /// Downstream proxying from TCP clients to iroh endpoints.
 #[cfg(feature = "downstream")]
 pub mod downstream;
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+mod error;
 mod parse;
 mod proxy_status;
 mod traits;
@@ -57,6 +59,8 @@ pub mod upstream;
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 mod util;
 
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub use error::Deny;
 pub use parse::{
     Authority, HttpProxyRequest, HttpProxyRequestKind, HttpRequest, HttpRequestKind, HttpResponse,
 };

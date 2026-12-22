@@ -8,10 +8,10 @@ use std::{
 use clap::Parser;
 use iroh::{Endpoint, EndpointId, endpoint::presets, protocol::Router};
 use iroh_proxy_utils::{
-    ALPN, Authority, HttpRequest, IROH_DESTINATION_HEADER,
+    ALPN, Authority, Deny, HttpRequest, IROH_DESTINATION_HEADER,
     downstream::{
-        Deny, DownstreamProxy, EndpointAuthority, HttpProxyOpts, ProxyMode, RequestHandler,
-        SrcAddr, StaticForwardProxy, StaticReverseProxy,
+        DownstreamProxy, EndpointAuthority, HttpProxyOpts, ProxyMode, RequestHandler, SrcAddr,
+        StaticForwardProxy, StaticReverseProxy,
     },
     upstream::{AcceptAll, UpstreamProxy},
 };

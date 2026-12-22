@@ -37,7 +37,6 @@ pub(crate) enum ProxyErrorType {
     HttpResponseTimeout,
     #[cfg(feature = "upstream")]
     ProxyConfigurationError,
-    #[cfg(feature = "downstream")]
     ProxyInternalError,
     #[cfg(feature = "origin-tls")]
     TlsCertificateError,
@@ -51,7 +50,8 @@ impl ProxyErrorType {
     pub(crate) fn from_refusal(status: StatusCode) -> Self {
         match status {
             StatusCode::BAD_REQUEST => Self::HttpRequestError,
-            _ => Self::HttpRequestDenied,
+            status if status.is_client_error() => Self::HttpRequestDenied,
+            _ => Self::ProxyInternalError,
         }
     }
 

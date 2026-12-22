@@ -44,11 +44,11 @@ use tokio_util::{
 use tracing::{Instrument, debug, error_span, warn};
 
 pub use self::opts::{
-    Deny, ErrorResponder, HttpProxyOpts, PoolOpts, ProxyMode, RequestHandler, RequestHandlerChain,
+    ErrorResponder, HttpProxyOpts, PoolOpts, ProxyMode, RequestHandler, RequestHandlerChain,
     StaticForwardProxy, StaticReverseProxy,
 };
 use crate::{
-    ALPN, Authority, inc_by_delta,
+    ALPN, Authority, Deny, inc_by_delta,
     parse::{
         HttpRequest, HttpResponse, X_FORWARDED_HOST, connection_options, filter_hop_by_hop_headers,
         filter_hop_by_hop_request_headers, is_chunked, is_supported_upgrade, list_items,
@@ -915,11 +915,9 @@ pub struct ProxyError {
 impl From<Deny> for ProxyError {
     #[track_caller]
     fn from(value: Deny) -> Self {
-        let error_type = match value.code.is_client_error() {
-            true => ProxyErrorType::from_refusal(value.code),
-            false => ProxyErrorType::ProxyInternalError,
-        };
-        ProxyError::with_cause(value.code, error_type, value.reason)
+        let status = value.response_status();
+        let error_type = ProxyErrorType::from_refusal(status);
+        ProxyError::with_cause(status, error_type, value.reason)
     }
 }
 

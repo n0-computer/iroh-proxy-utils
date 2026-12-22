@@ -29,16 +29,16 @@ use tokio_util::time::FutureExt;
 use tracing::debug;
 
 use crate::{
-    ALPN, Authority, HttpProxyRequest, HttpProxyRequestKind, HttpRequest, HttpResponse,
+    ALPN, Authority, Deny, HttpProxyRequest, HttpProxyRequestKind, HttpRequest, HttpResponse,
     IROH_DESTINATION_HEADER,
     downstream::{
-        Deny, DownstreamMetrics, DownstreamProxy, EndpointAuthority, HttpProxyOpts, ProxyMode,
+        DownstreamMetrics, DownstreamProxy, EndpointAuthority, HttpProxyOpts, ProxyMode,
         RequestHandler, SrcAddr,
         opts::{RequestHandlerChain, StaticForwardProxy, StaticReverseProxy},
     },
     upstream::{
-        AcceptAll, DenyAll, ForwardedHeaders, Origin, OriginResolver, Rejection, Resolution,
-        UpstreamMetrics, UpstreamProxy,
+        AcceptAll, DenyAll, ForwardedHeaders, Origin, OriginResolver, Resolution, UpstreamMetrics,
+        UpstreamProxy,
     },
     util::Prebuffered,
 };
@@ -313,12 +313,12 @@ impl OriginResolver for AllowEndpoints {
         &self,
         remote_id: EndpointId,
         req: &HttpProxyRequest,
-    ) -> Result<Resolution, Rejection> {
+    ) -> Result<Resolution, Deny> {
         if self.0.contains(&remote_id) {
-            let authority = req.kind.authority().map_err(|_| Rejection::BadRequest)?;
+            let authority = req.kind.authority().map_err(Deny::bad_request)?;
             Ok(Origin::new(authority).into())
         } else {
-            Err(Rejection::Forbidden)
+            Err(Deny::forbidden("endpoint not allowed"))
         }
     }
 }
@@ -331,14 +331,14 @@ impl OriginResolver for AllowAuthorities {
         &self,
         _remote_id: EndpointId,
         req: &HttpProxyRequest,
-    ) -> Result<Resolution, Rejection> {
-        let authority = req.kind.authority().map_err(|_| Rejection::BadRequest)?;
+    ) -> Result<Resolution, Deny> {
+        let authority = req.kind.authority().map_err(Deny::bad_request)?;
         let allowed = self.0.contains(&authority.to_string());
         debug!(?allowed, %authority, list=?self.0, "AllowAuthorities::resolve");
         if allowed {
             Ok(Origin::new(authority).into())
         } else {
-            Err(Rejection::Forbidden)
+            Err(Deny::forbidden("authority not allowed"))
         }
     }
 }
@@ -351,7 +351,7 @@ impl OriginResolver for Remap {
         &self,
         _remote_id: EndpointId,
         _req: &HttpProxyRequest,
-    ) -> Result<Resolution, Rejection> {
+    ) -> Result<Resolution, Deny> {
         Ok(self.0.clone().into())
     }
 }
@@ -364,7 +364,7 @@ impl OriginResolver for RespondDirectly {
         &self,
         _remote_id: EndpointId,
         _req: &HttpProxyRequest,
-    ) -> Result<Resolution, Rejection> {
+    ) -> Result<Resolution, Deny> {
         Ok(Resolution::Respond(
             http::Response::new(bytes::Bytes::new()),
         ))
@@ -379,7 +379,7 @@ impl OriginResolver for EchoHeaders {
         &self,
         _remote_id: EndpointId,
         req: &HttpProxyRequest,
-    ) -> Result<Resolution, Rejection> {
+    ) -> Result<Resolution, Deny> {
         let mut names: Vec<_> = req.headers.keys().map(|name| name.as_str()).collect();
         names.sort();
         let body = bytes::Bytes::from(names.join(","));
@@ -395,7 +395,7 @@ impl OriginResolver for Stall {
         &self,
         _remote_id: EndpointId,
         _req: &HttpProxyRequest,
-    ) -> Result<Resolution, Rejection> {
+    ) -> Result<Resolution, Deny> {
         let _held = self.0.upgrade();
         std::future::pending().await
     }
@@ -409,8 +409,21 @@ impl OriginResolver for RejectAsBadRequest {
         &self,
         _remote_id: EndpointId,
         _req: &HttpProxyRequest,
-    ) -> Result<Resolution, Rejection> {
-        Err(Rejection::BadRequest)
+    ) -> Result<Resolution, Deny> {
+        Err(Deny::bad_request("rejected as malformed"))
+    }
+}
+
+/// Origin resolver that rejects every request with `status`.
+struct DenyWith(StatusCode);
+
+impl OriginResolver for DenyWith {
+    async fn resolve(
+        &self,
+        _remote_id: EndpointId,
+        _req: &HttpProxyRequest,
+    ) -> Result<Resolution, Deny> {
+        Err(Deny::new(self.0, "denied"))
     }
 }
 
@@ -422,7 +435,7 @@ impl OriginResolver for RespondWith {
         &self,
         _remote_id: EndpointId,
         _req: &HttpProxyRequest,
-    ) -> Result<Resolution, Rejection> {
+    ) -> Result<Resolution, Deny> {
         let response = http::Response::builder()
             .status(self.0)
             .header(http::header::CONTENT_LENGTH, "99")
@@ -431,7 +444,7 @@ impl OriginResolver for RespondWith {
             .header("x-hop", "1")
             .header("x-kept", "1")
             .body(bytes::Bytes::from_static(b"denied"))
-            .map_err(|_| Rejection::BadRequest)?;
+            .map_err(|_| Deny::bad_request("invalid response"))?;
         Ok(Resolution::Respond(response))
     }
 }
@@ -444,7 +457,7 @@ impl OriginResolver for RespondWithTarget {
         &self,
         _remote_id: EndpointId,
         req: &HttpProxyRequest,
-    ) -> Result<Resolution, Rejection> {
+    ) -> Result<Resolution, Deny> {
         let target = match &req.kind {
             HttpProxyRequestKind::Tunnel { target } => target.to_string(),
             HttpProxyRequestKind::Absolute { target, .. } => target.to_string(),
@@ -1883,6 +1896,46 @@ async fn test_proxy_status_on_rejection() -> Result {
         Some("iroh-proxy-upstream; error=http_request_denied")
     );
     router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_answers_with_the_deny_status() -> Result {
+    let head = "CONNECT site.example:443 HTTP/1.1\r\nHost: site.example:443\r\n\r\n";
+    for (status, expected, error) in [
+        (
+            StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
+            "http_request_error",
+        ),
+        (
+            StatusCode::UNAUTHORIZED,
+            StatusCode::UNAUTHORIZED,
+            "http_request_denied",
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "proxy_internal_error",
+        ),
+        (
+            StatusCode::OK,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "proxy_internal_error",
+        ),
+    ] {
+        let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(DenyWith(status)).await?;
+        let (response, _) = send_raw_to_upstream(upstream_id, head).await?;
+        assert_eq!(response.status, expected, "{status}");
+        let expected_error = format!("iroh-proxy-upstream; error={error}");
+        assert_eq!(
+            proxy_status(&response),
+            Some(expected_error.as_str()),
+            "{status}"
+        );
+        router.shutdown().await.anyerr()?;
+    }
     Ok(())
 }
 
@@ -4515,7 +4568,7 @@ fn test_relative_redirects_stay_on_the_origin() -> Result {
     Ok(())
 }
 
-/// A rejection reaches the client with the status of its reason.
+/// A rejection reaches the client with its status.
 #[tokio::test]
 #[traced_test]
 async fn test_rejections_answer_with_their_status() -> Result {
@@ -4831,7 +4884,7 @@ mod tls {
             &self,
             _remote_id: EndpointId,
             req: &HttpProxyRequest,
-        ) -> Result<Resolution, Rejection> {
+        ) -> Result<Resolution, Deny> {
             let origin = Origin::new(self.0.clone());
             let is_https = matches!(&req.kind, HttpProxyRequestKind::Absolute { target, .. }
                 if target.scheme() == Some(&http::uri::Scheme::HTTPS));
@@ -5550,7 +5603,7 @@ mod metrics {
             &self,
             _remote_id: EndpointId,
             _req: &HttpProxyRequest,
-        ) -> Result<Resolution, Rejection> {
+        ) -> Result<Resolution, Deny> {
             tokio::time::sleep(Duration::from_millis(200)).await;
             Ok(Resolution::Respond(http::Response::new(
                 Bytes::from_static(b"late"),

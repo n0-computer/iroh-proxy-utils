@@ -128,8 +128,8 @@ const DEFAULT_MAX_TOTAL_STREAMS: usize = 512;
 /// # Resolution
 ///
 /// All requests pass through an [`OriginResolver`] before processing. Rejected
-/// requests receive the status of their [`Rejection`]. Forwarded headers such
-/// as `X-Forwarded-For` follow [`ForwardedHeaders`], set with
+/// requests receive the status of their [`Deny`](crate::Deny). Forwarded
+/// headers such as `X-Forwarded-For` follow [`ForwardedHeaders`], set with
 /// [`Self::with_forwarded_headers`].
 ///
 /// Each error response the proxy generates carries an RFC 9209 `Proxy-Status`,
@@ -500,11 +500,12 @@ impl UpstreamProxy {
                 debug!("request resolved, continue");
                 resolved
             }
-            Err(reason) => {
+            Err(deny) => {
                 metrics.requests_denied.inc();
-                debug!(?reason, "request rejected, abort");
-                let response = HttpResponse::new(reason.status());
-                let error = ProxyErrorType::from_refusal(reason.status());
+                let status = deny.response_status();
+                debug!(%status, "request rejected, abort: {:#}", deny.reason);
+                let response = HttpResponse::new(status);
+                let error = ProxyErrorType::from_refusal(status);
                 return respond_and_finish(
                     downstream_send,
                     response,

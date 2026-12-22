@@ -1,17 +1,14 @@
 use std::{net::IpAddr, str::FromStr, sync::Arc, time::Duration};
 
 use dynosaur::dynosaur;
-use http::{
-    HeaderValue, Method, StatusCode, Uri,
-    header::{self, InvalidHeaderValue},
-    uri::Authority,
-};
+use http::{HeaderValue, Method, StatusCode, Uri, header, uri::Authority};
 use http_body_util::BodyExt;
 use iroh::EndpointId;
 use iroh_util::connection_pool;
-use n0_error::{AnyError, Result};
+use n0_error::Result;
 
 use crate::{
+    Deny,
     downstream::{EndpointAuthority, ProxyError, ResponseBody, SrcAddr, infallible_to_io},
     parse::{HttpRequest, parse_port},
     proxy_status::{DOWNSTREAM_PROXY_NAME, PROXY_STATUS},
@@ -430,60 +427,5 @@ impl RequestHandler for RequestHandlerChain {
             )
         });
         Err(err)
-    }
-}
-
-/// Request rejection with HTTP status code and reason.
-///
-/// Returned by [`RequestHandler`] to reject a request. The proxy will
-/// send an error response to the client with the specified status code.
-pub struct Deny {
-    /// Human-readable explanation (for logging, not sent to client).
-    pub reason: AnyError,
-    /// HTTP status code to return to the client.
-    pub code: StatusCode,
-    is_no_match: bool,
-}
-
-impl From<AnyError> for Deny {
-    fn from(value: AnyError) -> Self {
-        Self::bad_request(value)
-    }
-}
-
-impl Deny {
-    /// Creates a 400 Bad Request denial.
-    pub fn bad_request(reason: impl Into<AnyError>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, reason)
-    }
-
-    /// Creates a denial with the specified status code and reason.
-    pub fn new(code: StatusCode, reason: impl Into<AnyError>) -> Self {
-        Self {
-            code,
-            reason: reason.into(),
-            is_no_match: false,
-        }
-    }
-
-    /// Creates a 400 Bad Request denial of a request the handler does not route.
-    ///
-    /// A [`RequestHandlerChain`] tries its next handler after this denial alone.
-    pub fn no_match(reason: impl Into<AnyError>) -> Self {
-        Self {
-            is_no_match: true,
-            ..Self::bad_request(reason)
-        }
-    }
-
-    /// Returns whether this denial is a [`no_match`](Self::no_match).
-    pub fn is_no_match(&self) -> bool {
-        self.is_no_match
-    }
-}
-
-impl From<InvalidHeaderValue> for Deny {
-    fn from(_value: InvalidHeaderValue) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "invalid header value")
     }
 }
