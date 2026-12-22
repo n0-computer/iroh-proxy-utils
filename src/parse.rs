@@ -824,12 +824,6 @@ pub(crate) fn list_items(headers: &HeaderMap, name: HeaderName) -> impl Iterator
         .filter(|item| !item.is_empty())
 }
 
-/// Returns the options the `Connection` fields in `headers` list.
-#[cfg(any(feature = "downstream", feature = "upstream"))]
-pub(crate) fn connection_options(headers: &HeaderMap) -> impl Iterator<Item = &str> {
-    list_items(headers, header::CONNECTION)
-}
-
 /// Returns whether both proxies forward upgrades to `protocol`.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn is_supported_upgrade(protocol: &str) -> bool {
@@ -844,8 +838,8 @@ pub(crate) fn is_supported_upgrade(protocol: &str) -> bool {
 /// Any other upgrade is an ordinary request.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn upgrade_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
-    let lists_upgrade =
-        connection_options(headers).any(|option| option.eq_ignore_ascii_case("upgrade"));
+    let lists_upgrade = list_items(headers, header::CONNECTION)
+        .any(|option| option.eq_ignore_ascii_case("upgrade"));
     // An upgrade's body goes out after the response, and an origin may answer only after it.
     let has_body = headers.contains_key(header::TRANSFER_ENCODING)
         || headers
@@ -899,7 +893,7 @@ pub(crate) fn set_upgrade(headers: &mut HeaderMap, protocol: HeaderValue) {
 /// Removes the hop-by-hop headers and those `Connection` lists, per RFC 9110 Section 7.6.1.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
-    let listed: Vec<HeaderName> = connection_options(headers)
+    let listed: Vec<HeaderName> = list_items(headers, header::CONNECTION)
         .filter_map(|name| name.parse().ok())
         .collect();
     for name in HOP_BY_HOP_HEADERS.iter().chain(&listed) {

@@ -49,7 +49,7 @@ pub use crate::parse::SrcAddr;
 use crate::{
     ALPN, Authority, inc_by_delta,
     parse::{
-        HttpRequest, HttpResponse, X_FORWARDED_HOST, connection_options, filter_hop_by_hop_headers,
+        HttpRequest, HttpResponse, X_FORWARDED_HOST, filter_hop_by_hop_headers,
         filter_hop_by_hop_request_headers, is_chunked, is_supported_upgrade, list_items,
         set_upgrade, strip_userinfo, upgrade_protocol,
     },
@@ -452,7 +452,7 @@ impl DownstreamProxy {
         let authority = request.uri().authority().map(strip_userinfo);
         debug!(method = %request.method(), ?authority, "incoming");
         // Handlers check `Host` and `Origin`, and the hop-by-hop filter would remove them.
-        let is_end_to_end_named = connection_options(request.headers())
+        let is_end_to_end_named = list_items(request.headers(), header::CONNECTION)
             .any(|name| name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("origin"));
         if is_end_to_end_named {
             self.metrics.requests_denied.inc();
