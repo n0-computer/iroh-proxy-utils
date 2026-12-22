@@ -586,10 +586,8 @@ impl HttpResponse {
     }
 
     pub(crate) fn no_body(mut self) -> Self {
-        self.headers.insert(
-            http::header::CONTENT_LENGTH,
-            HeaderValue::from_str("0").unwrap(),
-        );
+        self.headers
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
         self
     }
 
