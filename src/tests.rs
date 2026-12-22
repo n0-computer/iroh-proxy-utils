@@ -4742,7 +4742,7 @@ fn test_forwarded_for_omits_the_port() -> Result {
 }
 
 #[test]
-fn test_target_authority_keeps_the_origin_port() -> Result {
+fn test_set_target_keeps_the_origin_port() -> Result {
     let mut req = HttpProxyRequest {
         kind: HttpProxyRequestKind::Absolute {
             target: Uri::from_static("https://allowed/path"),
@@ -4750,7 +4750,7 @@ fn test_target_authority_keeps_the_origin_port() -> Result {
         },
         headers: http::HeaderMap::new(),
     };
-    req.set_target_authority(Authority::new("10.0.0.5".to_owned(), 80)?)?;
+    req.set_target(Scheme::HTTPS, Authority::new("10.0.0.5".to_owned(), 80)?)?;
     assert_eq!(req.kind.authority()?.port(), 80);
     Ok(())
 }

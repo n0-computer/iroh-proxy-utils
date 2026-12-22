@@ -570,22 +570,8 @@ pub struct HttpProxyRequest {
 }
 
 impl HttpProxyRequest {
-    /// Rewrites the request target to point at `authority`.
-    ///
-    /// Preserves the method and, for absolute-form targets, the path and query.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `authority` cannot be parsed into a URI authority.
-    pub fn set_target_authority(&mut self, authority: Authority) -> Result<()> {
-        let scheme = match &self.kind {
-            HttpProxyRequestKind::Tunnel { .. } => None,
-            HttpProxyRequestKind::Absolute { target, .. } => target.scheme().cloned(),
-        };
-        self.set_target(scheme.unwrap_or(Scheme::HTTP), authority)
-    }
-
     /// Rewrites the request target to point at `authority`, and an absolute-form one to `scheme`.
+    #[cfg(feature = "upstream")]
     pub(crate) fn set_target(&mut self, scheme: Scheme, authority: Authority) -> Result<()> {
         match &mut self.kind {
             HttpProxyRequestKind::Tunnel { target } => *target = authority,
