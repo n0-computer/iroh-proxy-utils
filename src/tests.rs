@@ -2462,7 +2462,7 @@ async fn test_trusted_endpoints_keep_forwarded_headers() -> Result {
 
 #[tokio::test]
 #[traced_test]
-async fn test_downstream_forwards_the_h1_host_when_enabled() -> Result {
+async fn test_downstream_forwards_the_h1_host_if_on() -> Result {
     for (is_enabled, host) in [(true, Some("visitor.example")), (false, None)] {
         let (_, headers) = forwarded_headers_at_origin(
             |_| ForwardedHeaders::PassThrough,
