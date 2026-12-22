@@ -529,12 +529,12 @@ impl DownstreamProxy {
                     upstream_recv,
                     upstream_send,
                 ));
-                response_to_hyper::<tokio::io::Empty>(response, None, metrics)?
+                response_to_hyper::<tokio::io::Empty>(response, None, metrics)
             } else if request.method == Method::CONNECT {
-                response_to_hyper::<tokio::io::Empty>(response, None, metrics)?
+                response_to_hyper::<tokio::io::Empty>(response, None, metrics)
             } else {
                 spawn(forward_hyper_body_and_finish(body, upstream_send));
-                response_to_hyper(response, Some(upstream_recv), metrics)?
+                response_to_hyper(response, Some(upstream_recv), metrics)
             }
         } else {
             // For non-upgrade requests: Forward the body and read the response concurrently.
@@ -546,7 +546,7 @@ impl DownstreamProxy {
                 status = %response.status,
                 "received response header from upstream"
             );
-            response_to_hyper(response, Some(upstream_recv), metrics)?
+            response_to_hyper(response, Some(upstream_recv), metrics)
         };
 
         Ok(response)
@@ -922,13 +922,10 @@ fn response_to_hyper<R>(
     response: HttpResponse,
     body: Option<R>,
     metrics: Arc<DownstreamMetrics>,
-) -> Result<Response<ResponseBody>, ProxyError>
+) -> Response<ResponseBody>
 where
     R: AsyncRead + Send + Sync + Unpin + 'static,
 {
-    let mut builder = Response::builder().status(response.status);
-    let headers = builder.headers_mut().unwrap();
-    *headers = response.headers;
     let body = match body {
         Some(body) => {
             let stream = ReaderStream::new(body);
@@ -944,9 +941,10 @@ where
         }
         None => Empty::new().map_err(infallible_to_io).boxed(),
     };
-    builder
-        .body(body)
-        .map_err(|err| ProxyError::bad_gateway(anyerr!(err)))
+    let mut hyper_response = Response::new(body);
+    *hyper_response.status_mut() = response.status;
+    *hyper_response.headers_mut() = response.headers;
+    hyper_response
 }
 
 async fn forward_hyper_body_and_finish<B, F, G: Unpin>(
