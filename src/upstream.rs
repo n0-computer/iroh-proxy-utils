@@ -558,8 +558,12 @@ impl UpstreamProxy {
                     Err(err) => {
                         warn!("Failed to connect to origin server: {err:#}");
                         let error = ProxyErrorType::from_connect_error(&err);
-                        error_response_and_finish(downstream_send, error, is_proxy_status_enabled)
-                            .await?;
+                        respond_bad_gateway_and_finish(
+                            downstream_send,
+                            error,
+                            is_proxy_status_enabled,
+                        )
+                        .await?;
                         Ok(())
                     }
                     Ok(tcp_stream) => {
@@ -692,8 +696,12 @@ impl UpstreamProxy {
                     }
                     Err(err) => {
                         let error = ProxyErrorType::from_client_error(&err);
-                        error_response_and_finish(downstream_send, error, is_proxy_status_enabled)
-                            .await?;
+                        respond_bad_gateway_and_finish(
+                            downstream_send,
+                            error,
+                            is_proxy_status_enabled,
+                        )
+                        .await?;
                         return Err(err).anyerr();
                     }
                 };
@@ -991,7 +999,8 @@ async fn forward_response(
     Ok(())
 }
 
-async fn error_response_and_finish(
+/// Writes a 502 Bad Gateway with an optional `Proxy-Status` for `error`, then finishes `send`.
+async fn respond_bad_gateway_and_finish(
     send: &mut SendStream,
     error: ProxyErrorType,
     is_proxy_status_enabled: bool,
