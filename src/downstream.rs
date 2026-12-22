@@ -308,7 +308,9 @@ impl DownstreamProxy {
     /// authority. `X-Forwarded-Host` is replaced by the original `Host`, or else
     /// the URI authority, unless turned off with [`Self::with_forwarded_host`].
     /// The caller filters the client's other forwarded headers. An `https`
-    /// request URI keeps its scheme, and any other becomes `http`.
+    /// request URI keeps its scheme, and any other becomes `http`. The
+    /// upstream's resolver must forward an `https` request to an origin with
+    /// `Origin::with_tls`, or it gets 502 Bad Gateway.
     /// No `X-Forwarded-For` or `Via` is added. A request upgrading its
     /// connection, such as a WebSocket handshake or an HTTP/2 extended
     /// CONNECT, is joined with the upstream once the upgrade is accepted. The

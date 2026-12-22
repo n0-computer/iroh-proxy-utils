@@ -9,7 +9,7 @@ use http::{
 use iroh::EndpointId;
 use n0_error::StackError;
 
-use crate::{Authority, parse::HttpProxyRequest};
+use crate::{Authority, HttpProxyRequestKind, parse::HttpProxyRequest};
 
 /// Outcome of resolving a proxy request.
 ///
@@ -71,6 +71,7 @@ pub struct Origin {
     authority: Authority,
     host: HostRewrite,
     headers: HeaderMap,
+    is_tls: bool,
 }
 
 /// The `Host` an origin receives.
@@ -93,7 +94,18 @@ impl Origin {
             authority,
             host: HostRewrite::Origin,
             headers: HeaderMap::new(),
+            is_tls: false,
         }
+    }
+
+    /// Connects to the origin over TLS once [`UpstreamProxy::with_origin_tls`] enables it.
+    ///
+    /// CONNECT tunnels stay plain TCP, since their client brings its own TLS.
+    ///
+    /// [`UpstreamProxy::with_origin_tls`]: crate::upstream::UpstreamProxy#tls
+    pub fn with_tls(mut self) -> Self {
+        self.is_tls = true;
+        self
     }
 
     /// Sends the authority the downstream proxy named as `Host`.
@@ -126,15 +138,19 @@ impl Origin {
         &self.authority
     }
 
+    /// Returns the scheme requests to the origin use.
+    pub(crate) fn scheme(&self) -> Scheme {
+        match self.is_tls {
+            true => Scheme::HTTPS,
+            false => Scheme::HTTP,
+        }
+    }
+
     /// Sets the `Host` and headers the origin receives in `headers`.
-    pub(crate) fn set_headers(
-        &self,
-        scheme: &Scheme,
-        headers: &mut HeaderMap,
-    ) -> Result<(), InvalidHeaderValue> {
+    pub(crate) fn set_headers(&self, headers: &mut HeaderMap) -> Result<(), InvalidHeaderValue> {
         let host = match &self.host {
             HostRewrite::Origin => Some(HeaderValue::try_from(
-                self.authority.to_uri_authority(scheme),
+                self.authority.to_uri_authority(&self.scheme()),
             )?),
             // The upstream sets `Host` from the request target before resolving.
             HostRewrite::Preserve => None,
@@ -228,7 +244,8 @@ impl OriginResolver for DenyAll {
 /// An origin resolver that forwards every request to the authority it names.
 ///
 /// This reaches any host the upstream can reach, including its local network.
-/// Suitable for testing or when access control is handled elsewhere.
+/// Suitable for testing or when access control is handled elsewhere. An
+/// `https` target goes to an origin [with TLS](Origin::with_tls).
 #[derive(Debug, Default)]
 pub struct AcceptAll;
 
@@ -239,6 +256,12 @@ impl OriginResolver for AcceptAll {
         req: &HttpProxyRequest,
     ) -> Result<Resolution, Rejection> {
         let authority = req.kind.authority().map_err(|_| Rejection::BadRequest)?;
-        Ok(Origin::new(authority).into())
+        let origin = Origin::new(authority);
+        let is_https = matches!(&req.kind, HttpProxyRequestKind::Absolute { target, .. }
+            if target.scheme() == Some(&Scheme::HTTPS));
+        match is_https {
+            true => Ok(origin.with_tls().into()),
+            false => Ok(origin.into()),
+        }
     }
 }

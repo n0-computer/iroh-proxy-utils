@@ -403,7 +403,7 @@ impl HttpRequest {
         Ok(self)
     }
 
-    #[cfg(any(feature = "downstream", feature = "upstream"))]
+    #[cfg(feature = "downstream")]
     pub(crate) async fn write(
         &self,
         writer: &mut (impl AsyncWrite + Send + Unpin),
@@ -511,12 +511,21 @@ impl HttpProxyRequest {
     ///
     /// Returns an error if `authority` cannot be parsed into a URI authority.
     pub fn set_target_authority(&mut self, authority: Authority) -> Result<()> {
+        let scheme = match &self.kind {
+            HttpProxyRequestKind::Tunnel { .. } => None,
+            HttpProxyRequestKind::Absolute { target, .. } => target.scheme().cloned(),
+        };
+        self.set_target(scheme.unwrap_or(Scheme::HTTP), authority)
+    }
+
+    /// Rewrites the request target to point at `authority`, and an absolute-form one to `scheme`.
+    pub(crate) fn set_target(&mut self, scheme: Scheme, authority: Authority) -> Result<()> {
         match &mut self.kind {
             HttpProxyRequestKind::Tunnel { target } => *target = authority,
             HttpProxyRequestKind::Absolute { target, .. } => {
                 let mut parts = target.clone().into_parts();
-                let scheme = parts.scheme.get_or_insert(Scheme::HTTP);
-                parts.authority = Some(authority.to_uri_authority(scheme).parse().anyerr()?);
+                parts.authority = Some(authority.to_uri_authority(&scheme).parse().anyerr()?);
+                parts.scheme = Some(scheme);
                 if parts.path_and_query.is_none() {
                     parts.path_and_query = Some(http::uri::PathAndQuery::from_static("/"));
                 }

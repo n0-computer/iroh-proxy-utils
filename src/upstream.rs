@@ -1,16 +1,30 @@
 use std::{
+    error::Error,
     io,
+    pin::Pin,
     str::FromStr,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
 use bytes::Bytes;
-use http::{
-    HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version, header, uri::Scheme,
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header, uri::Scheme};
+use http_body_util::{BodyExt, StreamBody, combinators::UnsyncBoxBody};
+use hyper::{
+    Request, Response,
+    body::{Frame, Incoming},
+    ext::ReasonPhrase,
+};
+use hyper_util::{
+    client::legacy::{
+        Client, ResponseFuture,
+        connect::{Connect, HttpConnector},
+    },
+    rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use iroh::{
     EndpointId,
@@ -22,11 +36,9 @@ use n0_future::{
     Stream,
     stream::{self, StreamExt},
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
-};
+use tokio::{net::TcpStream, sync::oneshot};
 use tokio_util::{future::FutureExt, sync::CancellationToken, task::TaskTracker};
+use tower_service::Service;
 use tracing::{Instrument, debug, error_span, instrument, warn};
 
 use crate::{
@@ -41,17 +53,30 @@ use crate::{
 mod forwarded;
 mod metrics;
 mod resolver;
+#[cfg(feature = "origin-tls")]
+mod tls;
 pub use forwarded::ForwardedHeaders;
 pub use metrics::*;
 pub use resolver::*;
+#[cfg(feature = "origin-tls")]
+pub use tls::OriginTls;
 
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Time allowed to open a TCP connection to an origin.
+/// Time allowed to open a connection to an origin, DNS and TLS included.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Time allowed for a request head, and for the response head to an upgrade request.
+/// Time an idle pooled connection to an origin stays open.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Most idle pooled connections kept per origin.
+const POOL_MAX_IDLE_PER_HOST: usize = 8;
+
+/// Time allowed for a request head.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default time an origin may take for a response head once it has the request.
+const RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Supported HTTP upgrade protocols. Only these will be forwarded with upgrade support.
 const SUPPORTED_UPGRADE_PROTOCOLS: &[&str] = &["websocket"];
@@ -71,6 +96,9 @@ const HOP_BY_HOP_HEADERS: [HeaderName; 9] = [
     header::UPGRADE,
 ];
 
+/// Body of the requests sent to origins.
+type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
+
 /// Proxy that receives iroh streams and forwards them to origin servers.
 ///
 /// The upstream proxy is the server-side component that accepts connections from
@@ -80,8 +108,25 @@ const HOP_BY_HOP_HEADERS: [HeaderName; 9] = [
 ///
 /// - **CONNECT tunnels**: Establishes TCP connections to the requested authority
 ///   and bidirectionally forwards data.
-/// - **Absolute-form requests**: Forwards HTTP requests to origin servers using
-///   reqwest, with hop-by-hop header filtering per RFC 9110.
+/// - **Absolute-form requests**: Forwards HTTP requests to origin servers with
+///   hyper's pooled client, with hop-by-hop header filtering per RFC 9110. Remote
+///   endpoints share the pooled connections, so origins must not authenticate a
+///   connection (NTLM, Negotiate).
+///
+/// # TLS
+///
+/// Origins are plain HTTP unless the resolver returns one
+/// [with TLS](Origin::with_tls), and TLS is off until
+/// `with_origin_tls` of the `origin-tls` feature enables it. A TLS
+/// origin while TLS is off, or an `https` target forwarded to a plain origin,
+/// answers 502 Bad Gateway.
+///
+/// # Timeouts
+///
+/// An origin has 60 s for the response head and no limit between body chunks,
+/// so server-sent events stay open. See [`Self::with_response_head_timeout`]
+/// and [`Self::with_response_body_timeout`]. Uploads have no limit unless
+/// [`Self::with_request_body_timeout`] sets one.
 ///
 /// # Resolution
 ///
@@ -107,7 +152,7 @@ pub struct UpstreamProxy {
     conn_id: Arc<AtomicU64>,
     shutdown: CancellationToken,
     tasks: TaskTracker,
-    http_client: reqwest::Client,
+    http_client: OriginClient,
     metrics: Arc<UpstreamMetrics>,
     forwarded_headers: Arc<ForwardedHeaders>,
 }
@@ -150,18 +195,51 @@ impl UpstreamProxy {
             conn_id: Default::default(),
             shutdown: CancellationToken::new(),
             tasks: TaskTracker::new(),
-            // Redirects are the client's to follow, so they are passed on.
-            http_client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(CONNECT_TIMEOUT)
-                // Proxy settings from the environment would send the traffic
-                // of remote endpoints, cookies included, to that proxy.
-                .no_proxy()
-                .build()
-                .anyerr()?,
+            http_client: OriginClient {
+                plain: pooled_client(TimedConnector::new(tcp_connector())),
+                #[cfg(feature = "origin-tls")]
+                tls: None,
+                head_timeout: Some(RESPONSE_HEAD_TIMEOUT),
+                body_timeout: None,
+                request_body_timeout: None,
+            },
             metrics: Default::default(),
             forwarded_headers: Default::default(),
         })
+    }
+
+    /// Sets how long an origin may take for the response head after the request, 60 s by default.
+    ///
+    /// `None` waits forever, as a long poll may need.
+    pub fn with_response_head_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.http_client.head_timeout = timeout;
+        self
+    }
+
+    /// Sets how long an origin may stay silent between response body chunks, unlimited by default.
+    ///
+    /// The stream to the downstream is reset when the limit passes, as nginx's
+    /// `proxy_read_timeout` does.
+    pub fn with_response_body_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.http_client.body_timeout = timeout;
+        self
+    }
+
+    /// Sets how long a request body may stall between chunks, unlimited by default.
+    ///
+    /// The upload is cut off when the limit passes, and answered with 408
+    /// Request Timeout if no response has begun, as nginx's
+    /// `client_body_timeout` does.
+    pub fn with_request_body_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.http_client.request_body_timeout = timeout;
+        self
+    }
+
+    /// Enables TLS to origins [with TLS](Origin::with_tls), off by default.
+    #[cfg(feature = "origin-tls")]
+    pub fn with_origin_tls(mut self, tls: OriginTls) -> Self {
+        self.http_client.tls = Some(tls::TlsClients::new(tls));
+        self
     }
 
     /// Sets the handling of forwarded headers, [`ForwardedHeaders::Replace`] by default.
@@ -237,7 +315,7 @@ impl UpstreamProxy {
         remote_id: EndpointId,
         mut downstream_send: SendStream,
         downstream_recv: RecvStream,
-        http_client: reqwest::Client,
+        http_client: OriginClient,
         metrics: Arc<UpstreamMetrics>,
         forwarded_headers: &ForwardedHeaders,
     ) -> Result<()> {
@@ -271,12 +349,17 @@ impl UpstreamProxy {
             return respond_and_finish(&mut downstream_send, response).await;
         }
 
-        let requested = req.kind.authority()?;
         let scheme = match &req.kind {
             HttpProxyRequestKind::Absolute { target, .. } => target.scheme().cloned(),
             HttpProxyRequestKind::Tunnel { .. } => None,
         }
         .unwrap_or(Scheme::HTTP);
+        if scheme != Scheme::HTTP && scheme != Scheme::HTTPS {
+            debug!(%scheme, "unsupported scheme");
+            let response = HttpResponse::new(StatusCode::BAD_REQUEST);
+            return respond_and_finish(&mut downstream_send, response).await;
+        }
+        let requested = req.kind.authority()?;
         // A proxy replaces `Host` with the target's authority (RFC 9112 Section 3.2.2).
         let host = HeaderValue::try_from(requested.to_uri_authority(&scheme)).anyerr()?;
         req.headers.insert(header::HOST, host);
@@ -321,8 +404,8 @@ impl UpstreamProxy {
                 return Ok(());
             }
             Resolution::Forward(origin) => {
-                req.set_target_authority(origin.authority().clone())?;
-                origin.set_headers(&scheme, &mut req.headers).anyerr()?;
+                req.set_target(origin.scheme(), origin.authority().clone())?;
+                origin.set_headers(&mut req.headers).anyerr()?;
                 origin
             }
         };
@@ -382,10 +465,25 @@ impl UpstreamProxy {
                 }
             }
             HttpProxyRequestKind::Absolute { method, target } => {
-                // Check if this is an upgrade request we should handle specially
-                let upgrade_protocol = req
+                let refusal = match (scheme == Scheme::HTTPS, origin.scheme() == Scheme::HTTPS) {
+                    (true, false) => Some("Origin Without TLS"),
+                    (_, true) if !http_client.has_tls() => Some("Origin TLS Not Enabled"),
+                    _ => None,
+                };
+                if let Some(reason) = refusal {
+                    let response = HttpResponse::with_reason(StatusCode::BAD_GATEWAY, reason);
+                    respond_and_finish(&mut downstream_send, response).await?;
+                    metrics.requests_failed.inc();
+                    req_metrics.requests_failed.inc();
+                    return Err(anyerr!(
+                        "{reason} for {}://{}",
+                        origin.scheme(),
+                        origin.authority()
+                    ));
+                }
+                let protocol = req
                     .headers
-                    .get(http::header::UPGRADE)
+                    .get(header::UPGRADE)
                     .filter(|value| {
                         value.to_str().is_ok_and(|proto| {
                             SUPPORTED_UPGRADE_PROTOCOLS
@@ -394,198 +492,203 @@ impl UpstreamProxy {
                         })
                     })
                     .cloned();
-
-                if let Some(protocol) = upgrade_protocol {
-                    debug!(%target, ?protocol, "upgrade request: connecting to origin");
-                    let mut headers = req.headers;
-                    filter_hop_by_hop_headers(&mut headers);
-                    headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
-                    headers.insert(header::UPGRADE, protocol);
-                    // Request came in absolute-form over the tunnel; convert to origin-form for the origin.
-                    let authority = Authority::from_absolute_uri(&target)?;
-                    let origin_form_uri = absolute_target_to_origin_form(&target)?;
-                    let request = HttpRequest {
-                        version: Version::HTTP_11,
-                        headers,
-                        uri: origin_form_uri,
-                        method,
-                    };
-                    match Self::handle_upgrade_request(
-                        authority,
-                        &scheme,
-                        &requested,
-                        request,
-                        downstream_recv,
-                        downstream_send,
-                        req_metrics.clone(),
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            metrics.requests_completed.inc();
-                            req_metrics.requests_completed.inc();
-                            Ok(())
-                        }
-                        Err(err) => {
-                            metrics.requests_failed.inc();
-                            req_metrics.requests_failed.inc();
-                            Err(err)
-                        }
-                    }
-                } else {
-                    debug!(%target, "origin request: connecting to origin");
-                    let body = {
-                        let req_metrics = req_metrics.clone();
-                        let body = recv_to_stream(downstream_recv);
-                        let body = body.inspect(move |res| {
-                            if let Ok(bytes) = res {
-                                req_metrics.bytes_to_origin.inc_by(bytes.len() as u64);
-                            }
-                        });
-                        reqwest::Body::wrap_stream(body)
-                    };
-
-                    // Filter hop-by-hop headers before forwarding to upstream per RFC 9110.
-                    let mut headers = req.headers;
-                    filter_hop_by_hop_headers(&mut headers);
-
-                    // Forward the request to the upstream server.
-                    let mut response = match http_client
-                        .request(method, target.to_string())
-                        .headers(headers)
-                        .body(body)
-                        .send()
-                        .await
-                    {
-                        Ok(response) => response,
-                        Err(err) => {
-                            error_response_and_finish(downstream_send).await?;
-                            metrics.requests_failed.inc();
-                            req_metrics.requests_failed.inc();
-                            return Err(err).anyerr();
-                        }
-                    };
-                    filter_hop_by_hop_headers(response.headers_mut());
-                    rewrite_redirect(
-                        response.headers_mut(),
-                        origin.authority(),
-                        &scheme,
-                        &requested,
+                debug!(%target, ?protocol, "origin request: connecting to origin");
+                let mut headers = req.headers;
+                let is_chunked = headers.contains_key(header::TRANSFER_ENCODING);
+                filter_hop_by_hop_headers(&mut headers);
+                // hyper drops the body of a GET without a framing header.
+                if is_chunked {
+                    headers.insert(
+                        header::TRANSFER_ENCODING,
+                        HeaderValue::from_static("chunked"),
                     );
-                    debug!(?response, "received response from origin");
-                    let res = forward_reqwest_response(
-                        response,
-                        &mut downstream_send,
-                        req_metrics.clone(),
-                    )
-                    .await;
-                    match res {
-                        Ok(total) => {
-                            debug!(response_body_len=%total, "finish");
-                            metrics.requests_completed.inc();
-                            req_metrics.requests_completed.inc();
-                            Ok(())
-                        }
-                        Err(err) => {
-                            metrics.requests_failed.inc();
-                            req_metrics.requests_failed.inc();
-                            Err(err)
-                        }
+                }
+                // The origin's response is due once hyper drops the request body.
+                let (sent, is_sent) = oneshot::channel::<()>();
+                let is_stalled = Arc::new(AtomicBool::new(false));
+                // An upgrade keeps the downstream stream for after the 101, so
+                // its request has no body.
+                let (body, upgrade) = match protocol {
+                    Some(protocol) => {
+                        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+                        headers.insert(header::UPGRADE, protocol.clone());
+                        drop(sent);
+                        (RequestBody::default(), Some((protocol, downstream_recv)))
+                    }
+                    None => {
+                        let req_metrics = req_metrics.clone();
+                        let is_stalled = is_stalled.clone();
+                        let timeout = http_client.request_body_timeout;
+                        let body = recv_to_stream(downstream_recv, timeout).map(move |res| {
+                            let _sent = &sent;
+                            let bytes = res.inspect_err(|err| {
+                                if err.kind() == io::ErrorKind::TimedOut {
+                                    is_stalled.store(true, Ordering::Relaxed);
+                                }
+                            })?;
+                            req_metrics.bytes_to_origin.inc_by(bytes.len() as u64);
+                            Ok(Frame::data(bytes))
+                        });
+                        (StreamBody::new(body).boxed_unsync(), None)
+                    }
+                };
+                let mut request = Request::new(body);
+                *request.method_mut() = method;
+                *request.uri_mut() = target;
+                *request.headers_mut() = headers;
+
+                let silence = async {
+                    is_sent.await.ok();
+                    match http_client.head_timeout {
+                        Some(timeout) => tokio::time::sleep(timeout).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let response = tokio::select! {
+                    response = http_client.request(request) => response.anyerr(),
+                    () = silence => Err(anyerr!("Timed out waiting for the origin's response head")),
+                };
+                let mut response = match response {
+                    Ok(response) => response,
+                    Err(err) if is_stalled.load(Ordering::Relaxed) => {
+                        let response = HttpResponse::new(StatusCode::REQUEST_TIMEOUT);
+                        respond_and_finish(&mut downstream_send, response).await?;
+                        metrics.requests_failed.inc();
+                        req_metrics.requests_failed.inc();
+                        return Err(err).context("Request body stalled");
+                    }
+                    Err(err) => {
+                        error_response_and_finish(downstream_send).await?;
+                        metrics.requests_failed.inc();
+                        req_metrics.requests_failed.inc();
+                        return Err(err);
+                    }
+                };
+                rewrite_redirect(
+                    response.headers_mut(),
+                    origin.authority(),
+                    &scheme,
+                    &requested,
+                );
+                let res = forward_response(
+                    response,
+                    upgrade,
+                    &mut downstream_send,
+                    http_client.body_timeout,
+                    &req_metrics,
+                )
+                .await;
+                match res {
+                    Ok(()) => {
+                        metrics.requests_completed.inc();
+                        req_metrics.requests_completed.inc();
+                        Ok(())
+                    }
+                    Err(err) => {
+                        metrics.requests_failed.inc();
+                        req_metrics.requests_failed.inc();
+                        Err(err)
                     }
                 }
             }
         }
     }
+}
 
-    /// Handle HTTP upgrade requests (e.g., WebSocket) by connecting directly to origin.
-    ///
-    /// This bypasses reqwest since it doesn't support HTTP upgrades. We send the
-    /// request manually over TCP, and if we get 101 Switching Protocols, we pipe
-    /// the connection bidirectionally. The request URI should be in origin-form
-    /// (path + query only); `authority` is used for the TCP connection.
-    async fn handle_upgrade_request(
-        authority: Authority,
-        scheme: &Scheme,
-        requested: &Authority,
-        request: HttpRequest,
-        mut downstream_recv: Prebuffered<RecvStream>,
-        mut downstream_send: SendStream,
-        req_metrics: Arc<TargetMetrics>,
-    ) -> Result<()> {
-        // Connect to origin
-        let origin = match connect_origin(&authority).await {
-            Ok(stream) => stream,
-            Err(err) => {
-                warn!("Failed to connect to origin for upgrade: {err:#}");
-                error_response_and_finish(downstream_send).await?;
-                return Err(err).anyerr();
-            }
-        };
-        let (origin_recv, mut origin_send) = origin.into_split();
+/// The pooled clients for origins, with the time an origin may stay silent while a response is due.
+#[derive(Debug, Clone)]
+struct OriginClient {
+    plain: Client<TimedConnector<HttpConnector>, RequestBody>,
+    #[cfg(feature = "origin-tls")]
+    tls: Option<tls::TlsClients>,
+    head_timeout: Option<Duration>,
+    body_timeout: Option<Duration>,
+    request_body_timeout: Option<Duration>,
+}
 
-        let mut downstream_recv = TrackedRead::new(&mut downstream_recv, |d| {
-            req_metrics.bytes_to_origin.inc_by(d);
-        });
-        let mut downstream_send = TrackedWrite::new(&mut downstream_send, |d| {
-            req_metrics.bytes_from_origin.inc_by(d);
-        });
+impl OriginClient {
+    /// Returns whether TLS to origins is enabled.
+    fn has_tls(&self) -> bool {
+        #[cfg(feature = "origin-tls")]
+        return self.tls.is_some();
+        #[cfg(not(feature = "origin-tls"))]
+        return false;
+    }
 
-        // Send the HTTP request to origin
-        request.write(&mut origin_send).await?;
-
-        // Read and forward the response from origin (expect 101 Switching Protocols)
-        let mut origin_recv = Prebuffered::new(origin_recv, HEADER_SECTION_MAX_LENGTH);
-        // Interim responses other than 101 precede the final one (RFC 9110 Section 15.2).
-        let final_head = async {
-            loop {
-                let response = HttpResponse::read(&mut origin_recv).await?;
-                if !response.status.is_informational()
-                    || response.status == StatusCode::SWITCHING_PROTOCOLS
-                {
-                    return Ok::<_, n0_error::AnyError>(response);
-                }
-            }
-        };
-        let mut response = final_head
-            .timeout(HEAD_TIMEOUT)
-            .await
-            .std_context("Timed out reading the upgrade response head")??;
-        debug!(?response, "upgrade response from origin");
-
-        if response.status != StatusCode::SWITCHING_PROTOCOLS {
-            // Only a body with a known length is forwarded, others become empty.
-            let length = content_length(&mut response.headers)
-                .ok()
-                .flatten()
-                .unwrap_or(0);
-            filter_hop_by_hop_headers(&mut response.headers);
-            rewrite_redirect(&mut response.headers, &authority, scheme, requested);
-            response
-                .headers
-                .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
-            response.write(&mut downstream_send, true).await?;
-            let copied =
-                tokio::io::copy(&mut (&mut origin_recv).take(length), &mut downstream_send).await;
-            let result = match copied {
-                Ok(copied) if copied < length => {
-                    Err(anyerr!("Origin cut off the refused upgrade's body"))
-                }
-                copied => copied.map(|_| ()).anyerr(),
-            };
-            return finish_or_reset(downstream_send.into_inner(), result);
+    /// Sends `request`, over TLS for an `https` target if TLS is enabled.
+    fn request(&self, request: Request<RequestBody>) -> ResponseFuture {
+        #[cfg(feature = "origin-tls")]
+        if request.uri().scheme() == Some(&Scheme::HTTPS)
+            && let Some(tls) = &self.tls
+        {
+            return tls.request(request);
         }
-        response.write(&mut downstream_send, true).await?;
+        // The plain client fails on an `https` target.
+        self.plain.request(request)
+    }
+}
 
-        // Pipe bidirectionally after successful upgrade
-        let (to_origin, from_origin) = forward_bidi(
-            &mut downstream_recv,
-            &mut downstream_send,
-            &mut origin_recv,
-            &mut origin_send,
-        )
-        .await?;
-        debug!(to_origin, from_origin, "upgrade connection finished");
-        Ok(())
+/// Returns a connector for TCP connections to origins.
+fn tcp_connector() -> HttpConnector {
+    let mut connector = HttpConnector::new();
+    // This splits the time among a name's addresses, without DNS.
+    connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
+    connector.set_nodelay(true);
+    connector
+}
+
+/// Returns a pooled client for origins, connecting with `connector`.
+fn pooled_client<C>(connector: TimedConnector<C>) -> Client<TimedConnector<C>, RequestBody>
+where
+    TimedConnector<C>: Connect + Clone,
+{
+    Client::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+        .build(connector)
+}
+
+/// A connector failing a connection that takes longer than `timeout` to set up.
+#[derive(Debug, Clone)]
+struct TimedConnector<C> {
+    inner: C,
+    timeout: Duration,
+}
+
+impl<C> TimedConnector<C> {
+    /// Returns `inner` failing after [`CONNECT_TIMEOUT`].
+    fn new(inner: C) -> Self {
+        Self {
+            inner,
+            timeout: CONNECT_TIMEOUT,
+        }
+    }
+}
+
+impl<C> Service<Uri> for TimedConnector<C>
+where
+    C: Service<Uri>,
+    C::Response: Send + 'static,
+    C::Error: Into<Box<dyn Error + Send + Sync>>,
+    C::Future: Send + 'static,
+{
+    type Response = C::Response;
+    type Error = Box<dyn Error + Send + Sync>;
+    type Future = Pin<Box<dyn Future<Output = Result<C::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let connecting = self.inner.call(uri).timeout(self.timeout);
+        Box::pin(async move {
+            match connecting.await {
+                Ok(connected) => connected.map_err(Into::into),
+                Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut).into()),
+            }
+        })
     }
 }
 
@@ -636,29 +739,91 @@ async fn write_bytes_response(
     Ok(())
 }
 
-async fn forward_reqwest_response(
-    response: reqwest::Response,
+/// Writes the origin's `response` to `send`, and forwards `upgrade` over the connection on a 101.
+///
+/// Otherwise finishes `send` after the body, or resets it if the body fails.
+async fn forward_response(
+    mut response: Response<Incoming>,
+    upgrade: Option<(HeaderValue, Prebuffered<RecvStream>)>,
     send: &mut SendStream,
-    req_metrics: Arc<TargetMetrics>,
-) -> Result<usize> {
-    let mut send = TrackedWrite::new(send, |d| {
+    body_timeout: Option<Duration>,
+    req_metrics: &TargetMetrics,
+) -> Result<()> {
+    let on_upgrade = hyper::upgrade::on(&mut response);
+    let (parts, mut body) = response.into_parts();
+    let reason = parts
+        .extensions
+        .get::<ReasonPhrase>()
+        .map(|reason| String::from_utf8_lossy(reason.as_bytes()).into_owned());
+    let mut head = HttpResponse {
+        status: parts.status,
+        reason,
+        headers: parts.headers,
+    };
+    // hyper decodes only `chunked`, and frames by it over `Content-Length` (RFC 9112 Section 6.3).
+    if head.headers.contains_key(header::TRANSFER_ENCODING) {
+        let is_chunked = head
+            .headers
+            .get_all(header::TRANSFER_ENCODING)
+            .iter()
+            .all(|coding| coding.as_bytes().eq_ignore_ascii_case(b"chunked"));
+        if !is_chunked {
+            let response =
+                HttpResponse::with_reason(StatusCode::BAD_GATEWAY, "Bad Transfer-Encoding");
+            respond_and_finish(send, response).await?;
+            return Err(anyerr!("Origin sent a transfer coding other than chunked"));
+        }
+        head.headers.remove(header::CONTENT_LENGTH);
+    }
+    filter_hop_by_hop_headers(&mut head.headers);
+    debug!(?head, "received response from origin");
+    let mut tracked = TrackedWrite::new(&mut *send, |d| {
         req_metrics.bytes_from_origin.inc_by(d);
     });
-    write_response(&response, &mut send).await?;
-    let send = send.into_inner();
-    let mut body = response.bytes_stream();
+    if let Some((protocol, recv)) =
+        upgrade.filter(|_| head.status == StatusCode::SWITCHING_PROTOCOLS)
+    {
+        head.headers
+            .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        head.headers.insert(header::UPGRADE, protocol);
+        head.write(&mut tracked, true).await?;
+        let upgraded = on_upgrade.await.std_context("Origin upgrade failed")?;
+        let (mut origin_recv, mut origin_send) = tokio::io::split(TokioIo::new(upgraded));
+        let mut recv = TrackedRead::new(recv, |d| {
+            req_metrics.bytes_to_origin.inc_by(d);
+        });
+        let (to_origin, from_origin) =
+            forward_bidi(&mut recv, &mut tracked, &mut origin_recv, &mut origin_send).await?;
+        debug!(to_origin, from_origin, "upgrade connection finished");
+        return Ok(());
+    }
+    head.write(&mut tracked, true).await?;
     let result = async {
         let mut total = 0;
-        while let Some(bytes) = body.next().await {
-            let bytes = bytes.anyerr()?;
-            total += bytes.len();
-            req_metrics.bytes_from_origin.inc_by(bytes.len() as u64);
-            send.write_chunk(bytes).await.anyerr()?;
+        loop {
+            let frame = match body_timeout {
+                Some(timeout) => body
+                    .frame()
+                    .timeout(timeout)
+                    .await
+                    .std_context("Timed out reading the origin's response body")?,
+                None => body.frame().await,
+            };
+            let Some(frame) = frame else {
+                break;
+            };
+            if let Ok(bytes) = frame.anyerr()?.into_data() {
+                total += bytes.len();
+                req_metrics.bytes_from_origin.inc_by(bytes.len() as u64);
+                send.write_chunk(bytes).await.anyerr()?;
+            }
         }
         Ok(total)
     }
     .await;
-    finish_or_reset(send, result)
+    let total = finish_or_reset(send, result)?;
+    debug!(response_body_len = total, "finish");
+    Ok(())
 }
 
 async fn error_response_and_finish(mut send: SendStream) -> Result<(), n0_error::AnyError> {
@@ -708,29 +873,6 @@ fn content_length(headers: &mut HeaderMap<HeaderValue>) -> Result<Option<u64>> {
     );
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
     Ok(Some(length))
-}
-
-async fn write_response(
-    res: &reqwest::Response,
-    send: &mut (impl AsyncWrite + Unpin),
-) -> Result<()> {
-    let status_line = format!(
-        "{:?} {} {}\r\n",
-        res.version(),
-        res.status().as_u16(),
-        // TODO: get reason phrase as returned from upstream.
-        res.status().canonical_reason().unwrap_or_default()
-    );
-    send.write_all(status_line.as_bytes()).await.anyerr()?;
-
-    for (name, value) in res.headers().iter() {
-        send.write_all(name.as_str().as_bytes()).await.anyerr()?;
-        send.write_all(b": ").await.anyerr()?;
-        send.write_all(value.as_bytes()).await.anyerr()?;
-        send.write_all(b"\r\n").await.anyerr()?;
-    }
-    send.write_all(b"\r\n").await.anyerr()?;
-    Ok(())
 }
 
 /// Removes the hop-by-hop headers and those `Connection` lists, per RFC 9110 Section 7.6.1.
@@ -788,23 +930,28 @@ fn rewrite_redirect(
     }
 }
 
-/// Converts an absolute-form request target to origin-form (path and optional query only).
-/// Per RFC 9110, requests to an origin server use origin-form.
-fn absolute_target_to_origin_form(target: &Uri) -> Result<Uri> {
-    let path_and_query = target.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
-    Uri::from_str(path_and_query).std_context("invalid path_and_query")
-}
-
-// Converts a [`Prebuffered`] recv stream into a stream of [`Bytes`].
+// Converts a [`Prebuffered`] recv stream into a stream of [`Bytes`], failing a read stalled for `stall_timeout`.
 fn recv_to_stream(
     recv: Prebuffered<RecvStream>,
+    stall_timeout: Option<Duration>,
 ) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
     let (init, recv) = recv.into_parts();
-    stream::unfold((Some(init), recv), async |(mut init, mut recv)| {
+    let state = (Some(init), recv, stall_timeout);
+    stream::unfold(state, async |(mut init, mut recv, stall_timeout)| {
         let item: io::Result<Bytes> = if let Some(init) = init.take() {
             Ok(init)
         } else {
-            match recv.read_chunk(8192).await {
+            let chunk = match stall_timeout {
+                Some(timeout) => match recv.read_chunk(8192).timeout(timeout).await {
+                    Ok(chunk) => chunk,
+                    Err(_) => {
+                        let stalled = Err(io::ErrorKind::TimedOut.into());
+                        return Some((stalled, (None, recv, stall_timeout)));
+                    }
+                },
+                None => recv.read_chunk(8192).await,
+            };
+            match chunk {
                 Err(err) => Err(err.into()),
                 Ok(None) => {
                     return None;
@@ -812,6 +959,6 @@ fn recv_to_stream(
                 Ok(Some(chunk)) => Ok(chunk),
             }
         };
-        Some((item, (None, recv)))
+        Some((item, (None, recv, stall_timeout)))
     })
 }

@@ -28,7 +28,8 @@
 //! # Features
 //!
 //! - `downstream` (default): [`DownstreamProxy`].
-//! - `upstream` (default): [`UpstreamProxy`], with `reqwest` for origin requests.
+//! - `upstream` (default): [`UpstreamProxy`], with `hyper`'s client for origin requests.
+//! - `origin-tls`: [`OriginTls`], for TLS to origins. Implies `upstream`.
 // The first definition wins, so a link falls back to the feature list with its feature off.
 //!
 #![cfg_attr(
@@ -39,8 +40,10 @@
     feature = "upstream",
     doc = "[`UpstreamProxy`]: upstream::UpstreamProxy"
 )]
+#![cfg_attr(feature = "origin-tls", doc = "[`OriginTls`]: upstream::OriginTls")]
 //! [`DownstreamProxy`]: #features
 //! [`UpstreamProxy`]: #features
+//! [`OriginTls`]: #features
 
 /// Downstream proxying from TCP clients to iroh endpoints.
 #[cfg(feature = "downstream")]

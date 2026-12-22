@@ -11,6 +11,9 @@ keywords = ["iroh", "proxy", "http", "quic", "p2p"]
 categories = ["network-programming"]
 rust-version = "1.91"
 
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
 bytes = "1.11.0"
 derive_more = { version = "2.1.1", features = ["display"] }
@@ -19,6 +22,7 @@ http = "1.4.0"
 http-body-util = "0.1.3"
 httparse = "1.10.1"
 hyper = { version = "1.8.1", features = ["full"], optional = true }
+hyper-rustls = { version = "0.27.7", default-features = false, features = ["http1", "tls12"], optional = true }
 hyper-util = { version = "0.1.19", features = ["full"], optional = true }
 iroh = "1"
 iroh-metrics = "1"
@@ -26,9 +30,11 @@ iroh-util = { version = "0.6.0", optional = true }
 n0-error = "1"
 n0-future = "0.3.2"
 pin-project = "1.1.10"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"], optional = true }
+rustls = { version = "0.23.36", default-features = false, features = ["std", "tls12"], optional = true }
+rustls-platform-verifier = { version = "0.6.2", optional = true }
 tokio = { version = "1.48.0", features = ["full"] }
 tokio-util = { version = "0.7.16", features = ["time"] }
+tower-service = { version = "0.3.3", optional = true }
 tracing = "0.1.41"
 
 [features]
@@ -36,7 +42,14 @@ default = ["downstream", "upstream"]
 ## Forwarding from local clients over iroh, with `DownstreamProxy`.
 downstream = ["dep:hyper", "dep:hyper-util", "dep:iroh-util"]
 ## Forwarding from iroh to origin servers, with `UpstreamProxy`.
-upstream = ["dep:reqwest"]
+upstream = ["dep:hyper", "dep:hyper-util", "dep:tower-service"]
+## TLS to origins, with `OriginTls`.
+origin-tls = [
+    "upstream",
+    "dep:hyper-rustls",
+    "dep:rustls",
+    "dep:rustls-platform-verifier",
+]
 
 [[example]]
 name = "cli"
@@ -46,5 +59,8 @@ required-features = ["downstream", "upstream"]
 clap = { version = "4.5.54", features = ["derive"] }
 fastwebsockets = { version = "0.10", features = ["upgrade"] }
 n0-tracing-test = "0.3.0"
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tokio-stream = "0.1.18"
 tracing-subscriber = "0.3.22"
