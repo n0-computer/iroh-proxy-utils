@@ -74,9 +74,9 @@ impl<R: AsyncRead + Unpin> Prebuffered<R> {
         self.buf.len() == self.max_len
     }
 
-    /// Discards `n` bytes from the front of the buffer.
+    /// Discards up to `n` bytes from the front of the buffer.
     pub(crate) fn discard(&mut self, n: usize) {
-        let _ = self.buf.split_to(n);
+        let _ = self.buf.split_to(n.min(self.buf.len()));
     }
 
     /// Buffers more data from the inner reader.
@@ -153,7 +153,7 @@ mod tests {
     async fn discard_beyond_len_is_ok() {
         let mut p = Prebuffered::unlimited(cursor(b"abc"));
         p.buffer_more().await.unwrap();
-        p.discard(p.len());
+        p.discard(p.len() + 1);
         assert_eq!(p.buffer(), b"");
         let err = p.buffer_more().await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
