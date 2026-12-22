@@ -1,15 +1,18 @@
 use std::{
+    error::Error,
     io,
+    pin::Pin,
     str::FromStr,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header, uri::Scheme};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header, uri::Scheme};
 use http_body_util::{BodyExt, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
     Request, Response,
@@ -35,6 +38,7 @@ use n0_future::{
 };
 use tokio::{net::TcpStream, sync::oneshot};
 use tokio_util::{future::FutureExt, sync::CancellationToken, task::TaskTracker};
+use tower_service::Service;
 use tracing::{Instrument, debug, error_span, instrument, warn};
 
 use crate::{
@@ -60,8 +64,14 @@ pub use tls::OriginTls;
 
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Time allowed to open a TCP connection to an origin.
+/// Time allowed to open a connection to an origin, DNS and TLS included.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Time an idle pooled connection to an origin stays open.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Most idle pooled connections kept per origin.
+const POOL_MAX_IDLE_PER_HOST: usize = 8;
 
 /// Time allowed for a request head.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -116,7 +126,8 @@ type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
 ///
 /// An origin has 60 s for the response head and no limit between body chunks,
 /// so server-sent events stay open. See [`Self::with_response_head_timeout`]
-/// and [`Self::with_response_body_timeout`].
+/// and [`Self::with_response_body_timeout`]. Uploads have no limit unless
+/// [`Self::with_request_body_timeout`] sets one.
 ///
 /// # Resolution
 ///
@@ -190,11 +201,12 @@ impl UpstreamProxy {
             shutdown: CancellationToken::new(),
             tasks: TaskTracker::new(),
             http_client: OriginClient {
-                plain: pooled_client(tcp_connector()),
+                plain: pooled_client(TimedConnector::new(tcp_connector())),
                 #[cfg(feature = "origin-tls")]
                 tls: None,
                 head_timeout: Some(RESPONSE_HEAD_TIMEOUT),
                 body_timeout: None,
+                request_body_timeout: None,
             },
             metrics: Default::default(),
             forwarded_headers: Default::default(),
@@ -216,6 +228,16 @@ impl UpstreamProxy {
     /// `proxy_read_timeout` does.
     pub fn with_response_body_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.http_client.body_timeout = timeout;
+        self
+    }
+
+    /// Sets how long a request body may stall between chunks, unlimited by default.
+    ///
+    /// The upload is cut off when the limit passes, and answered with 408
+    /// Request Timeout if no response has begun, as nginx's
+    /// `client_body_timeout` does.
+    pub fn with_request_body_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.http_client.request_body_timeout = timeout;
         self
     }
 
@@ -354,12 +376,24 @@ impl UpstreamProxy {
             .await;
         }
 
-        let requested = req.kind.authority()?;
         let scheme = match &req.kind {
             HttpProxyRequestKind::Absolute { target, .. } => target.scheme().cloned(),
             HttpProxyRequestKind::Tunnel { .. } => None,
         }
         .unwrap_or(Scheme::HTTP);
+        if scheme != Scheme::HTTP && scheme != Scheme::HTTPS {
+            debug!(%scheme, "unsupported scheme");
+            let response = HttpResponse::new(StatusCode::BAD_REQUEST);
+            let error = ProxyErrorType::HttpRequestError;
+            return respond_and_finish(
+                &mut downstream_send,
+                response,
+                error,
+                is_proxy_status_enabled,
+            )
+            .await;
+        }
+        let requested = req.kind.authority()?;
         // A proxy replaces `Host` with the target's authority (RFC 9112 Section 3.2.2).
         let host = HeaderValue::try_from(requested.to_uri_authority(&scheme)).anyerr()?;
         req.headers.insert(header::HOST, host);
@@ -389,7 +423,26 @@ impl UpstreamProxy {
 
         let origin = match resolved {
             Resolution::Respond(response) => {
-                write_bytes_response(response, &mut downstream_send).await?;
+                let method = match &req.kind {
+                    HttpProxyRequestKind::Tunnel { .. } => Method::CONNECT,
+                    HttpProxyRequestKind::Absolute { method, .. } => method.clone(),
+                };
+                let status = response.status();
+                // No protocol switch or tunnel follows a direct response.
+                if status.is_informational() || (method == Method::CONNECT && status.is_success()) {
+                    let response = HttpResponse::new(StatusCode::INTERNAL_SERVER_ERROR);
+                    let error = ProxyErrorType::ProxyConfigurationError;
+                    respond_and_finish(
+                        &mut downstream_send,
+                        response,
+                        error,
+                        is_proxy_status_enabled,
+                    )
+                    .await?;
+                    metrics.requests_failed.inc();
+                    bail_any!("Resolver answered {method} with {status} without a handoff");
+                }
+                write_bytes_response(&method, response, &mut downstream_send).await?;
                 downstream_send.finish().anyerr()?;
                 metrics.requests_completed.inc();
                 return Ok(());
@@ -401,7 +454,7 @@ impl UpstreamProxy {
             }
         };
         // Per-target metrics are keyed by the resolved origin. A pass-through
-        // resolver such as `AcceptAll` still lets remotes grow the map.
+        // resolver such as `AcceptAll` lets remotes fill the map to its limit.
         let req_metrics = metrics.get_or_insert(origin.authority().clone());
         req_metrics.requests_accepted.inc();
         req_metrics.bytes_to_origin.inc_by(request_len as u64);
@@ -475,7 +528,11 @@ impl UpstreamProxy {
                     .await?;
                     metrics.requests_failed.inc();
                     req_metrics.requests_failed.inc();
-                    return Err(anyerr!("{reason} for {target}"));
+                    return Err(anyerr!(
+                        "{reason} for {}://{}",
+                        origin.scheme(),
+                        origin.authority()
+                    ));
                 }
                 let protocol = req
                     .headers
@@ -501,6 +558,7 @@ impl UpstreamProxy {
                 }
                 // The origin's response is due once hyper drops the request body.
                 let (sent, is_sent) = oneshot::channel::<()>();
+                let is_stalled = Arc::new(AtomicBool::new(false));
                 // An upgrade keeps the downstream stream for after the 101, so
                 // its request has no body.
                 let (body, upgrade) = match protocol {
@@ -512,9 +570,15 @@ impl UpstreamProxy {
                     }
                     None => {
                         let req_metrics = req_metrics.clone();
-                        let body = recv_to_stream(downstream_recv).map(move |res| {
+                        let is_stalled = is_stalled.clone();
+                        let timeout = http_client.request_body_timeout;
+                        let body = recv_to_stream(downstream_recv, timeout).map(move |res| {
                             let _sent = &sent;
-                            let bytes = res?;
+                            let bytes = res.inspect_err(|err| {
+                                if err.kind() == io::ErrorKind::TimedOut {
+                                    is_stalled.store(true, Ordering::Relaxed);
+                                }
+                            })?;
                             req_metrics.bytes_to_origin.inc_by(bytes.len() as u64);
                             Ok(Frame::data(bytes))
                         });
@@ -552,6 +616,20 @@ impl UpstreamProxy {
                 };
                 let mut response = match response {
                     Ok(response) => response,
+                    Err(err) if is_stalled.load(Ordering::Relaxed) => {
+                        let response = HttpResponse::new(StatusCode::REQUEST_TIMEOUT);
+                        let error = ProxyErrorType::HttpRequestError;
+                        respond_and_finish(
+                            &mut downstream_send,
+                            response,
+                            error,
+                            is_proxy_status_enabled,
+                        )
+                        .await?;
+                        metrics.requests_failed.inc();
+                        req_metrics.requests_failed.inc();
+                        return Err(err).std_context("Request body stalled");
+                    }
                     Err(err) => {
                         let error = ProxyErrorType::from_client_error(&err);
                         error_response_and_finish(downstream_send, error, is_proxy_status_enabled)
@@ -596,11 +674,12 @@ impl UpstreamProxy {
 /// The pooled clients for origins, with the time an origin may stay silent while a response is due.
 #[derive(Debug, Clone)]
 struct OriginClient {
-    plain: Client<HttpConnector, RequestBody>,
+    plain: Client<TimedConnector<HttpConnector>, RequestBody>,
     #[cfg(feature = "origin-tls")]
     tls: Option<tls::TlsClients>,
     head_timeout: Option<Duration>,
     body_timeout: Option<Duration>,
+    request_body_timeout: Option<Duration>,
 }
 
 impl OriginClient {
@@ -628,19 +707,65 @@ impl OriginClient {
 /// Returns a connector for TCP connections to origins.
 fn tcp_connector() -> HttpConnector {
     let mut connector = HttpConnector::new();
+    // This splits the time among a name's addresses, without DNS.
     connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
     connector.set_nodelay(true);
     connector
 }
 
 /// Returns a pooled client for origins, connecting with `connector`.
-fn pooled_client<C>(connector: C) -> Client<C, RequestBody>
+fn pooled_client<C>(connector: TimedConnector<C>) -> Client<TimedConnector<C>, RequestBody>
 where
-    C: Connect + Clone,
+    TimedConnector<C>: Connect + Clone,
 {
     Client::builder(TokioExecutor::new())
         .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
         .build(connector)
+}
+
+/// A connector failing a connection that takes longer than `timeout` to set up.
+#[derive(Debug, Clone)]
+struct TimedConnector<C> {
+    inner: C,
+    timeout: Duration,
+}
+
+impl<C> TimedConnector<C> {
+    /// Returns `inner` failing after [`CONNECT_TIMEOUT`].
+    fn new(inner: C) -> Self {
+        Self {
+            inner,
+            timeout: CONNECT_TIMEOUT,
+        }
+    }
+}
+
+impl<C> Service<Uri> for TimedConnector<C>
+where
+    C: Service<Uri>,
+    C::Response: Send + 'static,
+    C::Error: Into<Box<dyn Error + Send + Sync>>,
+    C::Future: Send + 'static,
+{
+    type Response = C::Response;
+    type Error = Box<dyn Error + Send + Sync>;
+    type Future = Pin<Box<dyn Future<Output = Result<C::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let connecting = self.inner.call(uri).timeout(self.timeout);
+        Box::pin(async move {
+            match connecting.await {
+                Ok(connected) => connected.map_err(Into::into),
+                Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut).into()),
+            }
+        })
+    }
 }
 
 /// Opens a TCP connection to `authority`, failing after [`CONNECT_TIMEOUT`].
@@ -651,33 +776,42 @@ async fn connect_origin(authority: &Authority) -> io::Result<TcpStream> {
         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
 }
 
-/// Writes an in-memory HTTP response to the downstream stream.
+/// Writes an in-memory HTTP response to `method` to the downstream stream.
 ///
-/// Adds a `content-length` header when the response does not already carry one.
+/// Removes hop-by-hop headers and frames the response by its body.
 async fn write_bytes_response(
+    method: &Method,
     response: http::Response<bytes::Bytes>,
     send: &mut SendStream,
 ) -> Result<()> {
-    let (parts, body) = response.into_parts();
+    let (mut parts, body) = response.into_parts();
+    filter_hop_by_hop_headers(&mut parts.headers);
+    // These responses have no content (RFC 9110 Section 6.4.1).
+    let has_content = method != Method::HEAD
+        && parts.status != StatusCode::NO_CONTENT
+        && parts.status != StatusCode::NOT_MODIFIED;
+    match has_content {
+        true => parts
+            .headers
+            .insert(http::header::CONTENT_LENGTH, HeaderValue::from(body.len())),
+        false => parts.headers.remove(http::header::CONTENT_LENGTH),
+    };
     let mut head = format!(
         "HTTP/1.1 {} {}\r\n",
         parts.status.as_u16(),
         parts.status.canonical_reason().unwrap_or("")
     );
-    let mut has_content_length = false;
     for (name, value) in parts.headers.iter() {
-        has_content_length |= name == http::header::CONTENT_LENGTH;
         head.push_str(name.as_str());
         head.push_str(": ");
         head.push_str(value.to_str().unwrap_or_default());
         head.push_str("\r\n");
     }
-    if !has_content_length {
-        head.push_str(&format!("content-length: {}\r\n", body.len()));
-    }
     head.push_str("\r\n");
     send.write_all(head.as_bytes()).await.anyerr()?;
-    send.write_all(&body).await.anyerr()?;
+    if has_content {
+        send.write_all(&body).await.anyerr()?;
+    }
     Ok(())
 }
 
@@ -888,16 +1022,28 @@ fn rewrite_redirect(
     }
 }
 
-// Converts a [`Prebuffered`] recv stream into a stream of [`Bytes`].
+// Converts a [`Prebuffered`] recv stream into a stream of [`Bytes`], failing a read stalled for `stall_timeout`.
 fn recv_to_stream(
     recv: Prebuffered<RecvStream>,
+    stall_timeout: Option<Duration>,
 ) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
     let (init, recv) = recv.into_parts();
-    stream::unfold((Some(init), recv), async |(mut init, mut recv)| {
+    let state = (Some(init), recv, stall_timeout);
+    stream::unfold(state, async |(mut init, mut recv, stall_timeout)| {
         let item: io::Result<Bytes> = if let Some(init) = init.take() {
             Ok(init)
         } else {
-            match recv.read_chunk(8192).await {
+            let chunk = match stall_timeout {
+                Some(timeout) => match recv.read_chunk(8192).timeout(timeout).await {
+                    Ok(chunk) => chunk,
+                    Err(_) => {
+                        let stalled = Err(io::ErrorKind::TimedOut.into());
+                        return Some((stalled, (None, recv, stall_timeout)));
+                    }
+                },
+                None => recv.read_chunk(8192).await,
+            };
+            match chunk {
                 Err(err) => Err(err.into()),
                 Ok(None) => {
                     return None;
@@ -905,6 +1051,6 @@ fn recv_to_stream(
                 Ok(Some(chunk)) => Ok(chunk),
             }
         };
-        Some((item, (None, recv)))
+        Some((item, (None, recv, stall_timeout)))
     })
 }

@@ -8,7 +8,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use http::{Method, StatusCode, Version, header};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header, uri::Scheme};
 use http_body_util::{BodyExt, Empty, StreamBody, combinators::BoxBody};
 use hyper::{
     Request, Response,
@@ -308,7 +308,10 @@ impl DownstreamProxy {
     /// The request target is rewritten to absolute form for the destination's
     /// authority. `X-Forwarded-Host` is replaced by the original `Host`, or else
     /// the URI authority, unless turned off with [`Self::with_forwarded_host`].
-    /// The caller filters the client's other forwarded headers.
+    /// The caller filters the client's other forwarded headers. An `https`
+    /// request URI keeps its scheme, and any other becomes `http`. The
+    /// upstream's resolver must forward an `https` request to an origin with
+    /// `Origin::with_tls`, or it gets 502 Bad Gateway.
     /// No `X-Forwarded-For` or `Via` is added. A request upgrading its
     /// connection, such as a WebSocket handshake or an HTTP/2 extended
     /// CONNECT, is joined with the upstream once the upgrade is accepted. The
@@ -340,8 +343,12 @@ impl DownstreamProxy {
         if flags.is_connect && !flags.is_h2_extended_connect {
             return Err(Deny::bad_request(anyerr!("CONNECT requests are not supported")).into());
         }
+        let scheme = match request.uri.scheme() == Some(&Scheme::HTTPS) {
+            true => Scheme::HTTPS,
+            false => Scheme::HTTP,
+        };
         request
-            .set_absolute_http_authority(destination.authority.clone())
+            .set_absolute_authority(scheme, destination.authority.clone())
             .map_err(|err| {
                 let error_type = ProxyErrorType::HttpRequestError;
                 ProxyError::with_cause(StatusCode::BAD_REQUEST, error_type, err)
@@ -519,7 +526,7 @@ impl DownstreamProxy {
 }
 
 /// Splits `request` into the parts sent upstream, with HTTP/2 extended CONNECT as an upgrade.
-fn split_request<B>(
+fn split_request<B: Body>(
     mut request: Request<B>,
 ) -> (
     HttpRequest,
@@ -532,7 +539,10 @@ fn split_request<B>(
     let is_connect = request.method() == Method::CONNECT;
     let is_h2_extended_connect = convert_h2_extended_connect_to_upgrade(&mut request);
     let upgrade = (is_connect || is_upgrade).then(|| hyper::upgrade::on(&mut request));
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
+    if upgrade.is_none() {
+        mark_body_framing(&mut parts.headers, &body);
+    }
     let flags = RequestFlags {
         original_version,
         is_connect,
@@ -540,6 +550,30 @@ fn split_request<B>(
         is_upgrade,
     };
     (HttpRequest::from_parts(parts), body, upgrade, flags)
+}
+
+/// Adds the framing of `body` to `headers` if they have none.
+fn mark_body_framing(headers: &mut HeaderMap, body: &impl Body) {
+    // The upstream frames a body by these headers, and a GET without them loses its body.
+    if headers.contains_key(header::CONTENT_LENGTH)
+        || headers.contains_key(header::TRANSFER_ENCODING)
+    {
+        return;
+    }
+    match body.size_hint().exact() {
+        Some(0) => {}
+        Some(len) => {
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+        }
+        None if body.is_end_stream() => {}
+        // The upstream reads a chunked body to the end of the stream.
+        None => {
+            headers.insert(
+                header::TRANSFER_ENCODING,
+                HeaderValue::from_static("chunked"),
+            );
+        }
+    }
 }
 
 fn convert_h2_extended_connect_to_upgrade<B>(request: &mut Request<B>) -> bool {
@@ -910,4 +944,57 @@ where
         }
         .instrument(tracing::Span::current()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+
+    use bytes::Bytes;
+    use http::{Method, Request, header};
+    use http_body_util::{BodyExt, Empty, Full, StreamBody, combinators::BoxBody};
+    use hyper::body::Frame;
+
+    use super::split_request;
+
+    fn streaming_body() -> BoxBody<Bytes, Infallible> {
+        let frame = Ok(Frame::data(Bytes::from_static(b"hello")));
+        StreamBody::new(n0_future::stream::iter([frame])).boxed()
+    }
+
+    #[test]
+    fn test_split_request_marks_unframed_bodies() {
+        let full = || Full::new(Bytes::from_static(b"hello")).boxed();
+        for (method, extra, body, length, coding) in [
+            (Method::GET, None, full(), Some("5"), None),
+            (Method::GET, None, streaming_body(), None, Some("chunked")),
+            (Method::POST, None, streaming_body(), None, Some("chunked")),
+            (Method::GET, None, Empty::new().boxed(), None, None),
+            (
+                Method::POST,
+                Some((header::CONTENT_LENGTH, "4")),
+                full(),
+                Some("4"),
+                None,
+            ),
+            (
+                Method::GET,
+                Some((header::UPGRADE, "websocket")),
+                streaming_body(),
+                None,
+                None,
+            ),
+            (Method::CONNECT, None, streaming_body(), None, None),
+        ] {
+            let mut request = Request::builder().method(method.clone()).uri("/path");
+            if let Some((name, value)) = extra {
+                request = request.header(name, value);
+            }
+            let request = request.body(body).unwrap();
+            let (request, ..) = split_request(request);
+            let header = |name| request.headers.get(name).and_then(|v| v.to_str().ok());
+            assert_eq!(header(header::CONTENT_LENGTH), length, "{method}");
+            assert_eq!(header(header::TRANSFER_ENCODING), coding, "{method}");
+        }
+    }
 }
