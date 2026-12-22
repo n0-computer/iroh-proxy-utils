@@ -301,7 +301,7 @@ impl HttpRequest {
                     return Err(anyerr!("Missing absolute-form request target"));
                 }
                 HttpProxyRequestKind::Absolute {
-                    target: self.uri.clone(),
+                    target: self.uri,
                     method: self.method,
                 }
             }

@@ -299,7 +299,7 @@ impl DownstreamProxy {
                 let (tcp_recv, tcp_send) = stream.split();
                 let mut conn = self.create_tunnel(destination).await?;
                 debug!(endpoint_id=%conn.conn.remote_id().fmt_short(), "tunnel established");
-                let metrics = self.metrics.clone();
+                let metrics = &self.metrics;
                 let mut tcp_recv =
                     TrackedRead::new(tcp_recv, inc_by_delta!(metrics, bytes_to_upstream));
                 let mut tcp_send =
@@ -540,7 +540,7 @@ impl DownstreamProxy {
             is_h2_extended_connect,
             is_upgrade,
         } = flags;
-        let metrics = self.metrics.clone();
+        let metrics = &self.metrics;
 
         // We always forward as HTTP/1.1.
         request.version = Version::HTTP_11;
