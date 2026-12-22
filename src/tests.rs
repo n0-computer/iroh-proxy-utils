@@ -7,7 +7,7 @@ use std::{
 };
 
 use http::{StatusCode, Uri, uri::Scheme};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Empty};
 use hyper_util::rt::TokioExecutor;
 use iroh::{
     Endpoint, EndpointId,
@@ -3892,9 +3892,7 @@ async fn test_unasked_protocol_switch_gets_502() -> Result {
         Authority::from_authority_str(&origin_addr.to_string())?,
     );
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
-    let request = http::Request::get("/")
-        .body(http_body_util::Empty::<bytes::Bytes>::new())
-        .anyerr()?;
+    let request = http::Request::get("/").body(Empty::new()).anyerr()?;
     let refused = proxy.send_request(&destination, request).await;
     assert_eq!(
         refused.err().and_then(|err| err.response_status()),
@@ -3919,9 +3917,7 @@ async fn test_cut_off_response_body_is_an_error() -> Result {
         Authority::from_authority_str(&origin_addr.to_string())?,
     );
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
-    let request = http::Request::get("/")
-        .body(http_body_util::Empty::<bytes::Bytes>::new())
-        .anyerr()?;
+    let request = http::Request::get("/").body(Empty::new()).anyerr()?;
     let response = proxy.send_request(&destination, request).await.anyerr()?;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(response.into_body().collect().await.is_err());
@@ -4102,9 +4098,7 @@ async fn test_send_request_keeps_an_https_scheme() -> Result {
     ] {
         let authority = Authority::new("site.example".to_owned(), port)?;
         let destination = EndpointAuthority::new(upstream_id, authority);
-        let request = http::Request::get(uri)
-            .body(http_body_util::Empty::<bytes::Bytes>::new())
-            .anyerr()?;
+        let request = http::Request::get(uri).body(Empty::new()).anyerr()?;
         let response = proxy.send_request(&destination, request).await.anyerr()?;
         let body = response.into_body().collect().await.anyerr()?.to_bytes();
         assert_eq!(&body[..], target.as_bytes(), "{uri}");
@@ -4126,9 +4120,7 @@ async fn test_redirects_are_passed_on() -> Result {
         Authority::from_authority_str(&origin_addr.to_string())?,
     );
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
-    let request = http::Request::get("/moved")
-        .body(http_body_util::Empty::<bytes::Bytes>::new())
-        .anyerr()?;
+    let request = http::Request::get("/moved").body(Empty::new()).anyerr()?;
     let response = proxy.send_request(&destination, request).await.anyerr()?;
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(response.headers()[http::header::LOCATION], "/landed");
@@ -4161,9 +4153,7 @@ async fn test_remapped_requests_get_the_origin_host() -> Result {
         let target = origin.authority().clone();
         let (router, upstream_id, metrics) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
         let destination = EndpointAuthority::new(upstream_id, site.clone());
-        let request = http::Request::get("/")
-            .body(http_body_util::Empty::<bytes::Bytes>::new())
-            .anyerr()?;
+        let request = http::Request::get("/").body(Empty::new()).anyerr()?;
         let response = proxy.send_request(&destination, request).await.anyerr()?;
         let body = response.into_body().collect().await.anyerr()?.to_bytes();
         assert_eq!(&body[..], expected.as_bytes());
@@ -4210,9 +4200,7 @@ async fn test_origin_at_an_address_receives_the_requested_host() -> Result {
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let site = Authority::new("site.example".to_owned(), 80)?;
     let destination = EndpointAuthority::new(upstream_id, site);
-    let request = http::Request::get("/")
-        .body(http_body_util::Empty::<bytes::Bytes>::new())
-        .anyerr()?;
+    let request = http::Request::get("/").body(Empty::new()).anyerr()?;
     let response = proxy.send_request(&destination, request).await.anyerr()?;
     let body = response.into_body().collect().await.anyerr()?.to_bytes();
     assert_eq!(&body[..], b"site.example");
@@ -4234,9 +4222,7 @@ async fn test_redirects_to_the_origin_are_mapped_back() -> Result {
     let site = Authority::new("site.example".to_owned(), 80)?;
     let destination = EndpointAuthority::new(upstream_id, site);
     for path in ["/moved", "/moved/https"] {
-        let request = http::Request::get(path)
-            .body(http_body_util::Empty::<bytes::Bytes>::new())
-            .anyerr()?;
+        let request = http::Request::get(path).body(Empty::new()).anyerr()?;
         let response = proxy.send_request(&destination, request).await.anyerr()?;
         assert_eq!(
             response.headers()[http::header::LOCATION],
@@ -4262,9 +4248,7 @@ async fn test_redirects_to_the_origin_map_to_the_public_url() -> Result {
     let site = Authority::new("site.example".to_owned(), 80)?;
     let destination = EndpointAuthority::new(upstream_id, site);
     for path in ["/moved", "/moved/https"] {
-        let request = http::Request::get(path)
-            .body(http_body_util::Empty::<bytes::Bytes>::new())
-            .anyerr()?;
+        let request = http::Request::get(path).body(Empty::new()).anyerr()?;
         let response = proxy.send_request(&destination, request).await.anyerr()?;
         assert_eq!(
             response.headers()[http::header::LOCATION],
@@ -4391,9 +4375,7 @@ async fn test_rejections_answer_with_their_status() -> Result {
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let site = Authority::new("site.example".to_owned(), 80)?;
     let destination = EndpointAuthority::new(upstream_id, site);
-    let request = http::Request::get("/")
-        .body(http_body_util::Empty::<bytes::Bytes>::new())
-        .anyerr()?;
+    let request = http::Request::get("/").body(Empty::new()).anyerr()?;
     let response = proxy.send_request(&destination, request).await.anyerr()?;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     router.shutdown().await.anyerr()?;
@@ -4799,9 +4781,7 @@ mod tls {
             ),
             ("/tls", StatusCode::BAD_GATEWAY, b""),
         ] {
-            let request = http::Request::get(uri)
-                .body(http_body_util::Empty::<bytes::Bytes>::new())
-                .anyerr()?;
+            let request = http::Request::get(uri).body(Empty::new()).anyerr()?;
             let response = downstream
                 .send_request(&destination, request)
                 .await
