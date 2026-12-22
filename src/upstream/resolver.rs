@@ -55,9 +55,12 @@ impl From<Origin> for Resolution {
 /// use http::HeaderValue;
 /// use iroh_proxy_utils::{Authority, upstream::Origin};
 ///
-/// let authority = Authority::new("localhost".to_owned(), 3000);
+/// # fn main() -> n0_error::Result {
+/// let authority = Authority::new("localhost".to_owned(), 3000)?;
 /// let origin = Origin::new(authority).with_host(HeaderValue::from_static("site.example"));
-/// assert_eq!(origin.authority().port, 3000);
+/// assert_eq!(origin.authority().port(), 3000);
+/// # Ok(())
+/// # }
 /// ```
 ///
 /// A resolver filtering by address looks the name up itself and forwards to the
@@ -79,10 +82,13 @@ impl From<Origin> for Resolution {
 /// use http::uri::Scheme;
 /// use iroh_proxy_utils::{Authority, upstream::Origin};
 ///
-/// let public = Authority::new("site.example".to_owned(), 443);
-/// let origin = Origin::new(Authority::new("localhost".to_owned(), 3000))
+/// # fn main() -> n0_error::Result {
+/// let public = Authority::new("site.example".to_owned(), 443)?;
+/// let origin = Origin::new(Authority::new("localhost".to_owned(), 3000)?)
 ///     .with_public_url(Scheme::HTTPS, public)
 ///     .with_relative_redirects();
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Debug, Clone)]
 pub struct Origin {
@@ -263,8 +269,8 @@ impl Origin {
                 .eq_ignore_ascii_case(&public)
         });
         let names_origin = names_public
-            || (named.host.eq_ignore_ascii_case(&self.authority.host)
-                && named.port == self.authority.port);
+            || (named.host().eq_ignore_ascii_case(self.authority.host())
+                && named.port() == self.authority.port());
         if !names_origin {
             return None;
         }
@@ -297,7 +303,7 @@ impl From<Authority> for Origin {
 
 impl From<SocketAddr> for Origin {
     fn from(addr: SocketAddr) -> Self {
-        Self::new(Authority::new(addr.ip().to_string(), addr.port()))
+        Self::new(Authority::from(addr))
     }
 }
 

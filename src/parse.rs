@@ -1,4 +1,7 @@
-use std::{net::SocketAddr, str::FromStr};
+use std::{
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+    str::FromStr,
+};
 
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version,
@@ -42,13 +45,12 @@ const HOP_BY_HOP_HEADERS: [HeaderName; 9] = [
 ///
 /// Represents the authority component of a URI, containing the host (domain name
 /// or IP address) and port number. Used for routing proxy requests to origin servers.
+/// The host is a DNS name, an IPv4 literal or a bracketed IPv6 literal.
 #[derive(Debug, Clone, derive_more::Display, Ord, PartialOrd, Hash, Eq, PartialEq)]
 #[display("{host}:{port}")]
 pub struct Authority {
-    /// Hostname or IP literal, with brackets for IPv6.
-    pub host: String,
-    /// Port number.
-    pub port: u16,
+    host: String,
+    port: u16,
 }
 
 impl FromStr for Authority {
@@ -58,14 +60,56 @@ impl FromStr for Authority {
     }
 }
 
+impl From<SocketAddr> for Authority {
+    fn from(addr: SocketAddr) -> Self {
+        let host = match addr.ip() {
+            IpAddr::V4(ip) => ip.to_string(),
+            IpAddr::V6(ip) => format!("[{ip}]"),
+        };
+        Self {
+            host,
+            port: addr.port(),
+        }
+    }
+}
+
 impl Authority {
     /// Creates an authority from host and port components.
-    pub fn new(host: String, port: u16) -> Self {
-        let host = match host.contains(':') && !host.starts_with('[') {
-            true => format!("[{host}]"),
-            false => host,
+    ///
+    /// An IPv6 literal may come without brackets.
+    ///
+    /// # Errors
+    ///
+    /// If `host` is no DNS name, IPv4 literal or IPv6 literal.
+    pub fn new(host: String, port: u16) -> Result<Self> {
+        let bracketed = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'));
+        let host = match bracketed {
+            Some(ip) => {
+                ip.parse::<Ipv6Addr>().std_context("Invalid IPv6 literal")?;
+                host
+            }
+            None if host.contains(':') => {
+                let ip: Ipv6Addr = host.parse().std_context("Invalid host")?;
+                format!("[{ip}]")
+            }
+            None => {
+                ensure_any!(is_dns_name(&host), "Invalid host");
+                host
+            }
         };
-        Self { host, port }
+        Ok(Self { host, port })
+    }
+
+    /// Returns the host, with brackets for an IPv6 literal.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Returns the port.
+    pub fn port(&self) -> u16 {
+        self.port
     }
 
     /// Parses an authority-form request target (RFC 9112 Section 3.2.3).
@@ -79,12 +123,8 @@ impl Authority {
         ensure_any!(uri.scheme().is_none(), "Expected URI without scheme");
         ensure_any!(uri.path_and_query().is_none(), "Expected URI without path");
         let authority = uri.authority().context("Expected URI with authority")?;
-        let host = authority.host();
         let port = parse_port(authority)?.context("Expected URI with port")?;
-        Ok(Self {
-            host: host.to_string(),
-            port,
-        })
+        Self::new(authority.host().to_owned(), port)
     }
 
     /// Parses an absolute-form request target (RFC 9112 Section 3.2.2).
@@ -98,7 +138,6 @@ impl Authority {
     /// has an unsupported scheme without an explicit port.
     pub fn from_absolute_uri(uri: &Uri) -> Result<Self> {
         let authority = uri.authority().context("Expected URI with authority")?;
-        let host = authority.host();
         let port = match parse_port(authority)? {
             Some(port) => port,
             None => match uri.scheme() {
@@ -107,10 +146,7 @@ impl Authority {
                 _ => Err(anyerr!("Expected URI with port or http(s) scheme"))?,
             },
         };
-        Ok(Self {
-            host: host.to_string(),
-            port,
-        })
+        Self::new(authority.host().to_owned(), port)
     }
 
     /// Parses an authority-form string (`host:port`).
@@ -701,6 +737,19 @@ pub enum SrcAddr {
     #[cfg(unix)]
     #[display("Unix({_0:?})")]
     Unix(std::os::unix::net::SocketAddr),
+}
+
+/// Returns whether `host` is a DNS name or an IPv4 literal, with an optional final dot.
+fn is_dns_name(host: &str) -> bool {
+    let name = host.strip_suffix('.').unwrap_or(host);
+    let is_label = |label: &str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    name.len() <= 253 && name.split('.').all(is_label)
 }
 
 /// Returns `authority` without its userinfo.

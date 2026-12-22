@@ -208,17 +208,18 @@ mod tests {
     use crate::Authority;
 
     #[test]
-    fn test_targets_past_the_limit_count_as_overflow() {
+    fn test_targets_past_the_limit_count_as_overflow() -> n0_error::Result {
         let metrics = UpstreamMetrics::default();
         let target = |port| Authority::new("localhost".to_owned(), port);
         let limit = MAX_TARGETS as u16;
         for port in 0..limit {
-            metrics.get_or_insert(target(port));
+            metrics.get_or_insert(target(port)?);
         }
-        metrics.get_or_insert(target(limit));
-        metrics.get_or_insert(target(0));
-        assert!(metrics.get(&target(limit)).is_none());
-        assert!(metrics.get(&target(0)).is_some());
+        metrics.get_or_insert(target(limit)?);
+        metrics.get_or_insert(target(0)?);
+        assert!(metrics.get(&target(limit)?).is_none());
+        assert!(metrics.get(&target(0)?).is_some());
         assert_eq!(metrics.overflowed_requests(), 1);
+        Ok(())
     }
 }
