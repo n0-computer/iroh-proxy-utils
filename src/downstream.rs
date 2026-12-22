@@ -42,7 +42,7 @@ pub use crate::parse::SrcAddr;
 use crate::{
     ALPN, Authority, inc_by_delta,
     parse::{HttpRequest, HttpResponse, X_FORWARDED_HOST},
-    proxy_status::ProxyErrorType,
+    proxy_status::{PROXY_STATUS, ProxyErrorType},
     traits::Prebufferable,
     util::{
         HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedRead, TrackedWrite, finish_or_reset,
@@ -318,6 +318,8 @@ impl DownstreamProxy {
     ///
     /// The upstream's own refusals, such as 403 Forbidden from its resolver,
     /// arrive as responses with an RFC 9209 `Proxy-Status`.
+    /// [`HttpProxyOpts::proxy_status`] does not apply, and the caller keeps or
+    /// removes the header.
     ///
     /// # Errors
     ///
@@ -373,8 +375,13 @@ impl DownstreamProxy {
         };
 
         self.count_accepted(flags);
-        self.forward_request(destination, request, body, upgrade, flags)
-            .await
+        let mut response = self
+            .forward_request(destination, request, body, upgrade, flags)
+            .await?;
+        if !opts.is_proxy_status_enabled {
+            response.headers_mut().remove(PROXY_STATUS);
+        }
+        Ok(response)
     }
 
     /// Counts an accepted request in the metrics.
