@@ -294,9 +294,8 @@ impl HttpRequest {
                 Ok(HttpRequestKind::Tunnel)
             }
             _ => {
-                // Absolute-form requests are only supported for HTTP/1. In HTTP/2,
-                // absolute-form and origin-form requests are indistinguishable, so we
-                // always report origin-form.
+                // Only HTTP/1 has absolute-form requests. HTTP/2 cannot tell them
+                // from origin-form, so we always report origin-form.
                 if self.uri.scheme().is_some() && self.version < Version::HTTP_2 {
                     ensure_any!(
                         self.uri.authority().is_some(),
