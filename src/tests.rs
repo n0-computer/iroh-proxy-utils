@@ -507,10 +507,7 @@ async fn test_tcp_mode() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (echo_addr, _echo_task) = spawn_echo_server().await?;
 
-    let destination = EndpointAuthority::new(
-        upstream_id,
-        Authority::from_authority_str(&echo_addr.to_string())?,
-    );
+    let destination = EndpointAuthority::new(upstream_id, Authority::from(echo_addr));
     let mode = ProxyMode::Tcp(destination);
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
@@ -840,17 +837,11 @@ async fn test_http_reverse_dynamic() -> Result {
     let mut routes = HashMap::new();
     routes.insert(
         "proxy1".to_string(),
-        EndpointAuthority::new(
-            upstream1_id,
-            Authority::from_authority_str(&origin1_addr.to_string())?,
-        ),
+        EndpointAuthority::new(upstream1_id, Authority::from(origin1_addr)),
     );
     routes.insert(
         "proxy2".to_string(),
-        EndpointAuthority::new(
-            upstream2_id,
-            Authority::from_authority_str(&origin2_addr.to_string())?,
-        ),
+        EndpointAuthority::new(upstream2_id, Authority::from(origin2_addr)),
     );
 
     let mode = ProxyMode::Http(HttpProxyOpts::new(SubdomainRouter { routes }));
@@ -1003,10 +994,7 @@ async fn test_handler_chain_stops_at_a_denial() -> Result {
     let origin_addr = listener.local_addr()?;
     let _origin_task =
         AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_headers(listener)));
-    let destination = EndpointAuthority::new(
-        upstream_id,
-        Authority::from_authority_str(&origin_addr.to_string())?,
-    );
+    let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
     let handler = RequestHandlerChain::default()
         .push(TagAndMiss)
         .push(StaticReverseProxy(destination.clone()))
@@ -1264,7 +1252,7 @@ async fn test_refused_upgrades_forward_their_response() -> Result {
             linger,
         )
         .await?;
-        let origin = Origin::new(Authority::from_authority_str(&origin_addr.to_string())?);
+        let origin = Origin::new(Authority::from(origin_addr));
         let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
         let head = format!(
             "GET http://{site}/ws HTTP/1.1\r\nHost: {site}\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n"
@@ -1733,10 +1721,7 @@ async fn test_forward_request_to_reverse_only_proxy() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
 
-    let destination = EndpointAuthority::new(
-        upstream_id,
-        Authority::from_authority_str(&origin_addr.to_string())?,
-    );
+    let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
     // Only reverse mode configured (no forward)
     let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
     let (proxy_addr, _, proxy_task) = spawn_downstream_proxy(mode).await?;
@@ -1763,10 +1748,7 @@ async fn test_connect_to_reverse_only_proxy() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
 
-    let destination = EndpointAuthority::new(
-        upstream_id,
-        Authority::from_authority_str(&origin_addr.to_string())?,
-    );
+    let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
     // Only reverse mode configured
     let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
     let (proxy_addr, _, proxy_task) = spawn_downstream_proxy(mode).await?;
@@ -2021,10 +2003,7 @@ async fn test_upstream_raises_concurrent_streams() -> Result {
         .spawn();
     let (echo_addr, _echo_task) = spawn_echo_server().await?;
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
-    let destination = EndpointAuthority::new(
-        router.endpoint().id(),
-        Authority::from_authority_str(&echo_addr.to_string())?,
-    );
+    let destination = EndpointAuthority::new(router.endpoint().id(), Authority::from(echo_addr));
 
     let _first = proxy.create_tunnel(&destination).await?;
     proxy
@@ -2045,10 +2024,7 @@ async fn test_upstream_caps_total_streams() -> Result {
         .accept(ALPN, upstream)
         .spawn();
     let (echo_addr, _echo_task) = spawn_echo_server().await?;
-    let destination = EndpointAuthority::new(
-        router.endpoint().id(),
-        Authority::from_authority_str(&echo_addr.to_string())?,
-    );
+    let destination = EndpointAuthority::new(router.endpoint().id(), Authority::from(echo_addr));
     let first_proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let second_proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
 
@@ -2393,10 +2369,7 @@ async fn test_upstream_closes_idle_tunnels() -> Result {
         .accept(ALPN, upstream)
         .spawn();
     let (echo_addr, _echo_task) = spawn_echo_server().await?;
-    let destination = EndpointAuthority::new(
-        router.endpoint().id(),
-        Authority::from_authority_str(&echo_addr.to_string())?,
-    );
+    let destination = EndpointAuthority::new(router.endpoint().id(), Authority::from(echo_addr));
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
 
     let mut tunnel = proxy.create_tunnel(&destination).await?;
@@ -2503,10 +2476,7 @@ async fn test_listener_keeps_long_streams() -> Result {
 async fn test_listener_caps_connections() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (echo_addr, _echo_task) = spawn_echo_server().await?;
-    let destination = EndpointAuthority::new(
-        upstream_id,
-        Authority::from_authority_str(&echo_addr.to_string())?,
-    );
+    let destination = EndpointAuthority::new(upstream_id, Authority::from(echo_addr));
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default())
         .with_max_connections(Some(1));
     let listener = TcpListener::bind("localhost:0").await?;
@@ -2639,10 +2609,8 @@ async fn test_forward_and_reverse_combined() -> Result {
     let (forward_origin_addr, _forward_origin_task) = spawn_origin_server("forward").await?;
     let (reverse_origin_addr, _reverse_origin_task) = spawn_origin_server("reverse").await?;
 
-    let reverse_destination = EndpointAuthority::new(
-        upstream_id,
-        Authority::from_authority_str(&reverse_origin_addr.to_string())?,
-    );
+    let reverse_destination =
+        EndpointAuthority::new(upstream_id, Authority::from(reverse_origin_addr));
     let chains = [
         RequestHandlerChain::default()
             .push(StaticForwardProxy(upstream_id))
@@ -3578,10 +3546,7 @@ async fn test_uds_http2_reverse() -> Result<()> {
 async fn test_send_request() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
-    let destination = EndpointAuthority::new(
-        upstream_id,
-        Authority::from_authority_str(&origin_addr.to_string())?,
-    );
+    let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     for _ in 0..2 {
         let request = http::Request::post("/send/path")
@@ -3670,10 +3635,7 @@ async fn test_uploads_stream_beside_their_response() -> Result {
     let _origin_task =
         AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_stream(listener)));
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
-    let destination = EndpointAuthority::new(
-        upstream_id,
-        Authority::from_authority_str(&origin_addr.to_string())?,
-    );
+    let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
     let (tx, rx) = mpsc::channel(1);
     let response = proxy
         .send_request(&destination, channel_upload(rx)?)
@@ -3716,10 +3678,7 @@ async fn test_send_request_with_boxed_error_body() -> Result {
     type BoxError = Box<dyn std::error::Error + Send + Sync>;
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
-    let destination = EndpointAuthority::new(
-        upstream_id,
-        Authority::from_authority_str(&origin_addr.to_string())?,
-    );
+    let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let body = http_body_util::BodyExt::map_err(
         http_body_util::Full::new(bytes::Bytes::from_static(b"boxed")),
@@ -3822,7 +3781,7 @@ async fn test_upstream_sets_headers_a_remote_names_in_connection() -> Result {
     let _origin_task =
         AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_headers(listener)));
     let public = Authority::new("public.example".to_owned(), 443)?;
-    let origin = Origin::new(Authority::from_authority_str(&origin_addr.to_string())?)
+    let origin = Origin::new(Authority::from(origin_addr))
         .with_host(http::HeaderValue::from_static("public.example"))
         .with_public_url(Scheme::HTTPS, public)
         .with_header(
@@ -3881,10 +3840,7 @@ async fn test_unasked_protocol_switch_gets_502() -> Result {
         Duration::from_secs(1),
     )
     .await?;
-    let destination = EndpointAuthority::new(
-        upstream_id,
-        Authority::from_authority_str(&origin_addr.to_string())?,
-    );
+    let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let request = http::Request::get("/").body(Empty::new()).anyerr()?;
     let refused = proxy.send_request(&destination, request).await;
@@ -3906,10 +3862,7 @@ async fn test_cut_off_response_body_is_an_error() -> Result {
         Duration::from_millis(200),
     )
     .await?;
-    let destination = EndpointAuthority::new(
-        upstream_id,
-        Authority::from_authority_str(&origin_addr.to_string())?,
-    );
+    let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let request = http::Request::get("/").body(Empty::new()).anyerr()?;
     let response = proxy.send_request(&destination, request).await.anyerr()?;
@@ -3956,10 +3909,7 @@ async fn test_cut_off_request_body_never_completes() -> Result {
         stream.read_to_end(&mut received).await.ok();
         received_tx.send(received).ok();
     }));
-    let destination = EndpointAuthority::new(
-        upstream_id,
-        Authority::from_authority_str(&origin_addr.to_string())?,
-    );
+    let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let frames = n0_future::stream::unfold(0, async |step| match step {
         0 => Some((
@@ -4011,10 +3961,7 @@ async fn test_cancelled_request_body_never_completes() -> Result {
             .ok();
         received_tx.send(received).ok();
     }));
-    let destination = EndpointAuthority::new(
-        upstream_id,
-        Authority::from_authority_str(&origin_addr.to_string())?,
-    );
+    let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let (tx, rx) = mpsc::channel(1);
     tx.send(bytes::Bytes::from_static(b"hello"))
@@ -4042,10 +3989,7 @@ async fn test_cancelled_request_body_never_completes() -> Result {
 async fn test_send_request_forwards_bodies_without_framing() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
-    let destination = EndpointAuthority::new(
-        upstream_id,
-        Authority::from_authority_str(&origin_addr.to_string())?,
-    );
+    let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let full = || http_body_util::Full::new(bytes::Bytes::from_static(b"hello")).boxed();
     let streaming = || {
@@ -4109,10 +4053,7 @@ async fn test_redirects_are_passed_on() -> Result {
     let listener = TcpListener::bind("localhost:0").await?;
     let origin_addr = listener.local_addr()?;
     let _origin_task = AbortOnDropHandle::new(tokio::spawn(origin_server::run_redirect(listener)));
-    let destination = EndpointAuthority::new(
-        upstream_id,
-        Authority::from_authority_str(&origin_addr.to_string())?,
-    );
+    let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let request = http::Request::get("/moved").body(Empty::new()).anyerr()?;
     let response = proxy.send_request(&destination, request).await.anyerr()?;
@@ -4129,7 +4070,7 @@ async fn test_remapped_requests_get_the_origin_host() -> Result {
     let listener = TcpListener::bind("localhost:0").await?;
     let origin_addr = listener.local_addr()?;
     let _origin_task = AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_host(listener)));
-    let origin = Authority::from_authority_str(&origin_addr.to_string())?;
+    let origin = Authority::from(origin_addr);
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let site = Authority::new("site.example".to_owned(), 80)?;
     let public = http::HeaderValue::from_static("public.example");
@@ -4164,7 +4105,7 @@ async fn test_preserved_host_is_the_request_target() -> Result {
     let listener = TcpListener::bind("localhost:0").await?;
     let origin_addr = listener.local_addr()?;
     let _origin_task = AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_host(listener)));
-    let origin = Authority::from_authority_str(&origin_addr.to_string())?;
+    let origin = Authority::from(origin_addr);
     let (router, upstream_id, _) =
         spawn_upstream_proxy_with_auth(Remap(Origin::new(origin).preserve_host())).await?;
     let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
@@ -4210,7 +4151,7 @@ async fn test_redirects_to_the_origin_are_mapped_back() -> Result {
     let origin_addr = listener.local_addr()?;
     let _origin_task =
         AbortOnDropHandle::new(tokio::spawn(origin_server::run_redirect_to_host(listener)));
-    let origin = Origin::new(Authority::from_authority_str(&origin_addr.to_string())?);
+    let origin = Origin::new(Authority::from(origin_addr));
     let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let site = Authority::new("site.example".to_owned(), 80)?;
@@ -4235,8 +4176,7 @@ async fn test_redirects_to_the_origin_map_to_the_public_url() -> Result {
     let _origin_task =
         AbortOnDropHandle::new(tokio::spawn(origin_server::run_redirect_to_host(listener)));
     let public = Authority::new("public.example".to_owned(), 443)?;
-    let origin = Origin::new(Authority::from_authority_str(&origin_addr.to_string())?)
-        .with_public_url(Scheme::HTTPS, public);
+    let origin = Origin::new(Authority::from(origin_addr)).with_public_url(Scheme::HTTPS, public);
     let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let site = Authority::new("site.example".to_owned(), 80)?;
@@ -5401,7 +5341,7 @@ mod metrics {
         let (response, _) = send_raw_to_upstream(upstream_id, &head).await?;
         assert_eq!(response.status, StatusCode::BAD_GATEWAY);
         wait_for_no_active(&metrics).await?;
-        let closed = Authority::from_authority_str(&closed_addr.to_string())?;
+        let closed = Authority::from(closed_addr);
         let closed_metrics = metrics
             .get(&closed)
             .ok_or_else(|| n0_error::anyerr!("No metrics for the target"))?;
@@ -5411,7 +5351,7 @@ mod metrics {
         let (response, _) = send_raw_to_upstream(upstream_id, &head).await?;
         assert_eq!(response.status, StatusCode::OK);
         wait_for_no_active(&metrics).await?;
-        let echo = Authority::from_authority_str(&echo_addr.to_string())?;
+        let echo = Authority::from(echo_addr);
         let echo_metrics = metrics
             .get(&echo)
             .ok_or_else(|| n0_error::anyerr!("No metrics for the target"))?;
