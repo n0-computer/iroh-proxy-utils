@@ -48,8 +48,8 @@ use crate::{
     Authority, HttpResponse,
     parse::{
         HttpProxyRequestKind, HttpRequest, filter_hop_by_hop_headers,
-        filter_hop_by_hop_request_headers, is_chunked, list_items, set_upgrade, strip_userinfo,
-        upgrade_protocol,
+        filter_hop_by_hop_request_headers, is_chunked, list_items, response_has_content,
+        set_upgrade, strip_userinfo, upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
     util::{
@@ -862,10 +862,7 @@ async fn write_bytes_response(
     let mut head = HttpResponse::new(parts.status);
     head.headers = parts.headers;
     filter_hop_by_hop_headers(&mut head.headers);
-    // These responses have no content (RFC 9110 Section 6.4.1).
-    let has_content = method != Method::HEAD
-        && parts.status != StatusCode::NO_CONTENT
-        && parts.status != StatusCode::NOT_MODIFIED;
+    let has_content = response_has_content(method, parts.status);
     match has_content {
         true => head
             .headers

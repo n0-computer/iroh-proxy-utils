@@ -883,6 +883,12 @@ pub(crate) fn is_chunked(headers: &HeaderMap) -> Result<bool, StatusCode> {
     }
 }
 
+/// Returns whether a `status` response to `method` has content, unlike HEAD, 204 and 304.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn response_has_content(method: &Method, status: StatusCode) -> bool {
+    method != Method::HEAD && !matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+}
+
 /// Sets `Connection: upgrade` and `Upgrade: protocol` in `headers`.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn set_upgrade(headers: &mut HeaderMap, protocol: HeaderValue) {

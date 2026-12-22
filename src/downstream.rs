@@ -51,7 +51,7 @@ use crate::{
     parse::{
         HttpRequest, HttpResponse, X_FORWARDED_HOST, filter_hop_by_hop_headers,
         filter_hop_by_hop_request_headers, is_chunked, is_supported_upgrade, list_items,
-        set_upgrade, strip_userinfo, upgrade_protocol,
+        response_has_content, set_upgrade, strip_userinfo, upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType},
     traits::Prebufferable,
@@ -1102,12 +1102,7 @@ where
     R: AsyncRead + Send + Sync + Unpin + 'static,
 {
     // hyper sends no body for these, and drops it unread.
-    let has_body = method != Method::HEAD
-        && !matches!(
-            response.status,
-            StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
-        );
-    if !has_body {
+    if !response_has_content(method, response.status) {
         outcome.complete();
         return bodiless_response(response);
     }
