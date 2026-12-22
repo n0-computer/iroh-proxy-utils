@@ -1793,6 +1793,43 @@ async fn test_send_request_with_boxed_error_body() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_send_request_forwards_bodies_without_framing() -> Result {
+    use http_body_util::BodyExt;
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let full = || http_body_util::Full::new(bytes::Bytes::from_static(b"hello")).boxed();
+    let streaming = || {
+        let frame = Ok(hyper::body::Frame::data(bytes::Bytes::from_static(
+            b"hello",
+        )));
+        http_body_util::StreamBody::new(n0_future::stream::iter([frame])).boxed()
+    };
+    let empty = || http_body_util::Empty::new().boxed();
+    for (method, body, expected) in [
+        (http::Method::GET, full(), "origin GET /body: hello"),
+        (http::Method::POST, streaming(), "origin POST /body: hello"),
+        (http::Method::GET, empty(), "origin GET /body: "),
+    ] {
+        let request = http::Request::builder()
+            .method(method)
+            .uri("/body")
+            .body(body)
+            .anyerr()?;
+        let response = proxy.send_request(&destination, request).await.anyerr()?;
+        let body = response.into_body().collect().await.anyerr()?.to_bytes();
+        assert_eq!(&body[..], expected.as_bytes());
+    }
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// Redirects from the origin reach the client instead of being followed upstream.
 #[tokio::test]
 #[traced_test]
