@@ -545,9 +545,9 @@ impl UpstreamProxy {
                 origin
             }
         };
-        // Per-target metrics are keyed by the resolved origin. A pass-through
-        // resolver such as `AcceptAll` lets remotes fill the map to its limit.
-        let req_metrics = outcome.set_target(origin.authority().clone());
+        // A pass-through resolver such as `AcceptAll` lets remotes fill the
+        // per-origin metrics to their limit.
+        let req_metrics = outcome.set_origin(origin.authority().clone());
         req_metrics.bytes_to_origin.inc_by(request_len as u64);
 
         match req.kind {
@@ -888,7 +888,7 @@ async fn forward_response(
     send: &mut SendStream,
     body_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
-    req_metrics: &TargetMetrics,
+    req_metrics: &OriginMetrics,
     is_proxy_status_enabled: bool,
 ) -> Result<()> {
     let on_upgrade = hyper::upgrade::on(&mut response);

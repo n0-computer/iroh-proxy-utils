@@ -7,19 +7,19 @@ use iroh_metrics::Counter;
 
 use crate::Authority;
 
-/// Most targets with their own metrics, as a pass-through resolver lets remotes name any.
-const MAX_TARGETS: usize = 1024;
+/// Most origins with their own metrics, as a pass-through resolver lets remotes name any.
+const MAX_ORIGINS: usize = 1024;
 
 /// Aggregate metrics for an [`super::UpstreamProxy`] instance.
 ///
-/// Tracks connection and request counts across all targets, and provides
-/// access to per-target metrics via [`UpstreamMetrics::get`] and [`UpstreamMetrics::for_each`].
-/// Targets are the origins requests were forwarded to. The first 1024 targets
-/// get their own metrics, and requests to later ones count in
+/// Tracks connection and request counts across all origins, and provides
+/// access to per-origin metrics via [`UpstreamMetrics::get`] and [`UpstreamMetrics::for_each`].
+/// Origins are keyed by the authority the resolver forwarded to. The first
+/// 1024 origins get their own metrics, and requests to later ones count in
 /// [`UpstreamMetrics::overflowed_requests`].
 #[derive(Debug, Default)]
 pub struct UpstreamMetrics {
-    targets: RwLock<BTreeMap<Authority, Arc<TargetMetrics>>>,
+    origins: RwLock<BTreeMap<Authority, Arc<OriginMetrics>>>,
     pub(super) connections_accepted: Counter,
     pub(super) connections_completed: Counter,
     pub(super) requests_accepted: Counter,
@@ -30,17 +30,17 @@ pub struct UpstreamMetrics {
 }
 
 impl UpstreamMetrics {
-    /// Returns the number of requests to targets without their own metrics, past the first 1024.
+    /// Returns the number of requests to origins without their own metrics, past the first 1024.
     pub fn overflowed_requests(&self) -> u64 {
         self.requests_overflowed.get()
     }
 
-    /// Returns the total number of denied requests across all targets.
+    /// Returns the total number of denied requests.
     pub fn denied_requests(&self) -> u64 {
         self.requests_denied.get()
     }
 
-    /// Returns the total number of accepted requests across all targets.
+    /// Returns the total number of accepted requests.
     pub fn accepted_requests(&self) -> u64 {
         self.requests_accepted.get()
     }
@@ -69,33 +69,33 @@ impl UpstreamMetrics {
         self.connections_accepted.get()
     }
 
-    /// Returns the per-target metrics for `target`, if any requests were forwarded to it.
-    pub fn get(&self, target: &Authority) -> Option<Arc<TargetMetrics>> {
-        let inner = self.targets.read().expect("poisoned");
-        inner.get(target).cloned()
+    /// Returns the per-origin metrics for `origin`, if any requests were forwarded to it.
+    pub fn get(&self, origin: &Authority) -> Option<Arc<OriginMetrics>> {
+        let inner = self.origins.read().expect("poisoned");
+        inner.get(origin).cloned()
     }
 
-    pub(super) fn get_or_insert(&self, target: Authority) -> Arc<TargetMetrics> {
+    pub(super) fn get_or_insert(&self, origin: Authority) -> Arc<OriginMetrics> {
         {
-            let inner = self.targets.read().expect("poisoned");
-            if let Some(value) = inner.get(&target) {
+            let inner = self.origins.read().expect("poisoned");
+            if let Some(value) = inner.get(&origin) {
                 return value.clone();
             }
         }
-        let mut inner = self.targets.write().expect("poisoned");
-        if inner.len() >= MAX_TARGETS && !inner.contains_key(&target) {
+        let mut inner = self.origins.write().expect("poisoned");
+        if inner.len() >= MAX_ORIGINS && !inner.contains_key(&origin) {
             self.requests_overflowed.inc();
             return Arc::default();
         }
-        let value = inner.entry(target).or_default();
+        let value = inner.entry(origin).or_default();
         value.clone()
     }
 
-    /// Calls `f` for each tracked target and its metrics.
+    /// Calls `f` for each tracked origin and its metrics.
     ///
-    /// Holds a read lock on the target map for the duration of the call.
-    pub fn for_each(&self, f: impl Fn(&Authority, &TargetMetrics)) {
-        let inner = self.targets.read().expect("poisoned");
+    /// Holds a read lock on the origin map for the duration of the call.
+    pub fn for_each(&self, f: impl Fn(&Authority, &OriginMetrics)) {
+        let inner = self.origins.read().expect("poisoned");
         for (k, v) in inner.iter() {
             f(k, v);
         }
@@ -106,7 +106,7 @@ impl UpstreamMetrics {
 #[derive(Debug)]
 pub(super) struct RequestOutcome {
     metrics: Arc<UpstreamMetrics>,
-    target: Option<Arc<TargetMetrics>>,
+    origin: Option<Arc<OriginMetrics>>,
     is_completed: bool,
 }
 
@@ -116,25 +116,25 @@ impl RequestOutcome {
         metrics.requests_accepted.inc();
         Self {
             metrics,
-            target: None,
+            origin: None,
             is_completed: false,
         }
     }
 
-    /// Counts the request as accepted for `target`, and returns the metrics of `target`.
-    pub(super) fn set_target(&mut self, target: Authority) -> Arc<TargetMetrics> {
-        let target = self.metrics.get_or_insert(target);
-        target.requests_accepted.inc();
-        self.target = Some(target.clone());
-        target
+    /// Counts the request as accepted for `origin`, and returns the metrics of `origin`.
+    pub(super) fn set_origin(&mut self, origin: Authority) -> Arc<OriginMetrics> {
+        let origin = self.metrics.get_or_insert(origin);
+        origin.requests_accepted.inc();
+        self.origin = Some(origin.clone());
+        origin
     }
 
     /// Counts the request as completed.
     pub(super) fn complete(mut self) {
         self.is_completed = true;
         self.metrics.requests_completed.inc();
-        if let Some(target) = &self.target {
-            target.requests_completed.inc();
+        if let Some(origin) = &self.origin {
+            origin.requests_completed.inc();
         }
     }
 }
@@ -145,18 +145,18 @@ impl Drop for RequestOutcome {
             return;
         }
         self.metrics.requests_failed.inc();
-        if let Some(target) = &self.target {
-            target.requests_failed.inc();
+        if let Some(origin) = &self.origin {
+            origin.requests_failed.inc();
         }
     }
 }
 
-/// Per-target metrics tracked by the upstream proxy.
+/// Request and byte counts of a single origin the upstream proxy forwards to.
 ///
 /// Each forwarded request increments `requests_accepted`, and on completion
 /// either `requests_failed` or `requests_completed`.
 #[derive(Default, Debug)]
-pub struct TargetMetrics {
+pub struct OriginMetrics {
     pub(super) requests_accepted: Counter,
     pub(super) requests_completed: Counter,
     pub(super) requests_failed: Counter,
@@ -164,8 +164,8 @@ pub struct TargetMetrics {
     pub(super) bytes_from_origin: Counter,
 }
 
-impl TargetMetrics {
-    /// Returns the number of requests forwarded to this target.
+impl OriginMetrics {
+    /// Returns the number of requests forwarded to this origin.
     pub fn accepted_requests(&self) -> u64 {
         self.requests_accepted.get()
     }
@@ -175,7 +175,7 @@ impl TargetMetrics {
         self.requests_failed.get()
     }
 
-    /// Returns the estimated number of currently in-flight requests for this target.
+    /// Returns the estimated number of currently in-flight requests for this origin.
     ///
     /// Uses saturating arithmetic since counters are read non-atomically.
     pub fn active_requests(&self) -> u64 {
@@ -185,7 +185,7 @@ impl TargetMetrics {
             .saturating_sub(self.requests_failed.get())
     }
 
-    /// Returns the bytes of requests to this target, as received over iroh.
+    /// Returns the bytes of requests to this origin, as received over iroh.
     ///
     /// The count is of the iroh stream, not the origin socket, so header
     /// rewrites, chunk framing and TLS are left out.
@@ -193,7 +193,7 @@ impl TargetMetrics {
         self.bytes_to_origin.get()
     }
 
-    /// Returns the bytes of responses from this target, as written back over iroh.
+    /// Returns the bytes of responses from this origin, as written back over iroh.
     ///
     /// The count is of the iroh stream, not the origin socket, so header
     /// rewrites, chunk framing and TLS are left out.
@@ -204,21 +204,21 @@ impl TargetMetrics {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_TARGETS, UpstreamMetrics};
+    use super::{MAX_ORIGINS, UpstreamMetrics};
     use crate::Authority;
 
     #[test]
-    fn test_targets_past_the_limit_count_as_overflow() -> n0_error::Result {
+    fn test_origins_past_the_limit_count_as_overflow() -> n0_error::Result {
         let metrics = UpstreamMetrics::default();
-        let target = |port| Authority::new("localhost".to_owned(), port);
-        let limit = MAX_TARGETS as u16;
+        let origin = |port| Authority::new("localhost".to_owned(), port);
+        let limit = MAX_ORIGINS as u16;
         for port in 0..limit {
-            metrics.get_or_insert(target(port)?);
+            metrics.get_or_insert(origin(port)?);
         }
-        metrics.get_or_insert(target(limit)?);
-        metrics.get_or_insert(target(0)?);
-        assert!(metrics.get(&target(limit)?).is_none());
-        assert!(metrics.get(&target(0)?).is_some());
+        metrics.get_or_insert(origin(limit)?);
+        metrics.get_or_insert(origin(0)?);
+        assert!(metrics.get(&origin(limit)?).is_none());
+        assert!(metrics.get(&origin(0)?).is_some());
         assert_eq!(metrics.overflowed_requests(), 1);
         Ok(())
     }
