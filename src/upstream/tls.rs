@@ -62,7 +62,7 @@ impl OriginTls {
     /// are still verified.
     pub fn danger_accept_invalid_loopback_certs(mut self) -> Self {
         let mut config = ClientConfig::clone(&self.config);
-        let verifier = AnyCertificate(config.crypto_provider().clone());
+        let verifier = AcceptAnyCertVerifier(config.crypto_provider().clone());
         config
             .dangerous()
             .set_certificate_verifier(Arc::new(verifier));
@@ -125,9 +125,9 @@ fn is_loopback(host: &str) -> bool {
 
 /// A verifier accepting any certificate, while still checking handshake signatures.
 #[derive(Debug)]
-struct AnyCertificate(Arc<CryptoProvider>);
+struct AcceptAnyCertVerifier(Arc<CryptoProvider>);
 
-impl ServerCertVerifier for AnyCertificate {
+impl ServerCertVerifier for AcceptAnyCertVerifier {
     fn verify_server_cert(
         &self,
         _end_entity: &CertificateDer<'_>,
