@@ -1841,6 +1841,7 @@ async fn test_proxy_status_on_unreachable_origin() -> Result {
     ] {
         let (response, _) = send_raw_to_upstream(upstream_id, head).await?;
         assert_eq!(response.status, StatusCode::BAD_GATEWAY, "{head}");
+        assert_eq!(response.reason(), "Bad Gateway", "{head}");
         assert_eq!(
             proxy_status(&response),
             Some("iroh-proxy-upstream; error=connection_refused"),

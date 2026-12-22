@@ -998,7 +998,7 @@ async fn error_response_and_finish(
     error: ProxyErrorType,
     is_proxy_status_enabled: bool,
 ) -> Result<()> {
-    let response = HttpResponse::with_reason(StatusCode::BAD_GATEWAY, "Origin Is Unreachable");
+    let response = HttpResponse::new(StatusCode::BAD_GATEWAY);
     respond_and_finish(send, response, error, is_proxy_status_enabled).await
 }
 
