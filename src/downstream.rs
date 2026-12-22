@@ -617,25 +617,13 @@ impl DownstreamProxy {
                 });
                 bodiless_response(response)
             } else {
-                let upload = CancellationToken::new();
-                spawn(forward_hyper_body_and_finish(
-                    body,
-                    upstream_send,
-                    upload.clone(),
-                ));
-                let upload = upload.drop_guard();
+                let upload = spawn_upload(body, upstream_send);
                 response_to_hyper(response, &request.method, upstream_recv, upload, outcome)
             }
         } else {
             // For non-upgrade requests: Forward the body and read the response concurrently.
             // The upload ends with the response, or with this future if it is dropped first.
-            let upload = CancellationToken::new();
-            spawn(forward_hyper_body_and_finish(
-                body,
-                upstream_send,
-                upload.clone(),
-            ));
-            let upload = upload.drop_guard();
+            let upload = spawn_upload(body, upstream_send);
             let response = read_response(&mut upstream_recv).await?;
             debug!(
                 status = %response.status,
@@ -1111,28 +1099,31 @@ where
     hyper_response
 }
 
-async fn forward_hyper_body_and_finish<B, F, G: Unpin>(
-    body: B,
-    mut send: TrackedWrite<SendStream, F, G>,
-    cancel: CancellationToken,
-) -> Result<()>
+/// Spawns the upload of `body` to `send`, cut off once the returned guard drops.
+fn spawn_upload<B, F, G>(body: B, mut send: TrackedWrite<SendStream, F, G>) -> DropGuard
 where
-    B: Body<Data = Bytes>,
+    B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     F: Fn(u64) + Unpin + Send + 'static,
+    G: Unpin + Send + 'static,
 {
-    // A body pending its next frame would hold the stream after the upstream answered.
-    let stopped = send.get_ref().stopped();
-    // The stream finishes when dropped, so a cut-off upload resets it.
-    let result = tokio::select! {
-        result = forward_hyper_body(body, &mut send) => result,
-        _ = stopped => {
-            debug!("upstream stopped reading the request body");
-            return Ok(());
-        }
-        () = cancel.cancelled() => Err(anyerr!("Request ended before its body")),
-    };
-    finish_or_reset(&mut send.into_inner(), result)
+    let cancel = CancellationToken::new();
+    let cancelled = cancel.clone().cancelled_owned();
+    spawn(async move {
+        // A body pending its next frame would hold the stream after the upstream answered.
+        let stopped = send.get_ref().stopped();
+        // The stream finishes when dropped, so a cut-off upload resets it.
+        let result = tokio::select! {
+            result = forward_hyper_body(body, &mut send) => result,
+            _ = stopped => {
+                debug!("upstream stopped reading the request body");
+                return Ok(());
+            }
+            () = cancelled => Err(anyerr!("Request ended before its body")),
+        };
+        finish_or_reset(&mut send.into_inner(), result)
+    });
+    cancel.drop_guard()
 }
 
 /// Forwards hyper body to send stream without finishing.
