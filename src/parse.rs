@@ -342,7 +342,6 @@ impl HttpRequest {
                 ensure_any!(
                     uri.scheme().is_none()
                         && uri.path_and_query().is_none()
-                        && uri.authority().is_some()
                         && uri.authority().and_then(|a| a.port_u16()).is_some(),
                     "Invalid request-target form for CONNECT request"
                 );
