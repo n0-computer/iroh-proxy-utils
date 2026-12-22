@@ -142,6 +142,42 @@ impl<R: AsyncRead + Unpin, F: Fn(u64) + Unpin, G: Unpin> AsyncRead for TrackedRe
     }
 }
 
+/// A reader ending early once `stop` resolves.
+#[cfg(feature = "upstream")]
+pub(crate) struct StoppableRead<R, F> {
+    inner: R,
+    stop: Option<Pin<Box<F>>>,
+}
+
+#[cfg(feature = "upstream")]
+impl<R: AsyncRead + Unpin, F: Future> StoppableRead<R, F> {
+    pub(crate) fn new(inner: R, stop: F) -> Self {
+        Self {
+            inner,
+            stop: Some(Box::pin(stop)),
+        }
+    }
+}
+
+#[cfg(feature = "upstream")]
+impl<R: AsyncRead + Unpin, F: Future> AsyncRead for StoppableRead<R, F> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let Some(stop) = &mut this.stop else {
+            return Poll::Ready(Ok(()));
+        };
+        if stop.as_mut().poll(cx).is_ready() {
+            this.stop = None;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
 /// Tracks bytes written and reports them via `inc`.
 pub(crate) struct TrackedWrite<W, F, G = ()> {
     inner: W,

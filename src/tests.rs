@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     net::{Ipv6Addr, SocketAddr},
     str::FromStr,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, Weak},
     time::Duration,
 };
 
@@ -11,7 +11,9 @@ use hyper_util::rt::TokioExecutor;
 use iroh::{
     Endpoint, EndpointId,
     address_lookup::MemoryLookup,
-    endpoint::{BindError, QuicTransportConfig, VarInt, presets},
+    endpoint::{
+        BindError, Connection, QuicTransportConfig, RecvStream, SendStream, VarInt, presets,
+    },
     protocol::Router,
 };
 use n0_error::{AnyError, Result, StdResultExt, stack_error};
@@ -20,6 +22,7 @@ use n0_tracing_test::traced_test;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::oneshot,
 };
 use tokio_util::time::FutureExt;
 use tracing::debug;
@@ -380,6 +383,20 @@ impl OriginResolver for EchoHeaders {
         names.sort();
         let body = bytes::Bytes::from(names.join(","));
         Ok(Resolution::Respond(http::Response::new(body)))
+    }
+}
+
+/// Origin resolver that never resolves, holding a strong count of its `Weak` meanwhile.
+struct Stall(Weak<()>);
+
+impl OriginResolver for Stall {
+    async fn resolve(
+        &self,
+        _remote_id: EndpointId,
+        _req: &HttpProxyRequest,
+    ) -> Result<Resolution, Rejection> {
+        let _held = self.0.upgrade();
+        std::future::pending().await
     }
 }
 
@@ -1908,6 +1925,158 @@ async fn test_upstream_caps_total_streams() -> Result {
     reopened.timeout(Duration::from_secs(5)).await.anyerr()?;
 
     router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// Opens a CONNECT tunnel to `target`, retrying for 5 s while the upstream refuses it.
+async fn connect_raw_tunnel(
+    connection: &Connection,
+    target: SocketAddr,
+) -> Result<(SendStream, Prebuffered<RecvStream>)> {
+    let head = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    let open = async {
+        loop {
+            let (mut send, recv) = connection.open_bi().await.anyerr()?;
+            send.write_all(head.as_bytes()).await.anyerr()?;
+            let mut recv = Prebuffered::new(recv, 8192);
+            if HttpResponse::read(&mut recv).await?.status == StatusCode::OK {
+                return Ok((send, recv));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    open.timeout(Duration::from_secs(5)).await.anyerr()?
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_drops_responses_the_downstream_stops() -> Result {
+    let upstream = UpstreamProxy::new(AcceptAll)?.with_max_total_streams(1);
+    let router = Router::builder(bind_endpoint().await?)
+        .accept(ALPN, upstream)
+        .spawn();
+    let upstream_id = router.endpoint().id();
+    let listener = TcpListener::bind("localhost:0").await?;
+    let quiet_addr = listener.local_addr()?;
+    let (closed_tx, closed_rx) = oneshot::channel();
+    let _quiet_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        assert!(stream.read(&mut buf).await.unwrap() > 0);
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                    Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
+        stream.write_all(head.as_bytes()).await.unwrap();
+        while stream.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+        closed_tx.send(()).ok();
+    }));
+    let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
+
+    let endpoint = bind_endpoint().await?;
+    let connection = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
+    let (mut send, recv) = connection.open_bi().await.anyerr()?;
+    let head = format!("GET http://{quiet_addr}/events HTTP/1.1\r\nHost: {quiet_addr}\r\n\r\n");
+    send.write_all(head.as_bytes()).await.anyerr()?;
+    send.finish().anyerr()?;
+    let mut recv = Prebuffered::new(recv, 8192);
+    assert_eq!(HttpResponse::read(&mut recv).await?.status, StatusCode::OK);
+    drop(recv);
+    closed_rx
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()?
+        .anyerr()?;
+    let head = format!("GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n");
+    let reused = async {
+        loop {
+            let (response, _) = send_raw_to_upstream(upstream_id, &head).await?;
+            if response.status == StatusCode::OK {
+                return Ok::<_, AnyError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    reused.timeout(Duration::from_secs(5)).await.anyerr()??;
+    drop(connection);
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_ends_tunnels_the_downstream_stops() -> Result {
+    let upstream = UpstreamProxy::new(AcceptAll)?.with_max_total_streams(1);
+    let router = Router::builder(bind_endpoint().await?)
+        .accept(ALPN, upstream)
+        .spawn();
+    let listener = TcpListener::bind("localhost:0").await?;
+    let replying_addr = listener.local_addr()?;
+    let _replying_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).await.unwrap();
+            stream.write_all(&request).await.unwrap();
+        }
+    }));
+    let listener = TcpListener::bind("localhost:0").await?;
+    let quiet_addr = listener.local_addr()?;
+    let _quiet_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut streams = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            streams.push(stream);
+        }
+    }));
+    let endpoint = bind_endpoint().await?;
+    let connection = endpoint
+        .connect(router.endpoint().id(), ALPN)
+        .await
+        .anyerr()?;
+
+    let (mut send, mut recv) = connect_raw_tunnel(&connection, replying_addr).await?;
+    send.write_all(b"ping").await.anyerr()?;
+    send.finish().anyerr()?;
+    let mut reply = Vec::new();
+    recv.read_to_end(&mut reply).await?;
+    assert_eq!(reply, b"ping");
+
+    let quiet = connect_raw_tunnel(&connection, quiet_addr).await?;
+    drop(quiet);
+    connect_raw_tunnel(&connection, replying_addr).await?;
+
+    drop(connection);
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_shutdown_drops_stuck_streams() -> Result {
+    let held = Arc::new(());
+    let upstream = UpstreamProxy::new(Stall(Arc::downgrade(&held)))?;
+    let router = Router::builder(bind_endpoint().await?)
+        .accept(ALPN, upstream)
+        .spawn();
+    let endpoint = bind_endpoint().await?;
+    let connection = endpoint
+        .connect(router.endpoint().id(), ALPN)
+        .await
+        .anyerr()?;
+    let (mut send, _recv) = connection.open_bi().await.anyerr()?;
+    send.write_all(b"GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n")
+        .await
+        .anyerr()?;
+    let stalled = async {
+        while Arc::strong_count(&held) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    stalled.timeout(Duration::from_secs(5)).await.anyerr()?;
+    router
+        .shutdown()
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()?
+        .anyerr()?;
+    assert_eq!(Arc::strong_count(&held), 1);
     Ok(())
 }
 

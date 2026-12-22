@@ -52,8 +52,8 @@ use crate::{
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
     util::{
-        HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedRead, TrackedWrite, finish_or_reset,
-        forward_bidi,
+        HEADER_SECTION_MAX_LENGTH, Prebuffered, StoppableRead, TrackedRead, TrackedWrite,
+        finish_or_reset, forward_bidi,
     },
 };
 
@@ -147,6 +147,7 @@ pub struct UpstreamProxy {
     auth: Arc<DynOriginResolver<'static>>,
     conn_id: Arc<AtomicU64>,
     shutdown: CancellationToken,
+    abort: CancellationToken,
     tasks: TaskTracker,
     http_client: OriginClient,
     metrics: Arc<UpstreamMetrics>,
@@ -181,10 +182,14 @@ impl ProtocolHandler for UpstreamProxy {
         debug!("shutting down ({} pending tasks)", self.tasks.len());
         match self.tasks.wait().timeout(GRACEFUL_SHUTDOWN_TIMEOUT).await {
             Ok(_) => debug!("all streams closed cleanly"),
-            Err(_) => debug!(
-                remaining = self.tasks.len(),
-                "not all streams closed in time, abort"
-            ),
+            Err(_) => {
+                debug!(
+                    remaining = self.tasks.len(),
+                    "not all streams closed in time, abort"
+                );
+                self.abort.cancel();
+                self.tasks.wait().await;
+            }
         }
     }
 }
@@ -196,6 +201,7 @@ impl UpstreamProxy {
             auth: DynOriginResolver::new_arc(auth),
             conn_id: Default::default(),
             shutdown: CancellationToken::new(),
+            abort: CancellationToken::new(),
             tasks: TaskTracker::new(),
             http_client: OriginClient {
                 plain: pooled_client(TimedConnector::new(tcp_connector())),
@@ -338,30 +344,32 @@ impl UpstreamProxy {
             let metrics = self.metrics.clone();
             let forwarded_headers = self.forwarded_headers.clone();
             let is_proxy_status_enabled = self.is_proxy_status_enabled;
+            // Shutdown drops a task still running after the grace period.
+            let abort = self.abort.clone();
             self.tasks.spawn(
-                // We don't actually shutdown the stream task. If it didn't end by the time we stop waiting at shutdown,
-                // the connection will be closed, which causes the task to finish.
-                async move {
-                    let _permit = permit;
-                    if let Err(err) = Self::handle_remote_streams(
-                        auth,
-                        remote_id,
-                        (send, recv),
-                        http_client,
-                        metrics,
-                        &forwarded_headers,
-                        is_proxy_status_enabled,
-                    )
-                    .await
-                    {
-                        if shutdown.is_cancelled() {
-                            debug!("aborted at shutdown: {err:#}");
-                        } else {
-                            warn!("failed to handle streams: {err:#}");
+                abort.run_until_cancelled_owned(
+                    async move {
+                        let _permit = permit;
+                        if let Err(err) = Self::handle_remote_streams(
+                            auth,
+                            remote_id,
+                            (send, recv),
+                            http_client,
+                            metrics,
+                            &forwarded_headers,
+                            is_proxy_status_enabled,
+                        )
+                        .await
+                        {
+                            if shutdown.is_cancelled() {
+                                debug!("aborted at shutdown: {err:#}");
+                            } else {
+                                warn!("failed to handle streams: {err:#}");
+                            }
                         }
                     }
-                }
-                .instrument(error_span!("stream", id=%stream_id)),
+                    .instrument(error_span!("stream", id=%stream_id)),
+                ),
             );
             stream_id += 1;
         }
@@ -549,7 +557,10 @@ impl UpstreamProxy {
                             .write(&mut downstream_send)
                             .await
                             .context("Failed to write CONNECT response to downstream")?;
-                        let (mut origin_recv, mut origin_send) = tcp_stream.into_split();
+                        let (origin_recv, mut origin_send) = tcp_stream.into_split();
+                        // A quiet origin would hold the tunnel after the downstream stops reading.
+                        let mut origin_recv =
+                            StoppableRead::new(origin_recv, downstream_send.stopped());
 
                         let mut downstream_recv = TrackedRead::new(&mut downstream_recv, |d| {
                             req_metrics.bytes_to_origin.inc_by(d);
@@ -896,6 +907,7 @@ async fn forward_response(
     }
     filter_hop_by_hop_headers(&mut head.headers);
     debug!(?head, "received response from origin");
+    let stopped = send.stopped();
     let mut tracked = TrackedWrite::new(&mut *send, |d| {
         req_metrics.bytes_from_origin.inc_by(d);
     });
@@ -905,7 +917,8 @@ async fn forward_response(
         set_upgrade(&mut head.headers, protocol);
         head.write(&mut tracked).await?;
         let upgraded = on_upgrade.await.std_context("Origin upgrade failed")?;
-        let (mut origin_recv, mut origin_send) = tokio::io::split(TokioIo::new(upgraded));
+        let (origin_recv, mut origin_send) = tokio::io::split(TokioIo::new(upgraded));
+        let mut origin_recv = StoppableRead::new(origin_recv, stopped);
         let mut recv = TrackedRead::new(recv, |d| {
             req_metrics.bytes_to_origin.inc_by(d);
         });
@@ -921,7 +934,7 @@ async fn forward_response(
         return Ok(());
     }
     head.write(&mut tracked).await?;
-    let result = async {
+    let forward = async {
         let mut total = 0;
         loop {
             let frame = match body_timeout {
@@ -942,8 +955,12 @@ async fn forward_response(
             }
         }
         Ok(total)
-    }
-    .await;
+    };
+    // A quiet origin would hold the body after the downstream stops reading.
+    let result = tokio::select! {
+        result = forward => result,
+        _ = stopped => Err(anyerr!("Downstream stopped reading the response")),
+    };
     let total = finish_or_reset(send, result)?;
     debug!(response_body_len = total, "finish");
     Ok(())
