@@ -141,7 +141,7 @@ impl DownstreamProxy {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "upstream"))]
     pub(crate) fn with_header_read_timeout(mut self, timeout: Duration) -> Self {
         self.header_read_timeout = timeout;
         self
