@@ -1486,6 +1486,61 @@ async fn test_proxies_refuse_request_transfer_codings() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_logs_leave_out_credentials() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            if stream.read(&mut buf).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let response = "HTTP/1.1 200 OK\r\nSet-Cookie: id=origin-secret\r\n\
+                            Content-Length: 0\r\n\r\n";
+            stream.write_all(response.as_bytes()).await.ok();
+        }
+    }));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
+    for request in [
+        format!(
+            "GET http://{origin_addr}/path?token=query-secret HTTP/1.1\r\nHost: {origin_addr}\r\n\
+             Authorization: Bearer header-secret\r\nCookie: id=cookie-secret\r\n\
+             Proxy-Authorization: Basic proxy-secret\r\n\r\n"
+        ),
+        format!(
+            "GET http://user:userinfo-secret@{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n"
+        ),
+    ] {
+        let mut stream = TcpStream::connect(proxy_addr).await?;
+        stream.write_all(request.as_bytes()).await?;
+        read_http_response(&mut stream).await?;
+    }
+    upstream_router.shutdown().await.anyerr()?;
+    let logs = n0_tracing_test::internal::global_buf()
+        .lock()
+        .expect("poisoned")
+        .clone();
+    let logs = String::from_utf8_lossy(&logs);
+    let proxy_logs: Vec<&str> = logs
+        .lines()
+        .filter(|line| !line.contains("iroh_proxy_utils::tests"))
+        .collect();
+    assert!(
+        proxy_logs
+            .iter()
+            .any(|line| line.contains("received response from origin"))
+    );
+    assert!(
+        proxy_logs.iter().all(|line| !line.contains("-secret")),
+        "{logs}"
+    );
+    Ok(())
+}
+
 /// Ambiguous `Content-Length` framing gets 400, identical duplicates pass.
 #[tokio::test]
 #[traced_test]

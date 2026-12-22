@@ -48,7 +48,8 @@ use crate::{
     Authority, HttpResponse,
     parse::{
         HttpProxyRequestKind, HttpRequest, filter_hop_by_hop_headers,
-        filter_hop_by_hop_request_headers, is_chunked, set_upgrade, upgrade_protocol,
+        filter_hop_by_hop_request_headers, is_chunked, set_upgrade, strip_userinfo,
+        upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
     util::{
@@ -433,7 +434,9 @@ impl UpstreamProxy {
         };
         downstream_recv.discard(request_len);
 
-        debug!(?req, "handle request");
+        // The headers, userinfo and path may hold credentials, so logs leave them out.
+        let authority = req.uri.authority().map(strip_userinfo);
+        debug!(method = %req.method, ?authority, "handle request");
         let target = req.try_into_proxy_request().and_then(|req| {
             let requested = req.kind.authority()?;
             Ok((req, requested))
@@ -626,7 +629,12 @@ impl UpstreamProxy {
                         origin.authority()
                     ));
                 }
-                debug!(%target, ?protocol, "origin request: connecting to origin");
+                let authority = target.authority().map(strip_userinfo);
+                debug!(
+                    ?authority,
+                    ?protocol,
+                    "origin request: connecting to origin"
+                );
                 let headers = req.headers;
                 // The origin's response is due once hyper drops the request body.
                 let (sent, is_sent) = oneshot::channel::<()>();
@@ -924,7 +932,7 @@ async fn forward_response(
         }
     }
     filter_hop_by_hop_headers(&mut head.headers);
-    debug!(?head, "received response from origin");
+    debug!(status = %head.status, "received response from origin");
     let stopped = send.stopped();
     let mut tracked = TrackedWrite::new(&mut *send, |d| {
         req_metrics.bytes_from_origin.inc_by(d);

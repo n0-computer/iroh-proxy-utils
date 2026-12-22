@@ -703,16 +703,18 @@ pub enum SrcAddr {
     Unix(std::os::unix::net::SocketAddr),
 }
 
+/// Returns `authority` without its userinfo.
+pub(crate) fn strip_userinfo(authority: &http::uri::Authority) -> &str {
+    let authority = authority.as_str();
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_userinfo, host_and_port)| host_and_port)
+}
+
 /// Parses the port of `authority`, or returns `None` if it is absent or empty.
 pub(crate) fn parse_port(authority: &http::uri::Authority) -> Result<Option<u16>> {
     // `port_u16` also gives `None` for an invalid port, and that would pass as the default.
-    let host_and_port = authority
-        .as_str()
-        .rsplit_once('@')
-        .map_or(authority.as_str(), |(_userinfo, host_and_port)| {
-            host_and_port
-        });
-    let rest = host_and_port
+    let rest = strip_userinfo(authority)
         .strip_prefix(authority.host())
         .context("Invalid authority")?;
     let port = match rest {

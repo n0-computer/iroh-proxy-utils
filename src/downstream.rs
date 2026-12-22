@@ -46,7 +46,7 @@ use crate::{
     parse::{
         HttpRequest, HttpResponse, X_FORWARDED_HOST, connection_options, filter_hop_by_hop_headers,
         filter_hop_by_hop_request_headers, is_chunked, is_supported_upgrade, list_items,
-        set_upgrade, upgrade_protocol,
+        set_upgrade, strip_userinfo, upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType},
     traits::Prebufferable,
@@ -408,7 +408,9 @@ impl DownstreamProxy {
         request: Request<Incoming>,
         opts: &HttpProxyOpts,
     ) -> Result<Response<ResponseBody>, ProxyError> {
-        debug!(?request, "incoming");
+        // The headers, userinfo and path may hold credentials, so logs leave them out.
+        let authority = request.uri().authority().map(strip_userinfo);
+        debug!(method = %request.method(), ?authority, "incoming");
         // Handlers check `Host` and `Origin`, and the hop-by-hop filter would remove them.
         let is_end_to_end_named = connection_options(request.headers())
             .any(|name| name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("origin"));
@@ -513,7 +515,8 @@ impl DownstreamProxy {
         // Now we shouldn't mutate the request anymore.
         let request = request;
 
-        debug!(destination=%destination.fmt_short(), ?request, is_connect, is_h2_extended_connect, is_upgrade, "pipe request to upstream");
+        let authority = request.uri.authority().map(strip_userinfo);
+        debug!(destination=%destination.fmt_short(), method=%request.method, ?authority, is_connect, is_h2_extended_connect, is_upgrade, "pipe request to upstream");
 
         // Connect to upstream.
         let (conn, send, recv) = self.connect(destination).await?;
@@ -540,7 +543,7 @@ impl DownstreamProxy {
             // For upgrade requests: First read the response to see if the upgrade was accepted.
             // Only then forward the request body as upgrade stream.
             let mut response = read_response(&mut upstream_recv).await?;
-            debug!(?response, "read connect response");
+            debug!(status = %response.status, "read connect response");
 
             let is_ok = match is_h2_extended_connect {
                 true => response.status == StatusCode::SWITCHING_PROTOCOLS,
