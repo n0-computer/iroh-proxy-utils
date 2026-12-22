@@ -108,13 +108,9 @@ impl<R: AsyncRead + Unpin + Send, F: Fn(u64) + Unpin + Send, G: Unpin + Send> Pr
     }
 
     async fn buffer_more(&mut self) -> tokio::io::Result<usize> {
-        match self.inner.buffer_more().await {
-            Ok(n) => {
-                (self.inc)(n as u64);
-                Ok(n)
-            }
-            Err(err) => Err(err),
-        }
+        let n = self.inner.buffer_more().await?;
+        (self.inc)(n as u64);
+        Ok(n)
     }
 }
 
