@@ -1121,8 +1121,7 @@ where
     cancel.drop_guard()
 }
 
-/// Forwards hyper body to send stream without finishing.
-/// Used for upgrade requests where we may need to continue using the stream.
+/// Writes the data frames of `body` to `send`, and leaves `send` open.
 async fn forward_hyper_body<B>(body: B, send: &mut (impl AsyncWrite + Unpin)) -> Result<()>
 where
     B: Body<Data = Bytes>,
