@@ -191,7 +191,7 @@ impl DownstreamProxy {
         if response.status != StatusCode::OK {
             Err(ProxyError::new(
                 Some(response.status),
-                anyerr!("Upstream gateway returned error response"),
+                anyerr!("upstream gateway returned error response"),
             ))
         } else {
             Ok(TunnelClientStreams { send, recv, conn })
@@ -270,7 +270,7 @@ impl DownstreamProxy {
                         .forward_stream(client_addr, stream, &mode, permit)
                         .await
                     {
-                        warn!("Failed to handle connection: {err:#}");
+                        warn!("failed to handle connection: {err:#}");
                     }
                 })
                 .instrument(span),
@@ -324,7 +324,7 @@ impl DownstreamProxy {
                         {
                             Ok(res) => res,
                             Err(err) => {
-                                warn!("Error while forwarding HTTP/2 request: {err:#}");
+                                warn!("error while forwarding HTTP/2 request: {err:#}");
                                 opts.error_response(&err).await
                             }
                         };
@@ -367,7 +367,7 @@ impl DownstreamProxy {
             .await
             .map_err(|_| {
                 let error_type = ProxyErrorType::ConnectionTimeout;
-                let err = anyerr!("Timed out opening a stream");
+                let err = anyerr!("timed out opening a stream");
                 ProxyError::with_cause(StatusCode::GATEWAY_TIMEOUT, error_type, err)
             })?
             .map_err(|err| {
@@ -594,7 +594,7 @@ impl DownstreamProxy {
             } else if is_h2_extended_connect && response.status.is_success() {
                 // An extended CONNECT client reads any 2xx as an open tunnel.
                 return Err(ProxyError::bad_gateway(anyerr!(
-                    "Origin answered the upgrade with {}",
+                    "origin answered the upgrade with {}",
                     response.status
                 )));
             }
@@ -621,7 +621,7 @@ impl DownstreamProxy {
                 "received response header from upstream"
             );
             if response.status == StatusCode::SWITCHING_PROTOCOLS {
-                let err = anyerr!("Upstream switched protocols unasked");
+                let err = anyerr!("upstream switched protocols unasked");
                 return Err(ProxyError::protocol_error(err));
             }
             response_to_hyper(response, &request.method, upstream_recv, upload, outcome)
@@ -641,7 +641,7 @@ fn split_request<B: Body>(
     // hyper removes only the chunked framing, so the marker would drop any other coding.
     is_chunked(request.headers()).map_err(|status| {
         let error_type = ProxyErrorType::HttpRequestError;
-        let err = anyerr!("Unsupported Transfer-Encoding");
+        let err = anyerr!("unsupported Transfer-Encoding");
         ProxyError::with_cause(status, error_type, err)
     })?;
     let original_version = request.version();
@@ -720,7 +720,7 @@ fn convert_h2_extended_connect_to_upgrade<B>(request: &mut Request<B>) -> Result
         .and_then(|protocol| HeaderValue::from_str(protocol).ok())
         .ok_or_else(|| {
             let error_type = ProxyErrorType::HttpRequestError;
-            let err = anyerr!("Extended CONNECT to an unsupported protocol");
+            let err = anyerr!("extended CONNECT to an unsupported protocol");
             ProxyError::with_cause(StatusCode::NOT_IMPLEMENTED, error_type, err)
         })?;
     debug!(
@@ -740,7 +740,7 @@ fn set_websocket_key(headers: &mut http::HeaderMap) -> Result<HeaderValue, Proxy
     };
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce)
-        .map_err(|err| internal_error(anyerr!("Failed to make a WebSocket key: {err}")))?;
+        .map_err(|err| internal_error(anyerr!("failed to make a WebSocket key: {err}")))?;
     let key = BASE64.encode(nonce);
     let mut sha1 = sha1_smol::Sha1::new();
     sha1.update(key.as_bytes());
@@ -773,7 +773,7 @@ fn check_websocket_handshake(
     match is_accepted && is_offered {
         true => Ok(()),
         false => {
-            let err = anyerr!("Origin did not complete the WebSocket handshake");
+            let err = anyerr!("origin did not complete the WebSocket handshake");
             Err(ProxyError::protocol_error(err))
         }
     }
@@ -1114,7 +1114,7 @@ where
                 debug!("upstream stopped reading the request body");
                 return Ok(());
             }
-            () = cancelled => Err(anyerr!("Request ended before its body")),
+            () = cancelled => Err(anyerr!("request ended before its body")),
         };
         finish_or_reset(&mut send.into_inner(), result)
     });

@@ -89,15 +89,15 @@ impl Authority {
             .and_then(|host| host.strip_suffix(']'));
         let host = match bracketed {
             Some(ip) => {
-                let ip: Ipv6Addr = ip.parse().std_context("Invalid IPv6 literal")?;
+                let ip: Ipv6Addr = ip.parse().std_context("invalid IPv6 literal")?;
                 format!("[{ip}]")
             }
             None if host.contains(':') => {
-                let ip: Ipv6Addr = host.parse().std_context("Invalid host")?;
+                let ip: Ipv6Addr = host.parse().std_context("invalid host")?;
                 format!("[{ip}]")
             }
             None => {
-                ensure_any!(is_dns_name(&host), "Invalid host");
+                ensure_any!(is_dns_name(&host), "invalid host");
                 host
             }
         };
@@ -122,10 +122,10 @@ impl Authority {
     ///
     /// Returns an error if the URI contains a scheme, path, or lacks a valid port.
     pub fn from_authority_uri(uri: &Uri) -> Result<Self> {
-        ensure_any!(uri.scheme().is_none(), "Expected URI without scheme");
-        ensure_any!(uri.path_and_query().is_none(), "Expected URI without path");
-        let authority = uri.authority().context("Expected URI with authority")?;
-        let port = parse_port(authority)?.context("Expected URI with port")?;
+        ensure_any!(uri.scheme().is_none(), "expected URI without scheme");
+        ensure_any!(uri.path_and_query().is_none(), "expected URI without path");
+        let authority = uri.authority().context("expected URI with authority")?;
+        let port = parse_port(authority)?.context("expected URI with port")?;
         Self::new(authority.host().to_owned(), port)
     }
 
@@ -139,13 +139,13 @@ impl Authority {
     /// Returns an error if the URI lacks an authority, has an invalid port, or
     /// has an unsupported scheme without an explicit port.
     pub fn from_absolute_uri(uri: &Uri) -> Result<Self> {
-        let authority = uri.authority().context("Expected URI with authority")?;
+        let authority = uri.authority().context("expected URI with authority")?;
         let port = match parse_port(authority)? {
             Some(port) => port,
             None => match uri.scheme() {
                 Some(scheme) if *scheme == Scheme::HTTP => 80,
                 Some(scheme) if *scheme == Scheme::HTTPS => 443,
-                _ => Err(anyerr!("Expected URI with port or http(s) scheme"))?,
+                _ => Err(anyerr!("expected URI with port or http(s) scheme"))?,
             },
         };
         Self::new(authority.host().to_owned(), port)
@@ -155,14 +155,14 @@ impl Authority {
     ///
     /// See [`from_authority_uri`](Self::from_authority_uri) for details.
     pub fn from_authority_str(s: &str) -> Result<Self> {
-        Self::from_authority_uri(&Uri::from_str(s).std_context("Invalid authority string")?)
+        Self::from_authority_uri(&Uri::from_str(s).std_context("invalid authority string")?)
     }
 
     /// Parses an absolute-form URI string.
     ///
     /// See [`from_absolute_uri`](Self::from_absolute_uri) for details.
     pub fn from_absolute_uri_str(s: &str) -> Result<Self> {
-        Self::from_absolute_uri(&Uri::from_str(s).std_context("Invalid authority string")?)
+        Self::from_absolute_uri(&Uri::from_str(s).std_context("invalid authority string")?)
     }
 
     /// Returns the authority of a `scheme` URL, without the scheme's default port.
@@ -214,7 +214,7 @@ impl HttpRequest {
     pub fn parse_with_len(buf: &[u8]) -> Result<Option<(usize, Self)>> {
         let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
         let mut req = httparse::Request::new(&mut headers);
-        match check_parsed(req.parse(buf), "Invalid HTTP request")? {
+        match check_parsed(req.parse(buf), "invalid HTTP request")? {
             httparse::Status::Partial => Ok(None),
             httparse::Status::Complete(header_len) => {
                 Self::from_parsed_request(req).map(|req| Some((header_len, req)))
@@ -224,10 +224,10 @@ impl HttpRequest {
 
     /// Converts from an `httparse::Request` after successful parsing.
     fn from_parsed_request(req: httparse::Request) -> Result<Self> {
-        let method_str = req.method.context("Missing HTTP method")?;
-        let method = method_str.parse().std_context("Invalid HTTP method")?;
-        let path = req.path.context("Missing request target")?;
-        let uri = Uri::from_str(path).std_context("Invalid request target")?;
+        let method_str = req.method.context("missing HTTP method")?;
+        let method = method_str.parse().std_context("invalid HTTP method")?;
+        let path = req.path.context("missing request target")?;
+        let uri = Uri::from_str(path).std_context("invalid request target")?;
         let headers = to_header_map(req.headers);
         let version = if req.version == Some(1) {
             http::Version::HTTP_11
@@ -260,7 +260,7 @@ impl HttpRequest {
         }
         Err(io::Error::new(
             io::ErrorKind::OutOfMemory,
-            "Buffer size limit reached before end of request header section",
+            "buffer size limit reached before end of request header section",
         )
         .into())
     }
@@ -298,7 +298,7 @@ impl HttpRequest {
             }
             _ => {
                 if self.uri.scheme().is_none() || self.uri.authority().is_none() {
-                    return Err(anyerr!("Missing absolute-form request target"));
+                    return Err(anyerr!("missing absolute-form request target"));
                 }
                 HttpProxyRequestKind::Absolute {
                     target: self.uri,
@@ -343,7 +343,7 @@ impl HttpRequest {
                     uri.scheme().is_none()
                         && uri.path_and_query().is_none()
                         && uri.authority().and_then(|a| a.port_u16()).is_some(),
-                    "Invalid request-target form for CONNECT request"
+                    "invalid request-target form for CONNECT request"
                 );
 
                 Ok(HttpRequestKind::Tunnel)
@@ -354,7 +354,7 @@ impl HttpRequest {
                 if self.uri.scheme().is_some() && self.version < Version::HTTP_2 {
                     ensure_any!(
                         self.uri.authority().is_some(),
-                        "Invalid request target: scheme without authority"
+                        "invalid request target: scheme without authority"
                     );
                     Ok(HttpRequestKind::Http1Absolute)
                 } else {
@@ -668,12 +668,12 @@ impl HttpResponse {
     pub fn parse_with_len(buf: &[u8]) -> Result<Option<(usize, Self)>> {
         let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
         let mut res = httparse::Response::new(&mut headers);
-        match check_parsed(res.parse(buf), "Failed to parse HTTP response")? {
+        match check_parsed(res.parse(buf), "failed to parse HTTP response")? {
             httparse::Status::Partial => Ok(None),
             httparse::Status::Complete(header_len) => {
-                let code = res.code.context("Missing response status code")?;
+                let code = res.code.context("missing response status code")?;
                 let status =
-                    StatusCode::from_u16(code).std_context("Invalid response status code")?;
+                    StatusCode::from_u16(code).std_context("invalid response status code")?;
                 let reason = res.reason.map(ToOwned::to_owned);
                 let headers = to_header_map(res.headers);
                 Ok(Some((
@@ -710,7 +710,7 @@ impl HttpResponse {
         }
         Err(io::Error::new(
             io::ErrorKind::OutOfMemory,
-            "Buffer size limit reached before end of response header section",
+            "buffer size limit reached before end of response header section",
         )
         .into())
     }
@@ -764,13 +764,13 @@ pub(crate) fn parse_port(authority: &http::uri::Authority) -> Result<Option<u16>
     // `port_u16` also gives `None` for an invalid port, and that would pass as the default.
     let rest = strip_userinfo(authority)
         .strip_prefix(authority.host())
-        .context("Invalid authority")?;
+        .context("invalid authority")?;
     let port = match rest {
         "" | ":" => return Ok(None),
-        rest => rest.strip_prefix(':').context("Invalid authority")?,
+        rest => rest.strip_prefix(':').context("invalid authority")?,
     };
-    ensure_any!(port.bytes().all(|b| b.is_ascii_digit()), "Invalid port");
-    let port = port.parse().std_context("Invalid port")?;
+    ensure_any!(port.bytes().all(|b| b.is_ascii_digit()), "invalid port");
+    let port = port.parse().std_context("invalid port")?;
     Ok(Some(port))
 }
 
@@ -933,7 +933,7 @@ fn check_parsed(
     match status {
         Err(httparse::Error::TooManyHeaders) => Err(io::Error::new(
             io::ErrorKind::OutOfMemory,
-            "Header section holds too many headers",
+            "header section holds too many headers",
         )
         .into()),
         status => status.std_context(context),

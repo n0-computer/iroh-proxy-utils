@@ -3739,7 +3739,7 @@ async fn test_uploads_stream_beside_their_response() -> Result {
                 .await
                 .anyerr()?;
             let Some(frame) = frame else {
-                n0_error::bail_any!("Response ended before the upload");
+                n0_error::bail_any!("response ended before the upload");
             };
             if let Ok(data) = frame.anyerr()?.into_data() {
                 echoed.extend_from_slice(&data);
@@ -5286,7 +5286,7 @@ mod metrics {
         };
         wait.timeout(Duration::from_secs(5))
             .await
-            .map_err(|_| n0_error::anyerr!("Unsettled metrics {:?}", counts()))
+            .map_err(|_| n0_error::anyerr!("unsettled metrics {:?}", counts()))
     }
 
     #[tokio::test]
@@ -5418,7 +5418,7 @@ mod metrics {
         let closed = Authority::from(closed_addr);
         let closed_metrics = metrics
             .get(&closed)
-            .ok_or_else(|| n0_error::anyerr!("No metrics for the target"))?;
+            .ok_or_else(|| n0_error::anyerr!("no metrics for the target"))?;
         assert_eq!(closed_metrics.failed_requests(), 1);
 
         let head = format!("CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\n");
@@ -5428,7 +5428,7 @@ mod metrics {
         let echo = Authority::from(echo_addr);
         let echo_metrics = metrics
             .get(&echo)
-            .ok_or_else(|| n0_error::anyerr!("No metrics for the target"))?;
+            .ok_or_else(|| n0_error::anyerr!("no metrics for the target"))?;
         assert_eq!(echo_metrics.failed_requests(), 0);
         assert_eq!(echo_metrics.active_requests(), 0);
         assert_eq!(metrics.accepted_requests(), 2);

@@ -262,7 +262,7 @@ impl RequestHandler for StaticReverseProxy {
         }
         if req.version < http::Version::HTTP_2 && req.uri.scheme().is_some() {
             return Err(Deny::no_match(
-                "Absolute-form request targets are not supported",
+                "absolute-form request targets are not supported",
             ));
         }
         check_local_request(req, &self.allowed_hosts)?;
@@ -319,12 +319,12 @@ fn local_request_authority(req: &HttpRequest) -> Result<Authority, Deny> {
     let mut hosts = req.headers.get_all(header::HOST).iter();
     let host = hosts.next();
     if hosts.next().is_some() {
-        return Err(Deny::bad_request("More than one Host"));
+        return Err(Deny::bad_request("more than one Host"));
     }
     let host = host
         .map(|host| {
             let host = host.to_str().ok().and_then(|host| host.parse().ok());
-            host.ok_or_else(|| Deny::bad_request("Invalid Host"))
+            host.ok_or_else(|| Deny::bad_request("invalid Host"))
         })
         .transpose()?;
     let authority = match req.version >= http::Version::HTTP_2 {
@@ -338,14 +338,14 @@ fn local_request_authority(req: &HttpRequest) -> Result<Authority, Deny> {
             return Err(Deny::bad_request("Host differs from the authority"));
         }
         (Some(authority), _) | (None, Some(authority)) => authority,
-        (None, None) => return Err(Deny::bad_request("Missing Host")),
+        (None, None) => return Err(Deny::bad_request("missing Host")),
     };
     let is_valid = !authority.host().is_empty()
         && !authority.as_str().contains('@')
         && parse_port(&authority).is_ok();
     match is_valid {
         true => Ok(authority),
-        false => Err(Deny::bad_request("Invalid Host")),
+        false => Err(Deny::bad_request("invalid Host")),
     }
 }
 
@@ -423,7 +423,7 @@ impl RequestHandler for RequestHandlerChain {
         let err = last_miss.unwrap_or_else(|| {
             Deny::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "The handler chain is empty",
+                "the handler chain is empty",
             )
         });
         Err(err)

@@ -51,7 +51,7 @@ impl OriginTls {
             .with_safe_default_protocol_versions()
             .anyerr()?
             .with_platform_verifier()
-            .std_context("Failed to load the platform's certificate verifier")?
+            .std_context("failed to load the platform's certificate verifier")?
             .with_no_client_auth();
         Ok(Arc::new(config).into())
     }

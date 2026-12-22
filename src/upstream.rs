@@ -419,7 +419,7 @@ impl UpstreamProxy {
         let peeked = HttpRequest::peek(&mut downstream_recv)
             .timeout(REQUEST_HEAD_TIMEOUT)
             .await
-            .std_context("Timed out reading the request head")?;
+            .std_context("timed out reading the request head")?;
         let (request_len, req) = match peeked {
             Ok(request) => request,
             Err(err) => {
@@ -526,7 +526,7 @@ impl UpstreamProxy {
                     let error = ProxyErrorType::ProxyConfigurationError;
                     respond_and_finish(downstream_send, response, error, is_proxy_status_enabled)
                         .await?;
-                    bail_any!("Resolver answered {method} with {status} without a handoff");
+                    bail_any!("resolver answered {method} with {status} without a handoff");
                 }
                 write_bytes_response(&method, response, downstream_send).await?;
                 downstream_send.finish().anyerr()?;
@@ -553,7 +553,7 @@ impl UpstreamProxy {
                 debug!(%authority, "tunnel request: connecting to origin");
                 match connect_origin(&authority).await {
                     Err(err) => {
-                        warn!("Failed to connect to origin server: {err:#}");
+                        warn!("failed to connect to origin server: {err:#}");
                         let error = ProxyErrorType::from_connect_error(&err);
                         respond_bad_gateway_and_finish(
                             downstream_send,
@@ -568,7 +568,7 @@ impl UpstreamProxy {
                         HttpResponse::with_reason(StatusCode::OK, "Connection Established")
                             .write(downstream_send)
                             .await
-                            .context("Failed to write CONNECT response to downstream")?;
+                            .context("failed to write CONNECT response to downstream")?;
                         let (origin_recv, mut origin_send) = tcp_stream.into_split();
                         // A quiet origin would hold the tunnel after the downstream stops reading.
                         let mut origin_recv =
@@ -663,7 +663,7 @@ impl UpstreamProxy {
                 let stopped = downstream_send.stopped();
                 let response = tokio::select! {
                     response = http_client.request(request) => response,
-                    _ = stopped => bail_any!("Downstream stopped reading before the response head"),
+                    _ = stopped => bail_any!("downstream stopped reading before the response head"),
                     () = silence => {
                         let response = HttpResponse::new(StatusCode::GATEWAY_TIMEOUT);
                         let error = ProxyErrorType::HttpResponseTimeout;
@@ -674,7 +674,7 @@ impl UpstreamProxy {
                             is_proxy_status_enabled,
                         )
                         .await?;
-                        bail_any!("Timed out waiting for the origin's response head");
+                        bail_any!("timed out waiting for the origin's response head");
                     }
                 };
                 let mut response = match response {
@@ -689,7 +689,7 @@ impl UpstreamProxy {
                             is_proxy_status_enabled,
                         )
                         .await?;
-                        return Err(err).std_context("Request body stalled");
+                        return Err(err).std_context("request body stalled");
                     }
                     Err(err) => {
                         let error = ProxyErrorType::from_client_error(&err);
@@ -844,7 +844,7 @@ async fn forward_bidi_until_idle(
     let idle = async { while activity.notified().timeout(idle_timeout).await.is_ok() {} };
     tokio::select! {
         res = forward => res,
-        () = idle => Err(anyerr!("No traffic for {idle_timeout:?}, closing")),
+        () = idle => Err(anyerr!("no traffic for {idle_timeout:?}, closing")),
     }
 }
 
@@ -916,7 +916,7 @@ async fn forward_response(
                 HttpResponse::with_reason(StatusCode::BAD_GATEWAY, "Bad Transfer-Encoding");
             let error = ProxyErrorType::HttpProtocolError;
             respond_and_finish(send, response, error, is_proxy_status_enabled).await?;
-            return Err(anyerr!("Origin sent a transfer coding other than chunked"));
+            return Err(anyerr!("origin sent a transfer coding other than chunked"));
         }
     }
     let upgrade = upgrade.filter(|_| head.status == StatusCode::SWITCHING_PROTOCOLS);
@@ -933,7 +933,7 @@ async fn forward_response(
             let error = ProxyErrorType::HttpProtocolError;
             respond_and_finish(send, response, error, is_proxy_status_enabled).await?;
             return Err(anyerr!(
-                "Origin switched to another protocol than requested"
+                "origin switched to another protocol than requested"
             ));
         }
     }
@@ -946,7 +946,7 @@ async fn forward_response(
     if let Some((protocol, recv)) = upgrade {
         set_upgrade(&mut head.headers, protocol);
         head.write(&mut tracked).await?;
-        let upgraded = on_upgrade.await.std_context("Origin upgrade failed")?;
+        let upgraded = on_upgrade.await.std_context("origin upgrade failed")?;
         let (origin_recv, mut origin_send) = tokio::io::split(TokioIo::new(upgraded));
         let mut origin_recv = StoppableRead::new(origin_recv, stopped);
         let mut recv = TrackedIo::new(recv, |d| {
@@ -972,7 +972,7 @@ async fn forward_response(
                     .frame()
                     .timeout(timeout)
                     .await
-                    .std_context("Timed out reading the origin's response body")?,
+                    .std_context("timed out reading the origin's response body")?,
                 None => body.frame().await,
             };
             let Some(frame) = frame else {
@@ -989,7 +989,7 @@ async fn forward_response(
     // A quiet origin would hold the body after the downstream stops reading.
     let result = tokio::select! {
         result = forward => result,
-        _ = stopped => Err(anyerr!("Downstream stopped reading the response")),
+        _ = stopped => Err(anyerr!("downstream stopped reading the response")),
     };
     let total = finish_or_reset(send, result)?;
     debug!(response_body_len = total, "finish");
@@ -1022,7 +1022,7 @@ async fn respond_and_finish(
         .no_body()
         .write(send)
         .await
-        .inspect_err(|err| warn!("Failed to write response to downstream: {err:#}"))
+        .inspect_err(|err| warn!("failed to write response to downstream: {err:#}"))
         .ok();
     send.finish().anyerr()?;
     Ok(())
@@ -1035,16 +1035,16 @@ async fn respond_and_finish(
 fn normalize_content_length(headers: &mut HeaderMap<HeaderValue>) -> Result<()> {
     let mut length = None;
     for value in headers.get_all(header::CONTENT_LENGTH) {
-        let value = value.to_str().std_context("Invalid Content-Length")?;
+        let value = value.to_str().std_context("invalid Content-Length")?;
         for part in value.split(',').map(str::trim) {
             ensure_any!(
                 !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()),
-                "Invalid Content-Length"
+                "invalid Content-Length"
             );
-            let part: u64 = part.parse().std_context("Invalid Content-Length")?;
+            let part: u64 = part.parse().std_context("invalid Content-Length")?;
             ensure_any!(
                 length.is_none_or(|length| length == part),
-                "Conflicting Content-Length values"
+                "conflicting Content-Length values"
             );
             length = Some(part);
         }
