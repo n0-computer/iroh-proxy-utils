@@ -182,10 +182,10 @@ impl<W: AsyncWrite + Unpin, F: Fn(u64) + Unpin, G: Unpin> AsyncWrite for Tracked
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let result = Pin::new(&mut this.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(n)) = result {
-            if n > 0 {
-                (this.inc)(n as u64);
-            }
+        if let Poll::Ready(Ok(n)) = result
+            && n > 0
+        {
+            (this.inc)(n as u64);
         }
         result
     }
