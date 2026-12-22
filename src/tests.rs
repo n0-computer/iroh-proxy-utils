@@ -2293,6 +2293,7 @@ async fn test_send_request_forwards_bodies_without_framing() -> Result {
     for (method, body, expected) in [
         (http::Method::GET, full(), "origin GET /body: hello"),
         (http::Method::POST, streaming(), "origin POST /body: hello"),
+        (http::Method::GET, streaming(), "origin GET /body: hello"),
         (http::Method::GET, empty(), "origin GET /body: "),
     ] {
         let request = http::Request::builder()
