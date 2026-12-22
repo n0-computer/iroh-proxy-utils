@@ -1855,6 +1855,94 @@ async fn test_upstream_closes_idle_tunnels() -> Result {
     Ok(())
 }
 
+/// Spawns a listener for `mode` whose clients have `timeout` for a request head.
+async fn spawn_downstream_proxy_with_header_read_timeout(
+    mode: ProxyMode,
+    timeout: Duration,
+) -> Result<(SocketAddr, AbortOnDropHandle<Result>)> {
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default())
+        .with_header_read_timeout(timeout);
+    let listener = TcpListener::bind("localhost:0").await?;
+    let proxy_addr = listener.local_addr()?;
+    let task = tokio::spawn(async move { proxy.forward_tcp_listener(listener, mode).await });
+    Ok((proxy_addr, AbortOnDropHandle::new(task)))
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_listener_closes_clients_without_a_request_head() -> Result {
+    let destination = EndpointAuthority::new(
+        bind_endpoint().await?.id(),
+        Authority::new("localhost".to_owned(), 1),
+    );
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let timeout = Duration::from_millis(200);
+    let (proxy_addr, _proxy_task) =
+        spawn_downstream_proxy_with_header_read_timeout(mode, timeout).await?;
+    for sent in [&b""[..], b"PRI * HTTP/2", b"GET / HTTP/1.1\r\nHost: lo"] {
+        let mut stream = TcpStream::connect(proxy_addr).await?;
+        stream.write_all(sent).await?;
+        let mut received = Vec::new();
+        let closed = stream
+            .read_to_end(&mut received)
+            .timeout(Duration::from_secs(5))
+            .await;
+        assert!(closed.is_ok(), "{}", String::from_utf8_lossy(sent));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_listener_keeps_long_streams() -> Result {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Empty};
+    use hyper::Request;
+    use hyper_util::rt::TokioIo;
+
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let interval = Duration::from_millis(100);
+    let _origin_task = AbortOnDropHandle::new(tokio::spawn(origin_server::run_slow_stream(
+        listener, 8, interval,
+    )));
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let timeout = Duration::from_millis(300);
+    let (proxy_addr, _proxy_task) =
+        spawn_downstream_proxy_with_header_read_timeout(mode, timeout).await?;
+
+    let client = reqwest::Client::new();
+    let response = client
+        .get(format!("http://{proxy_addr}/"))
+        .send()
+        .await
+        .anyerr()?;
+    assert_eq!(response.bytes().await.anyerr()?.as_ref(), b"xxxxxxxx");
+
+    let stream = TcpStream::connect(proxy_addr).await?;
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .anyerr()?;
+    let _conn_task = AbortOnDropHandle::new(tokio::spawn(conn));
+    for _ in 0..2 {
+        let request = Request::get(format!("http://{proxy_addr}/"))
+            .body(Empty::<Bytes>::new())
+            .anyerr()?;
+        let response = sender.send_request(request).await.anyerr()?;
+        let body = response.into_body().collect().await.anyerr()?.to_bytes();
+        assert_eq!(body.as_ref(), b"xxxxxxxx");
+    }
+
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// Multiple concurrent requests through the same proxy.
 #[tokio::test]
 #[traced_test]
@@ -4080,6 +4168,26 @@ mod origin_server {
             res.headers_mut()
                 .insert(http::header::LOCATION, HeaderValue::from_static("/landed"));
             Ok::<_, Infallible>(res)
+        })
+        .await
+    }
+
+    /// Answers every request with `count` bytes, one each `interval`.
+    pub(super) async fn run_slow_stream(
+        listener: TcpListener,
+        count: usize,
+        interval: std::time::Duration,
+    ) {
+        serve(listener, move |_req| async move {
+            let chunks = n0_future::stream::unfold(0, move |sent| async move {
+                if sent == count {
+                    return None;
+                }
+                tokio::time::sleep(interval).await;
+                let frame = hyper::body::Frame::data(Bytes::from_static(b"x"));
+                Some((Ok::<_, Infallible>(frame), sent + 1))
+            });
+            Ok::<_, Infallible>(Response::new(http_body_util::StreamBody::new(chunks)))
         })
         .await
     }

@@ -61,6 +61,9 @@ pub(crate) mod opts;
 /// Time allowed to open a stream on a connection to an upstream proxy.
 const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Time a client has to pick a protocol and send a request head, hyper's default.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Proxy that accepts TCP connections and forwards them over iroh.
 ///
 /// The downstream proxy is the client-facing component that receives incoming
@@ -82,6 +85,7 @@ pub struct DownstreamProxy {
     pool: ConnectionPool,
     metrics: Arc<DownstreamMetrics>,
     is_host_forwarded: bool,
+    header_read_timeout: Duration,
 }
 
 impl DownstreamProxy {
@@ -122,7 +126,14 @@ impl DownstreamProxy {
             pool,
             metrics,
             is_host_forwarded: true,
+            header_read_timeout: HEADER_READ_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_header_read_timeout(mut self, timeout: Duration) -> Self {
+        self.header_read_timeout = timeout;
+        self
     }
 
     /// Sets whether [`Self::send_request`] sets `X-Forwarded-Host` or removes it, on by default.
@@ -281,8 +292,11 @@ impl DownstreamProxy {
                     }
                 });
                 let mut builder = auto::Builder::new(TokioExecutor::new());
-                // The timer enables hyper's default 30 s timeout on request heads.
-                builder.http1().timer(TokioTimer::new());
+                // Since hyper-util 0.1.22 this also bounds the protocol detection.
+                builder
+                    .http1()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(self.header_read_timeout);
                 builder
                     .http2()
                     .initial_stream_window_size(1 << 20)
