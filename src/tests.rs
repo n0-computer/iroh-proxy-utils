@@ -1694,6 +1694,8 @@ fn test_authority_checks_its_host() -> Result {
         ("127.0.0.1.", "127.0.0.1."),
         ("[::1]", "[::1]"),
         ("::1", "[::1]"),
+        ("[0::1]", "[::1]"),
+        ("[0:0::1]", "[::1]"),
     ] {
         assert_eq!(Authority::new(host.to_owned(), 80)?.host(), expected);
     }

@@ -87,8 +87,8 @@ impl Authority {
             .and_then(|host| host.strip_suffix(']'));
         let host = match bracketed {
             Some(ip) => {
-                ip.parse::<Ipv6Addr>().std_context("Invalid IPv6 literal")?;
-                host
+                let ip: Ipv6Addr = ip.parse().std_context("Invalid IPv6 literal")?;
+                format!("[{ip}]")
             }
             None if host.contains(':') => {
                 let ip: Ipv6Addr = host.parse().std_context("Invalid host")?;
