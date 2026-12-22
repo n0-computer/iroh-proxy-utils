@@ -34,10 +34,10 @@ pub(crate) fn finish_or_reset<T>(send: &mut SendStream, result: Result<T>) -> Re
     }
 }
 
-/// Bidirectionally forward data from a quinn stream and an arbitrary tokio
-/// reader/writer pair.
+/// Copies data in both directions between a downstream and an upstream reader and writer.
 ///
-/// Calls `finish` on the SendStream once done.
+/// Shuts down each writer once its direction ends, and returns the bytes
+/// copied down-to-up and up-to-down.
 pub(crate) async fn forward_bidi(
     downstream_recv: &mut (impl AsyncRead + Send + Unpin),
     downstream_send: &mut (impl AsyncWrite + Send + Unpin),
