@@ -38,8 +38,10 @@ use crate::{
     },
 };
 
+mod forwarded;
 mod metrics;
 mod resolver;
+pub use forwarded::ForwardedHeaders;
 pub use metrics::*;
 pub use resolver::*;
 
@@ -84,7 +86,9 @@ const HOP_BY_HOP_HEADERS: [HeaderName; 9] = [
 /// # Resolution
 ///
 /// All requests pass through an [`OriginResolver`] before processing. Rejected
-/// requests receive the status of their [`Rejection`].
+/// requests receive the status of their [`Rejection`]. Forwarded headers such
+/// as `X-Forwarded-For` follow [`ForwardedHeaders`], set with
+/// [`Self::with_forwarded_headers`].
 ///
 /// # Usage
 ///
@@ -105,6 +109,7 @@ pub struct UpstreamProxy {
     tasks: TaskTracker,
     http_client: reqwest::Client,
     metrics: Arc<UpstreamMetrics>,
+    forwarded_headers: Arc<ForwardedHeaders>,
 }
 
 impl ProtocolHandler for UpstreamProxy {
@@ -155,7 +160,14 @@ impl UpstreamProxy {
                 .build()
                 .anyerr()?,
             metrics: Default::default(),
+            forwarded_headers: Default::default(),
         })
+    }
+
+    /// Sets the handling of forwarded headers, [`ForwardedHeaders::Replace`] by default.
+    pub fn with_forwarded_headers(mut self, policy: ForwardedHeaders) -> Self {
+        self.forwarded_headers = Arc::new(policy);
+        self
     }
 
     /// Returns the metrics tracker for this upstream proxy.
@@ -191,6 +203,7 @@ impl UpstreamProxy {
             let shutdown = self.shutdown.clone();
             let http_client = self.http_client.clone();
             let metrics = self.metrics.clone();
+            let forwarded_headers = self.forwarded_headers.clone();
             self.tasks.spawn(
                 // We don't actually shutdown the stream task. If it didn't end by the time we stop waiting at shutdown,
                 // the connection will be closed, which causes the task to finish.
@@ -202,6 +215,7 @@ impl UpstreamProxy {
                         recv,
                         http_client,
                         metrics,
+                        &forwarded_headers,
                     )
                     .await
                     {
@@ -225,6 +239,7 @@ impl UpstreamProxy {
         downstream_recv: RecvStream,
         http_client: reqwest::Client,
         metrics: Arc<UpstreamMetrics>,
+        forwarded_headers: &ForwardedHeaders,
     ) -> Result<()> {
         let mut downstream_recv = Prebuffered::new(downstream_recv, HEADER_SECTION_MAX_LENGTH);
         let peeked = HttpRequest::peek(&mut downstream_recv)
@@ -265,6 +280,9 @@ impl UpstreamProxy {
         // A proxy replaces `Host` with the target's authority (RFC 9112 Section 3.2.2).
         let host = HeaderValue::try_from(requested.to_uri_authority(&scheme)).anyerr()?;
         req.headers.insert(header::HOST, host);
+        forwarded_headers
+            .apply(remote_id, &mut req.headers)
+            .anyerr()?;
         let resolved = match auth.resolve(remote_id, &req).await {
             Ok(resolved) => {
                 metrics.requests_accepted.inc();
@@ -304,7 +322,7 @@ impl UpstreamProxy {
             }
             Resolution::Forward(origin) => {
                 req.set_target_authority(origin.authority().clone())?;
-                origin.set_host(&scheme, &mut req.headers).anyerr()?;
+                origin.set_headers(&scheme, &mut req.headers).anyerr()?;
                 origin
             }
         };

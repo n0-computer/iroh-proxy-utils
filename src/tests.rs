@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{Ipv6Addr, SocketAddr},
     str::FromStr,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -33,7 +33,8 @@ use crate::{
         opts::{RequestHandlerChain, StaticForwardProxy, StaticReverseProxy},
     },
     upstream::{
-        AcceptAll, Origin, OriginResolver, Rejection, Resolution, UpstreamMetrics, UpstreamProxy,
+        AcceptAll, ForwardedHeaders, Origin, OriginResolver, Rejection, Resolution,
+        UpstreamMetrics, UpstreamProxy,
     },
     util::Prebuffered,
 };
@@ -2316,6 +2317,204 @@ async fn test_rejections_answer_with_their_status() -> Result {
     Ok(())
 }
 
+/// Returns the headers an origin gets for a request with forwarded headers, under `policy`.
+async fn forwarded_headers_at_origin(
+    policy: impl FnOnce(EndpointId) -> ForwardedHeaders,
+    origin: impl FnOnce(Origin) -> Origin,
+    downstream: impl FnOnce(DownstreamProxy) -> DownstreamProxy,
+) -> Result<(EndpointId, HashMap<String, String>)> {
+    let request = http::Request::get("/")
+        .header(http::header::HOST, "visitor.example")
+        .header("x-forwarded-for", "127.0.0.1")
+        .header("x-forwarded-proto", "http")
+        .header("x-real-ip", "127.0.0.1")
+        .header("forwarded", "for=127.0.0.1")
+        .body(http_body_util::Empty::new())
+        .anyerr()?;
+    headers_at_origin(policy, origin, downstream, request).await
+}
+
+/// Returns the `X-Forwarded-Host` an origin gets for `request`, with the option at `is_enabled`.
+async fn forwarded_host_at_origin(
+    is_enabled: bool,
+    request: http::Request<http_body_util::Empty<bytes::Bytes>>,
+) -> Result<Option<String>> {
+    let (_, mut headers) = headers_at_origin(
+        |_| ForwardedHeaders::PassThrough,
+        |origin| origin,
+        |proxy| proxy.with_forwarded_host(is_enabled),
+        request,
+    )
+    .await?;
+    Ok(headers.remove("x-forwarded-host"))
+}
+
+/// Returns the headers an origin gets for `request` sent with `send_request`, under `policy`.
+async fn headers_at_origin(
+    policy: impl FnOnce(EndpointId) -> ForwardedHeaders,
+    origin: impl FnOnce(Origin) -> Origin,
+    downstream: impl FnOnce(DownstreamProxy) -> DownstreamProxy,
+    request: http::Request<http_body_util::Empty<bytes::Bytes>>,
+) -> Result<(EndpointId, HashMap<String, String>)> {
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task =
+        AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_headers(listener)));
+    let endpoint = bind_endpoint().await?;
+    let downstream_id = endpoint.id();
+    let proxy = downstream(DownstreamProxy::new(endpoint, Default::default()));
+    let origin = origin(Origin::new(Authority::from_authority_str(
+        &origin_addr.to_string(),
+    )?));
+    let upstream = UpstreamProxy::new(Remap(origin))?.with_forwarded_headers(policy(downstream_id));
+    let router = Router::builder(bind_endpoint().await?)
+        .accept(ALPN, upstream)
+        .spawn();
+    let site = Authority::new("site.example".to_owned(), 80);
+    let destination = EndpointAuthority::new(router.endpoint().id(), site);
+    let response = proxy.send_request(&destination, request).await.anyerr()?;
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .anyerr()?
+        .to_bytes();
+    let headers = String::from_utf8_lossy(&body)
+        .lines()
+        .filter_map(|line| line.split_once(": "))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    router.shutdown().await.anyerr()?;
+    Ok((downstream_id, headers))
+}
+
+fn assert_pseudonym(value: &str, endpoint_id: EndpointId) -> Result {
+    let octets = value.parse::<Ipv6Addr>().anyerr()?.octets();
+    assert_eq!(octets[..8], [1, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(octets[8..], endpoint_id.as_bytes()[..8]);
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_forwarded_headers_are_replaced_by_default() -> Result {
+    let proto = http::HeaderName::from_static("x-forwarded-proto");
+    let https = http::HeaderValue::from_static("https");
+    let (id, headers) = forwarded_headers_at_origin(
+        |_| ForwardedHeaders::default(),
+        |origin| origin.with_header(proto, https),
+        |proxy| proxy,
+    )
+    .await?;
+    assert_pseudonym(&headers["x-forwarded-for"], id)?;
+    assert_eq!(headers["forwarded"], format!("for=\"_{id}\""));
+    assert_eq!(headers["x-forwarded-proto"], "https");
+    assert!(!headers.contains_key("x-forwarded-host"));
+    assert!(!headers.contains_key("x-real-ip"));
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_forwarded_headers_pass_through() -> Result {
+    let (_, headers) = forwarded_headers_at_origin(
+        |_| ForwardedHeaders::PassThrough,
+        |origin| origin,
+        |proxy| proxy,
+    )
+    .await?;
+    assert_eq!(headers["x-forwarded-for"], "127.0.0.1");
+    assert_eq!(headers["forwarded"], "for=127.0.0.1");
+    assert_eq!(headers["x-forwarded-proto"], "http");
+    assert_eq!(headers["x-forwarded-host"], "visitor.example");
+    assert_eq!(headers["x-real-ip"], "127.0.0.1");
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_trusted_endpoints_keep_forwarded_headers() -> Result {
+    let (id, headers) = forwarded_headers_at_origin(
+        |id| ForwardedHeaders::Trust([id].into()),
+        |origin| origin,
+        |proxy| proxy,
+    )
+    .await?;
+    let (client, peer) = headers["x-forwarded-for"]
+        .split_once(", ")
+        .expect("pseudonym appended");
+    assert_eq!(client, "127.0.0.1");
+    assert_pseudonym(peer, id)?;
+    assert_eq!(
+        headers["forwarded"],
+        format!("for=127.0.0.1, for=\"_{id}\"")
+    );
+    assert_eq!(headers["x-forwarded-proto"], "http");
+    assert_eq!(headers["x-forwarded-host"], "visitor.example");
+    assert_eq!(headers["x-real-ip"], "127.0.0.1");
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_downstream_forwards_the_h1_host_if_on() -> Result {
+    for (is_enabled, host) in [(true, Some("visitor.example")), (false, None)] {
+        let (_, headers) = forwarded_headers_at_origin(
+            |_| ForwardedHeaders::PassThrough,
+            |origin| origin,
+            |proxy| proxy.with_forwarded_host(is_enabled),
+        )
+        .await?;
+        assert_eq!(headers.get("x-forwarded-host").map(String::as_str), host);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_downstream_forwards_the_h2_authority_as_host() -> Result {
+    let request = http::Request::get("http://visitor.example/")
+        .version(http::Version::HTTP_2)
+        .body(http_body_util::Empty::new())
+        .anyerr()?;
+    let host = forwarded_host_at_origin(true, request).await?;
+    assert_eq!(host.as_deref(), Some("visitor.example"));
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_downstream_replaces_a_client_forwarded_host() -> Result {
+    for (is_enabled, expected) in [(true, Some("visitor.example")), (false, None)] {
+        for version in [http::Version::HTTP_11, http::Version::HTTP_2] {
+            let request = match version {
+                http::Version::HTTP_2 => http::Request::get("http://visitor.example/"),
+                _ => http::Request::get("/").header(http::header::HOST, "visitor.example"),
+            }
+            .version(version)
+            .header("x-forwarded-host", "chosen.example")
+            .body(http_body_util::Empty::new())
+            .anyerr()?;
+            let host = forwarded_host_at_origin(is_enabled, request).await?;
+            assert_eq!(host.as_deref(), expected, "{version:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_absolute_authority_forwards_the_h2_authority_as_host() -> Result {
+    let (parts, ()) = http::Request::get("https://visitor.example/path")
+        .version(http::Version::HTTP_2)
+        .header("x-forwarded-host", "chosen.example")
+        .body(())
+        .anyerr()?
+        .into_parts();
+    let mut req = HttpRequest::from_parts(parts);
+    req.set_absolute_http_authority(Authority::new("example.com".to_owned(), 80))?;
+    assert_eq!(req.headers["x-forwarded-host"], "visitor.example");
+    assert_eq!(req.headers[http::header::HOST], "example.com");
+    Ok(())
+}
+
 /// The default port stays out of the rewritten target and `Host`.
 #[test]
 fn test_absolute_authority_omits_default_port() -> Result {
@@ -2453,6 +2652,28 @@ mod origin_server {
                 let handler = |req: Request<hyper::body::Incoming>| async move {
                     let host = req.headers()[http::header::HOST].as_bytes().to_vec();
                     Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(host))))
+                };
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service_fn(handler))
+                    .await;
+            });
+        }
+    }
+
+    /// Returns the request's headers as `name: value` lines.
+    pub(super) async fn run_echo_headers(listener: TcpListener) {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::task::spawn(async move {
+                let handler = |req: Request<hyper::body::Incoming>| async move {
+                    let lines: String = req
+                        .headers()
+                        .iter()
+                        .map(|(name, value)| format!("{name}: {}\n", value.to_str().unwrap()))
+                        .collect();
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(lines))))
                 };
                 let _ = http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), service_fn(handler))

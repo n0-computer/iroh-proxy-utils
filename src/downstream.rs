@@ -41,7 +41,7 @@ pub use self::opts::{
 pub use crate::parse::SrcAddr;
 use crate::{
     ALPN, Authority, inc_by_delta,
-    parse::{HttpRequest, HttpResponse},
+    parse::{HttpRequest, HttpResponse, X_FORWARDED_HOST},
     traits::Prebufferable,
     util::{
         HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedRead, TrackedWrite, finish_or_reset,
@@ -73,6 +73,7 @@ pub(crate) mod opts;
 pub struct DownstreamProxy {
     pool: ConnectionPool,
     metrics: Arc<DownstreamMetrics>,
+    is_host_forwarded: bool,
 }
 
 impl DownstreamProxy {
@@ -109,7 +110,17 @@ impl DownstreamProxy {
         });
 
         let pool = ConnectionPool::new(endpoint, ALPN, pool_opts);
-        Self { pool, metrics }
+        Self {
+            pool,
+            metrics,
+            is_host_forwarded: true,
+        }
+    }
+
+    /// Sets whether [`Self::send_request`] sets `X-Forwarded-Host` or removes it, on by default.
+    pub fn with_forwarded_host(mut self, is_enabled: bool) -> Self {
+        self.is_host_forwarded = is_enabled;
+        self
     }
 
     /// Returns the downstream metrics tracker.
@@ -294,8 +305,10 @@ impl DownstreamProxy {
     /// Sends `request` to `destination` over iroh and returns the upstream's response.
     ///
     /// The request target is rewritten to absolute form for the destination's
-    /// authority, and the original `Host`, if any, moves to `X-Forwarded-Host`.
-    /// An `https` request URI keeps its scheme, and any other becomes `http`.
+    /// authority. `X-Forwarded-Host` is replaced by the original `Host`, or else
+    /// the URI authority, unless turned off with [`Self::with_forwarded_host`].
+    /// The caller filters the client's other forwarded headers. An `https`
+    /// request URI keeps its scheme, and any other becomes `http`.
     /// No `X-Forwarded-For` or `Via` is added. A request upgrading its
     /// connection, such as a WebSocket handshake or an HTTP/2 extended
     /// CONNECT, is joined with the upstream once the upgrade is accepted. The
@@ -332,6 +345,9 @@ impl DownstreamProxy {
         request
             .set_absolute_authority(scheme, destination.authority.clone())
             .map_err(|err| ProxyError::new(Some(StatusCode::BAD_REQUEST), err))?;
+        if !self.is_host_forwarded {
+            request.headers.remove(X_FORWARDED_HOST);
+        }
         self.count_accepted(flags);
         self.forward_request(destination.endpoint_id, request, body, upgrade, flags)
             .await
