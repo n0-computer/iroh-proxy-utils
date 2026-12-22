@@ -548,13 +548,9 @@ impl DownstreamProxy {
         if original_version == Version::HTTP_2 {
             join_cookies(&mut request.headers);
         }
-        let websocket_accept = match is_h2_extended_connect {
-            true => {
-                let accept = set_websocket_key(&mut request.headers)?;
-                Some(accept)
-            }
-            false => None,
-        };
+        let websocket_accept = is_h2_extended_connect
+            .then(|| set_websocket_key(&mut request.headers))
+            .transpose()?;
         // Now we shouldn't mutate the request anymore.
         let request = request;
 
