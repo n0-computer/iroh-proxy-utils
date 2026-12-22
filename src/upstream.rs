@@ -331,12 +331,17 @@ impl UpstreamProxy {
             return respond_and_finish(&mut downstream_send, response).await;
         }
 
-        let requested = req.kind.authority()?;
         let scheme = match &req.kind {
             HttpProxyRequestKind::Absolute { target, .. } => target.scheme().cloned(),
             HttpProxyRequestKind::Tunnel { .. } => None,
         }
         .unwrap_or(Scheme::HTTP);
+        if scheme != Scheme::HTTP && scheme != Scheme::HTTPS {
+            debug!(%scheme, "unsupported scheme");
+            let response = HttpResponse::new(StatusCode::BAD_REQUEST);
+            return respond_and_finish(&mut downstream_send, response).await;
+        }
+        let requested = req.kind.authority()?;
         // A proxy replaces `Host` with the target's authority (RFC 9112 Section 3.2.2).
         let host = HeaderValue::try_from(requested.to_uri_authority(&scheme)).anyerr()?;
         req.headers.insert(header::HOST, host);

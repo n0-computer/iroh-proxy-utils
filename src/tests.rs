@@ -969,6 +969,24 @@ async fn test_origin_receives_the_exact_request_target() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_refuses_schemes_other_than_http() -> Result {
+    let listener = TcpListener::bind("localhost:0").await?;
+    let port = listener.local_addr()?.port();
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    for scheme in ["ftp", "ws"] {
+        let head =
+            format!("GET {scheme}://localhost:{port}/ HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n");
+        let (response, _) = send_raw_to_upstream(upstream_id, &head).await?;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{scheme}");
+    }
+    let accepted = listener.accept().timeout(Duration::from_millis(200)).await;
+    assert!(accepted.is_err(), "the origin got a connection");
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// An `https` target gets 502 with TLS to origins off, or with a plain origin.
 #[tokio::test]
 #[traced_test]
