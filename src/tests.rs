@@ -2330,6 +2330,39 @@ async fn forwarded_headers_at_origin(
     origin: impl FnOnce(Origin) -> Origin,
     downstream: impl FnOnce(DownstreamProxy) -> DownstreamProxy,
 ) -> Result<(EndpointId, HashMap<String, String>)> {
+    let request = http::Request::get("/")
+        .header(http::header::HOST, "visitor.example")
+        .header("x-forwarded-for", "127.0.0.1")
+        .header("x-forwarded-proto", "http")
+        .header("x-real-ip", "127.0.0.1")
+        .header("forwarded", "for=127.0.0.1")
+        .body(http_body_util::Empty::new())
+        .anyerr()?;
+    headers_at_origin(policy, origin, downstream, request).await
+}
+
+/// Returns the `X-Forwarded-Host` an origin gets for `request`, with the option at `is_enabled`.
+async fn forwarded_host_at_origin(
+    is_enabled: bool,
+    request: http::Request<http_body_util::Empty<bytes::Bytes>>,
+) -> Result<Option<String>> {
+    let (_, mut headers) = headers_at_origin(
+        |_| ForwardedHeaders::PassThrough,
+        |origin| origin,
+        |proxy| proxy.with_forwarded_host(is_enabled),
+        request,
+    )
+    .await?;
+    Ok(headers.remove("x-forwarded-host"))
+}
+
+/// Returns the headers an origin gets for `request` sent with `send_request`, under `policy`.
+async fn headers_at_origin(
+    policy: impl FnOnce(EndpointId) -> ForwardedHeaders,
+    origin: impl FnOnce(Origin) -> Origin,
+    downstream: impl FnOnce(DownstreamProxy) -> DownstreamProxy,
+    request: http::Request<http_body_util::Empty<bytes::Bytes>>,
+) -> Result<(EndpointId, HashMap<String, String>)> {
     let listener = TcpListener::bind("localhost:0").await?;
     let origin_addr = listener.local_addr()?;
     let _origin_task =
@@ -2346,14 +2379,6 @@ async fn forwarded_headers_at_origin(
         .spawn();
     let site = Authority::new("site.example".to_owned(), 80);
     let destination = EndpointAuthority::new(router.endpoint().id(), site);
-    let request = http::Request::get("/")
-        .header(http::header::HOST, "visitor.example")
-        .header("x-forwarded-for", "127.0.0.1")
-        .header("x-forwarded-proto", "http")
-        .header("x-real-ip", "127.0.0.1")
-        .header("forwarded", "for=127.0.0.1")
-        .body(http_body_util::Empty::<bytes::Bytes>::new())
-        .anyerr()?;
     let response = proxy.send_request(&destination, request).await.anyerr()?;
     let body = http_body_util::BodyExt::collect(response.into_body())
         .await
@@ -2437,7 +2462,7 @@ async fn test_trusted_endpoints_keep_forwarded_headers() -> Result {
 
 #[tokio::test]
 #[traced_test]
-async fn test_downstream_forwarded_host_setting() -> Result {
+async fn test_downstream_forwards_the_h1_host_when_enabled() -> Result {
     for (is_enabled, host) in [(true, Some("visitor.example")), (false, None)] {
         let (_, headers) = forwarded_headers_at_origin(
             |_| ForwardedHeaders::PassThrough,
@@ -2447,6 +2472,53 @@ async fn test_downstream_forwarded_host_setting() -> Result {
         .await?;
         assert_eq!(headers.get("x-forwarded-host").map(String::as_str), host);
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_downstream_forwards_the_h2_authority_as_host() -> Result {
+    let request = http::Request::get("https://visitor.example/")
+        .version(http::Version::HTTP_2)
+        .body(http_body_util::Empty::new())
+        .anyerr()?;
+    let host = forwarded_host_at_origin(true, request).await?;
+    assert_eq!(host.as_deref(), Some("visitor.example"));
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_downstream_replaces_a_client_forwarded_host() -> Result {
+    for (is_enabled, expected) in [(true, Some("visitor.example")), (false, None)] {
+        for version in [http::Version::HTTP_11, http::Version::HTTP_2] {
+            let request = match version {
+                http::Version::HTTP_2 => http::Request::get("https://visitor.example/"),
+                _ => http::Request::get("/").header(http::header::HOST, "visitor.example"),
+            }
+            .version(version)
+            .header("x-forwarded-host", "chosen.example")
+            .body(http_body_util::Empty::new())
+            .anyerr()?;
+            let host = forwarded_host_at_origin(is_enabled, request).await?;
+            assert_eq!(host.as_deref(), expected, "{version:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_absolute_authority_forwards_the_h2_authority_as_host() -> Result {
+    let (parts, ()) = http::Request::get("https://visitor.example/path")
+        .version(http::Version::HTTP_2)
+        .header("x-forwarded-host", "chosen.example")
+        .body(())
+        .anyerr()?
+        .into_parts();
+    let mut req = HttpRequest::from_parts(parts);
+    req.set_absolute_http_authority(Authority::new("example.com".to_owned(), 80))?;
+    assert_eq!(req.headers["x-forwarded-host"], "visitor.example");
+    assert_eq!(req.headers[http::header::HOST], "example.com");
     Ok(())
 }
 
