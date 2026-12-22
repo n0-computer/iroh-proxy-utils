@@ -182,7 +182,9 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_util::future::FutureExt;
 
-    use super::{OriginTls, RequestBody, TimedConnector, is_loopback, pooled_client, tls_connector};
+    use super::{
+        OriginTls, RequestBody, TimedConnector, is_loopback, pooled_client, tls_connector,
+    };
 
     #[tokio::test]
     async fn test_connect_timeout_covers_the_tls_handshake() -> Result {
