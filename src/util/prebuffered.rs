@@ -29,19 +29,31 @@ pub struct Prebuffered<R> {
 
 impl<R: AsyncRead + Unpin + Send> Prebufferable for Prebuffered<R> {
     fn is_full(&self) -> bool {
-        Prebuffered::is_full(self)
+        self.buf.len() == self.max_len
     }
 
     fn buffer(&self) -> &[u8] {
-        Prebuffered::buffer(self)
+        &self.buf
     }
 
     fn discard(&mut self, n: usize) {
-        Prebuffered::discard(self, n)
+        let _ = self.buf.split_to(n.min(self.buf.len()));
     }
 
-    fn buffer_more(&mut self) -> impl Future<Output = io::Result<usize>> + Send {
-        Prebuffered::buffer_more(self)
+    async fn buffer_more(&mut self) -> io::Result<usize> {
+        let max = self.max_len.saturating_sub(self.buf.len());
+        let n = (&mut self.inner)
+            .take(max as u64)
+            .read_buf(&mut self.buf)
+            .await?;
+        if n == 0 {
+            Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "wanted to buffer more but stream closed",
+            ))
+        } else {
+            Ok(n)
+        }
     }
 }
 
@@ -60,40 +72,9 @@ impl<R: AsyncRead + Unpin> Prebuffered<R> {
         Self::new(inner, usize::MAX)
     }
 
-    /// Returns the unconsumed buffered bytes.
-    pub(crate) fn buffer(&self) -> &[u8] {
-        &self.buf[..]
-    }
-
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.buf.len()
-    }
-
-    pub(crate) fn is_full(&self) -> bool {
-        self.buf.len() == self.max_len
-    }
-
-    /// Discards up to `n` bytes from the front of the buffer.
-    pub(crate) fn discard(&mut self, n: usize) {
-        let _ = self.buf.split_to(n.min(self.buf.len()));
-    }
-
-    /// Buffers more data from the inner reader.
-    pub(crate) async fn buffer_more(&mut self) -> io::Result<usize> {
-        let max = self.max_len.saturating_sub(self.buf.len());
-        let n = (&mut self.inner)
-            .take(max as u64)
-            .read_buf(&mut self.buf)
-            .await?;
-        if n == 0 {
-            Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "wanted to buffer more but stream closed",
-            ))
-        } else {
-            Ok(n)
-        }
     }
 
     /// Returns the buffer and the inner reader.
