@@ -7,6 +7,7 @@ use std::{
 };
 
 use http::{StatusCode, Uri, uri::Scheme};
+use http_body_util::BodyExt;
 use hyper_util::rt::TokioExecutor;
 use iroh::{
     Endpoint, EndpointId,
@@ -711,7 +712,7 @@ async fn test_http_reverse_refuses_ambiguous_hosts_and_origins() -> Result {
 #[traced_test]
 async fn test_http_reverse_checks_the_h2_authority() -> Result {
     use bytes::Bytes;
-    use http_body_util::{BodyExt, Empty};
+    use http_body_util::Empty;
     use hyper::Request;
 
     let listener = TcpListener::bind("localhost:0").await?;
@@ -2456,7 +2457,7 @@ async fn test_listener_closes_clients_without_a_request_head() -> Result {
 #[traced_test]
 async fn test_listener_keeps_long_streams() -> Result {
     use bytes::Bytes;
-    use http_body_util::{BodyExt, Empty};
+    use http_body_util::Empty;
     use hyper::Request;
 
     let listener = TcpListener::bind("localhost:0").await?;
@@ -2692,7 +2693,7 @@ async fn test_forward_and_reverse_combined() -> Result {
 #[traced_test]
 async fn h2_multiple_connect_requests_single_connection() -> Result<()> {
     use bytes::Bytes;
-    use http_body_util::{BodyExt, Full};
+    use http_body_util::Full;
     use hyper::Request;
 
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
@@ -3241,7 +3242,7 @@ async fn test_websocket_upgrades_check_the_switched_protocol() -> Result {
 #[traced_test]
 async fn test_downstream_joins_h2_cookies() -> Result {
     use bytes::Bytes;
-    use http_body_util::{BodyExt, Empty};
+    use http_body_util::Empty;
     use hyper::Request;
 
     let listener = TcpListener::bind("localhost:0").await?;
@@ -3526,7 +3527,7 @@ async fn test_uds_http1_reverse() -> Result {
 #[traced_test]
 async fn test_uds_http2_reverse() -> Result<()> {
     use bytes::Bytes;
-    use http_body_util::{BodyExt, Full};
+    use http_body_util::Full;
     use hyper::Request;
     use hyper_util::rt::TokioIo;
 
@@ -3595,10 +3596,7 @@ async fn test_send_request() -> Result {
             .anyerr()?;
         let response = proxy.send_request(&destination, request).await.anyerr()?;
         assert_eq!(response.status(), StatusCode::OK);
-        let body = http_body_util::BodyExt::collect(response.into_body())
-            .await
-            .anyerr()?
-            .to_bytes();
+        let body = response.into_body().collect().await.anyerr()?.to_bytes();
         assert_eq!(&body[..], b"origin POST /send/path: hello");
     }
     upstream_router.shutdown().await.anyerr()?;
@@ -3735,10 +3733,7 @@ async fn test_send_request_with_boxed_error_body() -> Result {
     let body = http_body_util::combinators::BoxBody::new(body);
     let request = http::Request::post("/boxed").body(body).anyerr()?;
     let response = proxy.send_request(&destination, request).await.anyerr()?;
-    let body = http_body_util::BodyExt::collect(response.into_body())
-        .await
-        .anyerr()?
-        .to_bytes();
+    let body = response.into_body().collect().await.anyerr()?.to_bytes();
     assert_eq!(&body[..], b"origin POST /boxed: boxed");
     upstream_router.shutdown().await.anyerr()?;
     Ok(())
@@ -3768,10 +3763,7 @@ async fn test_downstream_filters_hop_by_hop_headers() -> Result {
         .body(http_body_util::Empty::<bytes::Bytes>::new())
         .anyerr()?;
     let response = proxy.send_request(&destination, request).await.anyerr()?;
-    let body = http_body_util::BodyExt::collect(response.into_body())
-        .await
-        .anyerr()?
-        .to_bytes();
+    let body = response.into_body().collect().await.anyerr()?.to_bytes();
     assert_eq!(
         &body[..],
         b"forwarded,host,proxy-authorization,x-forwarded-for"
@@ -3931,11 +3923,7 @@ async fn test_cut_off_response_body_is_an_error() -> Result {
         .anyerr()?;
     let response = proxy.send_request(&destination, request).await.anyerr()?;
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(
-        http_body_util::BodyExt::collect(response.into_body())
-            .await
-            .is_err()
-    );
+    assert!(response.into_body().collect().await.is_err());
     upstream_router.shutdown().await.anyerr()?;
     Ok(())
 }
@@ -4061,7 +4049,6 @@ async fn test_cancelled_request_body_never_completes() -> Result {
 #[tokio::test]
 #[traced_test]
 async fn test_send_request_forwards_bodies_without_framing() -> Result {
-    use http_body_util::BodyExt;
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
     let destination = EndpointAuthority::new(
@@ -4118,10 +4105,7 @@ async fn test_send_request_keeps_an_https_scheme() -> Result {
             .body(http_body_util::Empty::<bytes::Bytes>::new())
             .anyerr()?;
         let response = proxy.send_request(&destination, request).await.anyerr()?;
-        let body = http_body_util::BodyExt::collect(response.into_body())
-            .await
-            .anyerr()?
-            .to_bytes();
+        let body = response.into_body().collect().await.anyerr()?.to_bytes();
         assert_eq!(&body[..], target.as_bytes(), "{uri}");
     }
     upstream_router.shutdown().await.anyerr()?;
@@ -4180,10 +4164,7 @@ async fn test_remapped_requests_get_the_origin_host() -> Result {
             .body(http_body_util::Empty::<bytes::Bytes>::new())
             .anyerr()?;
         let response = proxy.send_request(&destination, request).await.anyerr()?;
-        let body = http_body_util::BodyExt::collect(response.into_body())
-            .await
-            .anyerr()?
-            .to_bytes();
+        let body = response.into_body().collect().await.anyerr()?.to_bytes();
         assert_eq!(&body[..], expected.as_bytes());
         assert!(metrics.get(&site).is_none());
         assert_eq!(metrics.get(&target).map(|m| m.accepted_requests()), Some(1));
@@ -4232,10 +4213,7 @@ async fn test_origin_at_an_address_receives_the_requested_host() -> Result {
         .body(http_body_util::Empty::<bytes::Bytes>::new())
         .anyerr()?;
     let response = proxy.send_request(&destination, request).await.anyerr()?;
-    let body = http_body_util::BodyExt::collect(response.into_body())
-        .await
-        .anyerr()?
-        .to_bytes();
+    let body = response.into_body().collect().await.anyerr()?.to_bytes();
     assert_eq!(&body[..], b"site.example");
     router.shutdown().await.anyerr()?;
     Ok(())
@@ -4477,10 +4455,7 @@ async fn headers_at_origin(
     let site = Authority::new("site.example".to_owned(), 80)?;
     let destination = EndpointAuthority::new(router.endpoint().id(), site);
     let response = proxy.send_request(&destination, request).await.anyerr()?;
-    let body = http_body_util::BodyExt::collect(response.into_body())
-        .await
-        .anyerr()?
-        .to_bytes();
+    let body = response.into_body().collect().await.anyerr()?.to_bytes();
     let headers = String::from_utf8_lossy(&body)
         .lines()
         .filter_map(|line| line.split_once(": "))
@@ -4831,10 +4806,7 @@ mod tls {
                 .await
                 .anyerr()?;
             assert_eq!(response.status(), status, "{uri}");
-            let received = http_body_util::BodyExt::collect(response.into_body())
-                .await
-                .anyerr()?
-                .to_bytes();
+            let received = response.into_body().collect().await.anyerr()?.to_bytes();
             assert_eq!(&received[..], body, "{uri}");
         }
         router.shutdown().await.anyerr()?;
@@ -4978,8 +4950,6 @@ async fn test_direct_responses_claiming_a_handoff_get_500() -> Result {
 #[tokio::test]
 #[traced_test]
 async fn test_listener_forwards_the_body_of_a_refused_connect() -> Result {
-    use http_body_util::BodyExt;
-
     let (router, upstream_id, _) =
         spawn_upstream_proxy_with_auth(RespondWith(StatusCode::FORBIDDEN)).await?;
     let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
