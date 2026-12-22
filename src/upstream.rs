@@ -120,7 +120,9 @@ const DEFAULT_MAX_TOTAL_STREAMS: usize = 512;
 /// An origin has 60 s for the response head and no limit between body chunks,
 /// so server-sent events stay open. See [`Self::with_response_head_timeout`]
 /// and [`Self::with_response_body_timeout`]. Uploads have no limit unless
-/// [`Self::with_request_body_timeout`] sets one.
+/// [`Self::with_request_body_timeout`] sets one. Tunnels and upgraded
+/// connections have no idle limit unless [`Self::with_tunnel_idle_timeout`]
+/// sets one.
 ///
 /// # Resolution
 ///
