@@ -13,6 +13,8 @@ use tokio::io;
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
+#[cfg(feature = "downstream")]
+use crate::downstream::SrcAddr;
 use crate::traits::Prebufferable;
 
 pub(crate) const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
@@ -389,6 +391,7 @@ impl HttpRequest {
     /// # Errors
     ///
     /// Fails as [`Self::set_forwarded_for`] does.
+    #[cfg(feature = "downstream")]
     pub fn set_forwarded_for_if_tcp(
         &mut self,
         src_addr: SrcAddr,
@@ -719,18 +722,6 @@ impl HttpResponse {
         reader.discard(len);
         Ok(response)
     }
-}
-
-/// Source address for downstream client streams.
-#[derive(derive_more::From, Debug, Clone, derive_more::Display)]
-pub enum SrcAddr {
-    /// A TCP source address.
-    #[display("{_0}")]
-    Tcp(SocketAddr),
-    /// A Unix domain socket source address.
-    #[cfg(unix)]
-    #[display("Unix({_0:?})")]
-    Unix(std::os::unix::net::SocketAddr),
 }
 
 /// Returns whether `host` is a DNS name or an IPv4 literal, with an optional final dot.

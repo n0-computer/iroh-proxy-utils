@@ -59,7 +59,6 @@ mod util;
 
 pub use parse::{
     Authority, HttpProxyRequest, HttpProxyRequestKind, HttpRequest, HttpRequestKind, HttpResponse,
-    SrcAddr,
 };
 pub use proxy_status::{DOWNSTREAM_PROXY_NAME, UPSTREAM_PROXY_NAME};
 

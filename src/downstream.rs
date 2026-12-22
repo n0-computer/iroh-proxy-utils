@@ -2,6 +2,7 @@ use std::{
     convert::Infallible,
     fmt::Debug,
     io,
+    net::SocketAddr,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
@@ -45,7 +46,6 @@ pub use self::opts::{
     Deny, ErrorResponder, HttpProxyOpts, PoolOpts, ProxyMode, RequestHandler, RequestHandlerChain,
     StaticForwardProxy, StaticReverseProxy,
 };
-pub use crate::parse::SrcAddr;
 use crate::{
     ALPN, Authority, inc_by_delta,
     parse::{
@@ -847,6 +847,18 @@ impl SplittableStream for tokio::net::UnixStream {
     ) {
         tokio::net::UnixStream::split(self)
     }
+}
+
+/// Source address for downstream client streams.
+#[derive(derive_more::From, Debug, Clone, derive_more::Display)]
+pub enum SrcAddr {
+    /// A TCP source address.
+    #[display("{_0}")]
+    Tcp(SocketAddr),
+    /// A Unix domain socket source address.
+    #[cfg(unix)]
+    #[display("Unix({_0:?})")]
+    Unix(std::os::unix::net::SocketAddr),
 }
 
 /// Bidirectional QUIC streams for an established tunnel.
