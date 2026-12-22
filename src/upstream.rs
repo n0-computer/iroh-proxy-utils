@@ -611,10 +611,10 @@ impl OriginClient {
     /// Sends `request`, over TLS for an `https` target if TLS is enabled.
     fn request(&self, request: Request<RequestBody>) -> ResponseFuture {
         #[cfg(feature = "origin-tls")]
-        if request.uri().scheme() == Some(&Scheme::HTTPS) {
-            if let Some(tls) = &self.tls {
-                return tls.request(request);
-            }
+        if request.uri().scheme() == Some(&Scheme::HTTPS)
+            && let Some(tls) = &self.tls
+        {
+            return tls.request(request);
         }
         // The plain client fails on an `https` target.
         self.plain.request(request)
