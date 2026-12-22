@@ -1089,10 +1089,7 @@ where
         .and_then(|value| value.to_str().ok()?.parse().ok());
     let stream = TrackedStream::new(ReaderStream::new(body), length, outcome, upload);
     let body = StreamBody::new(stream.map_ok(Frame::data)).boxed();
-    let mut hyper_response = Response::new(body);
-    *hyper_response.status_mut() = response.status;
-    *hyper_response.headers_mut() = response.headers;
-    hyper_response
+    bodiless_response(response).map(|_| body)
 }
 
 /// Spawns the upload of `body` to `send`, cut off once the returned guard drops.
