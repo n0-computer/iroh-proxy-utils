@@ -626,13 +626,8 @@ impl DownstreamProxy {
                 "received response header from upstream"
             );
             if response.status == StatusCode::SWITCHING_PROTOCOLS {
-                let error_type = ProxyErrorType::HttpProtocolError;
                 let err = anyerr!("Upstream switched protocols unasked");
-                return Err(ProxyError::with_cause(
-                    StatusCode::BAD_GATEWAY,
-                    error_type,
-                    err,
-                ));
+                return Err(ProxyError::protocol_error(err));
             }
             response_to_hyper(response, &request.method, upstream_recv, upload, outcome)
         };
@@ -783,13 +778,8 @@ fn check_websocket_handshake(
     match is_accepted && is_offered {
         true => Ok(()),
         false => {
-            let error_type = ProxyErrorType::HttpProtocolError;
             let err = anyerr!("Origin did not complete the WebSocket handshake");
-            Err(ProxyError::with_cause(
-                StatusCode::BAD_GATEWAY,
-                error_type,
-                err,
-            ))
+            Err(ProxyError::protocol_error(err))
         }
     }
 }
@@ -929,6 +919,13 @@ impl ProxyError {
             Some(StatusCode::BAD_GATEWAY) | None => ProxyErrorType::ConnectionTerminated,
             Some(_) => ProxyErrorType::ProxyInternalError,
         }
+    }
+
+    /// Creates a 502 Bad Gateway for an upstream response breaking the protocol.
+    #[track_caller]
+    fn protocol_error(source: impl Into<AnyError>) -> Self {
+        let error_type = ProxyErrorType::HttpProtocolError;
+        Self::with_cause(StatusCode::BAD_GATEWAY, error_type, source)
     }
 
     fn gateway_timeout(source: impl Into<AnyError>) -> Self {
