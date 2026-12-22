@@ -1976,7 +1976,7 @@ async fn test_downstream_adds_proxy_status_if_on() -> Result {
     let denied = "iroh-proxy-downstream; error=http_request_denied";
     for (is_enabled, expected) in [(true, Some(denied)), (false, None)] {
         let routes = HashMap::new();
-        let opts = HttpProxyOpts::new(SubdomainRouter { routes }).proxy_status(is_enabled);
+        let opts = HttpProxyOpts::new(SubdomainRouter { routes }).with_proxy_status(is_enabled);
         let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(ProxyMode::Http(opts)).await?;
         let res = reqwest::Client::new()
             .get(format!("http://{proxy_addr}/path"))
@@ -1997,7 +1997,8 @@ async fn test_downstream_forwards_the_upstream_proxy_status_if_on() -> Result {
     let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(DenyAll).await?;
     let denied = "iroh-proxy-upstream; error=http_request_denied";
     for (is_enabled, expected) in [(true, Some(denied)), (false, None)] {
-        let opts = HttpProxyOpts::new(StaticForwardProxy(upstream_id)).proxy_status(is_enabled);
+        let opts =
+            HttpProxyOpts::new(StaticForwardProxy(upstream_id)).with_proxy_status(is_enabled);
         let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(ProxyMode::Http(opts)).await?;
         let client = reqwest::Client::builder()
             .proxy(reqwest::Proxy::http(format!("http://{proxy_addr}")).anyerr()?)
@@ -4218,7 +4219,7 @@ async fn test_remapped_requests_get_the_origin_host() -> Result {
     for (origin, expected) in [
         (Origin::new(origin.clone()), origin_addr.to_string()),
         (
-            Origin::new(origin.clone()).preserve_host(),
+            Origin::new(origin.clone()).with_preserved_host(),
             "site.example".to_owned(),
         ),
         (
@@ -4253,7 +4254,7 @@ async fn test_preserved_host_is_the_request_target() -> Result {
     let _origin_task = AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_host(listener)));
     let origin = Authority::from_authority_str(&origin_addr.to_string())?;
     let (router, upstream_id, _) =
-        spawn_upstream_proxy_with_auth(Remap(Origin::new(origin).preserve_host())).await?;
+        spawn_upstream_proxy_with_auth(Remap(Origin::new(origin).with_preserved_host())).await?;
     let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
     let mut stream = TcpStream::connect(proxy_addr).await?;
@@ -4276,7 +4277,7 @@ async fn test_origin_at_an_address_receives_the_requested_host() -> Result {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let origin_addr = listener.local_addr()?;
     let _origin_task = AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_host(listener)));
-    let origin = Origin::from(origin_addr).preserve_host();
+    let origin = Origin::from(origin_addr).with_preserved_host();
     let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let site = Authority::new("site.example".to_owned(), 80)?;

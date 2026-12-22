@@ -74,8 +74,8 @@ pub enum ProxyMode {
 pub struct HttpProxyOpts {
     #[debug("DynRequestHandler")]
     pub(crate) request_handler: Arc<DynRequestHandler<'static>>,
-    #[debug("{:?}", response_writer.as_ref().map(|_| "DynWriteErrorResponse"))]
-    response_writer: Option<Arc<DynErrorResponder<'static>>>,
+    #[debug("{:?}", error_responder.as_ref().map(|_| "DynErrorResponder"))]
+    error_responder: Option<Arc<DynErrorResponder<'static>>>,
     pub(crate) is_proxy_status_enabled: bool,
 }
 
@@ -84,7 +84,7 @@ impl HttpProxyOpts {
     pub fn new(request_handler: impl RequestHandler + 'static) -> Self {
         Self {
             request_handler: DynRequestHandler::new_arc(request_handler),
-            response_writer: None,
+            error_responder: None,
             is_proxy_status_enabled: true,
         }
     }
@@ -93,27 +93,27 @@ impl HttpProxyOpts {
     ///
     /// When proxy errors occur, this responder generates the HTTP response
     /// sent to the client. If not set, a minimal empty response is used.
-    pub fn error_responder(mut self, writer: impl ErrorResponder + 'static) -> Self {
-        self.response_writer = Some(DynErrorResponder::new_arc(writer));
+    pub fn with_error_responder(mut self, responder: impl ErrorResponder + 'static) -> Self {
+        self.error_responder = Some(DynErrorResponder::new_arc(responder));
         self
     }
 
     /// Sets whether the proxy adds `Proxy-Status` to its error responses, on by default.
     ///
     /// The upstream's `Proxy-Status` is kept when on and removed when off.
-    pub fn proxy_status(mut self, is_enabled: bool) -> Self {
+    pub fn with_proxy_status(mut self, is_enabled: bool) -> Self {
         self.is_proxy_status_enabled = is_enabled;
         self
     }
 
     /// Returns the response to `err`, with a `Proxy-Status` if enabled and the responder set none.
     pub(crate) async fn error_response(&self, err: &ProxyError) -> hyper::Response<ResponseBody> {
-        let response_writer: &DynErrorResponder = match self.response_writer.as_ref() {
-            Some(writer) => writer.as_ref(),
-            None => DynErrorResponder::from_ref(&DefaultResponseWriter),
+        let error_responder: &DynErrorResponder = match self.error_responder.as_ref() {
+            Some(responder) => responder.as_ref(),
+            None => DynErrorResponder::from_ref(&DefaultErrorResponder),
         };
         let status = err.response_status().unwrap_or(StatusCode::BAD_GATEWAY);
-        let mut response = response_writer.error_response(status).await;
+        let mut response = error_responder.error_response(status).await;
         if self.is_proxy_status_enabled {
             response
                 .headers_mut()
@@ -129,7 +129,7 @@ impl HttpProxyOpts {
 ///
 /// Implement this trait to customize error pages shown to clients when
 /// proxy operations fail. The proxy adds an RFC 9209 `Proxy-Status` to the
-/// response unless it carries one or [`HttpProxyOpts::proxy_status`] is off.
+/// response unless it carries one or [`HttpProxyOpts::with_proxy_status`] is off.
 pub trait ErrorResponder: Send + Sync {
     /// Generates an HTTP response for the given error status code.
     fn error_response<'a>(
@@ -138,8 +138,8 @@ pub trait ErrorResponder: Send + Sync {
     ) -> impl Future<Output = hyper::Response<ResponseBody>> + Send + 'a;
 }
 
-pub(crate) struct DefaultResponseWriter;
-impl ErrorResponder for DefaultResponseWriter {
+pub(crate) struct DefaultErrorResponder;
+impl ErrorResponder for DefaultErrorResponder {
     async fn error_response(&self, status: StatusCode) -> hyper::Response<ResponseBody> {
         let body = http_body_util::Empty::new().map_err(infallible_to_io);
         let mut res = hyper::Response::new(body.boxed());

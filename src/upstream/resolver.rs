@@ -71,7 +71,7 @@ impl From<Origin> for Resolution {
 /// # async fn resolve(requested: Authority) -> Option<Origin> {
 /// let mut addrs = tokio::net::lookup_host(requested.to_string()).await.ok()?;
 /// let addr = addrs.find(|addr| !addr.ip().is_loopback())?;
-/// Some(Origin::from(addr).preserve_host())
+/// Some(Origin::from(addr).with_preserved_host())
 /// # }
 /// ```
 ///
@@ -139,7 +139,7 @@ impl Origin {
     /// Sends the authority the downstream proxy named as `Host`.
     ///
     /// This is Apache's `ProxyPreserveHost On`, and the default of Caddy and Envoy.
-    pub fn preserve_host(mut self) -> Self {
+    pub fn with_preserved_host(mut self) -> Self {
         self.host = HostRewrite::Preserve;
         self
     }

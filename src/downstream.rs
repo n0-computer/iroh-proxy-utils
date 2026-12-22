@@ -400,8 +400,8 @@ impl DownstreamProxy {
     ///
     /// Refusals from the upstream, such as 403 Forbidden from its resolver,
     /// arrive as responses with an RFC 9209 `Proxy-Status`.
-    /// [`HttpProxyOpts::proxy_status`] does not apply here, so the caller keeps
-    /// or removes the header.
+    /// [`HttpProxyOpts::with_proxy_status`] does not apply here, so the caller
+    /// keeps or removes the header.
     ///
     /// # Errors
     ///
