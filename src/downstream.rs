@@ -16,6 +16,7 @@ use hyper::{
     Request, Response,
     body::{Body, Frame, Incoming},
     service::service_fn,
+    upgrade::OnUpgrade,
 };
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
@@ -525,7 +526,7 @@ impl DownstreamProxy {
         destination: EndpointId,
         mut request: HttpRequest,
         body: B,
-        upgrade: Option<hyper::upgrade::OnUpgrade>,
+        upgrade: Option<OnUpgrade>,
         flags: RequestFlags,
         permit: Option<Arc<OwnedSemaphorePermit>>,
     ) -> Result<Response<ResponseBody>, ProxyError>
@@ -662,15 +663,7 @@ impl DownstreamProxy {
 /// an extended CONNECT for a protocol other than WebSocket.
 fn split_request<B: Body>(
     mut request: Request<B>,
-) -> Result<
-    (
-        HttpRequest,
-        B,
-        Option<hyper::upgrade::OnUpgrade>,
-        RequestFlags,
-    ),
-    ProxyError,
-> {
+) -> Result<(HttpRequest, B, Option<OnUpgrade>, RequestFlags), ProxyError> {
     // hyper removes only the chunked framing, so the marker would drop any other coding.
     is_chunked(request.headers()).map_err(|status| {
         let error_type = ProxyErrorType::HttpRequestError;
@@ -1166,7 +1159,7 @@ where
 }
 
 async fn forward_hyper_upgrade(
-    upgrade_fut: hyper::upgrade::OnUpgrade,
+    upgrade_fut: OnUpgrade,
     mut upstream_recv: impl AsyncRead + Send + Unpin,
     mut upstream_send: impl AsyncWrite + Send + Unpin,
 ) -> Result<()> {
