@@ -13,7 +13,7 @@ use n0_error::{AnyError, Result};
 
 use crate::{
     downstream::{EndpointAuthority, ProxyError, ResponseBody, SrcAddr, infallible_to_io},
-    parse::HttpRequest,
+    parse::{HttpRequest, parse_port},
     proxy_status::{DOWNSTREAM_PROXY_NAME, PROXY_STATUS},
 };
 
@@ -210,6 +210,8 @@ impl RequestHandler for StaticForwardProxy {
 /// Validates that requests use origin-form (`/path`) and rejects:
 /// - CONNECT requests (not supported in reverse proxy mode)
 /// - Absolute-form requests in HTTP/1.x (forward proxy requests)
+/// - A request without a single valid `Host`, with 400, or for HTTP/2 a `Host`
+///   other than the authority
 /// - A `Host` with a DNS name other than `localhost`, with 421, against DNS rebinding
 /// - An `Origin` of another site, with 403, against cross-site requests
 ///
@@ -246,40 +248,67 @@ impl RequestHandler for StaticReverseProxy {
 
 /// Refuses a request a web page sent through DNS rebinding or from another site.
 fn check_local_request(req: &HttpRequest) -> Result<(), Deny> {
-    let authority = match req.version >= http::Version::HTTP_2 {
-        true => req.uri.authority().cloned(),
-        false => req
-            .header_str(header::HOST)
-            .and_then(|host| Authority::from_str(host).ok()),
-    };
+    let authority = local_request_authority(req)?;
     // A rebinding page sends its own DNS name, while IP literals need no lookup.
-    let is_local = authority.as_ref().is_none_or(|authority| {
-        is_local_name(authority.host()) || parse_ip(authority.host()).is_some()
-    });
-    if !is_local {
+    if !is_local_name(authority.host()) && parse_ip(authority.host()).is_none() {
         return Err(Deny::new(
             StatusCode::MISDIRECTED_REQUEST,
             "Host is not a local name",
         ));
     }
-    let Some(origin) = req.headers.get(header::ORIGIN) else {
-        return Ok(());
+    for origin in req.headers.get_all(header::ORIGIN) {
+        let origin = origin
+            .to_str()
+            .ok()
+            .and_then(|origin| Uri::from_str(origin).ok())
+            .and_then(|origin| origin.authority().cloned());
+        let is_allowed = origin.is_some_and(|origin| {
+            is_local_name(origin.host())
+                || parse_ip(origin.host()).is_some_and(|ip| ip.is_loopback())
+                || origin.as_str().eq_ignore_ascii_case(authority.as_str())
+        });
+        if !is_allowed {
+            return Err(Deny::new(StatusCode::FORBIDDEN, "Origin is another site"));
+        }
+    }
+    Ok(())
+}
+
+/// Returns the authority `req` names.
+///
+/// Fails without a single valid `Host` before HTTP/2, as RFC 9112 Section 3.2
+/// asks, and on an HTTP/2 `Host` naming another authority.
+fn local_request_authority(req: &HttpRequest) -> Result<Authority, Deny> {
+    let mut hosts = req.headers.get_all(header::HOST).iter();
+    let host = hosts.next();
+    if hosts.next().is_some() {
+        return Err(Deny::bad_request("More than one Host"));
+    }
+    let host = host
+        .map(|host| {
+            let host = host.to_str().ok().and_then(|host| host.parse().ok());
+            host.ok_or_else(|| Deny::bad_request("Invalid Host"))
+        })
+        .transpose()?;
+    let authority = match req.version >= http::Version::HTTP_2 {
+        true => req.uri.authority().cloned(),
+        false => None,
     };
-    let origin = origin
-        .to_str()
-        .ok()
-        .and_then(|origin| Uri::from_str(origin).ok())
-        .and_then(|origin| origin.authority().cloned());
-    let is_allowed = origin.is_some_and(|origin| {
-        is_local_name(origin.host())
-            || parse_ip(origin.host()).is_some_and(|ip| ip.is_loopback())
-            || authority
-                .as_ref()
-                .is_some_and(|authority| origin.as_str().eq_ignore_ascii_case(authority.as_str()))
-    });
-    match is_allowed {
-        true => Ok(()),
-        false => Err(Deny::new(StatusCode::FORBIDDEN, "Origin is another site")),
+    let authority = match (authority, host) {
+        (Some(authority), Some(host))
+            if !host.as_str().eq_ignore_ascii_case(authority.as_str()) =>
+        {
+            return Err(Deny::bad_request("Host differs from the authority"));
+        }
+        (Some(authority), _) | (None, Some(authority)) => authority,
+        (None, None) => return Err(Deny::bad_request("Missing Host")),
+    };
+    let is_valid = !authority.host().is_empty()
+        && !authority.as_str().contains('@')
+        && parse_port(&authority).is_ok();
+    match is_valid {
+        true => Ok(authority),
+        false => Err(Deny::bad_request("Invalid Host")),
     }
 }
 

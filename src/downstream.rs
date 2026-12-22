@@ -333,9 +333,10 @@ impl DownstreamProxy {
     /// gets 502 Bad Gateway.
     ///
     /// `X-Forwarded-Host` gets the original `Host`, or the URI authority if
-    /// there is no `Host`. [`Self::with_forwarded_host`] turns this off. The
-    /// caller filters the client's other forwarded headers, and no
-    /// `X-Forwarded-For` or `Via` is added.
+    /// there is no `Host`. For HTTP/2 the URI authority comes first.
+    /// [`Self::with_forwarded_host`] turns this off. The caller filters the
+    /// client's other forwarded headers, and no `X-Forwarded-For` or `Via` is
+    /// added.
     ///
     /// A WebSocket handshake, an HTTP/2 extended CONNECT or another upgrade is
     /// joined with the upstream once the upstream accepts it. The join needs
@@ -391,6 +392,13 @@ impl DownstreamProxy {
         opts: &HttpProxyOpts,
     ) -> Result<Response<ResponseBody>, ProxyError> {
         debug!(?request, "incoming");
+        // Handlers check `Host` and `Origin`, and the hop-by-hop filter would remove them.
+        let is_end_to_end_named = connection_options(request.headers())
+            .any(|name| name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("origin"));
+        if is_end_to_end_named {
+            self.metrics.requests_denied.inc();
+            return Err(Deny::bad_request(anyerr!("Connection names Host or Origin")).into());
+        }
         let (mut request, body, upgrade, flags) = split_request(request);
         let destination = match opts
             .request_handler

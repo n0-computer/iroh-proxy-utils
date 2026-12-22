@@ -380,16 +380,18 @@ impl HttpRequest {
     /// Sets the request target URI and updates the `Host` header.
     ///
     /// Sets `X-Forwarded-Host` to the original `Host`, or to the original URI
-    /// authority if there is no `Host`, as in HTTP/2. Removes `X-Forwarded-Host`
-    /// if there is neither.
+    /// authority if there is no `Host`. For HTTP/2 the URI authority comes
+    /// first. Removes `X-Forwarded-Host` if there is neither.
     pub fn set_target(&mut self, target: Uri) -> Result<&mut Self, InvalidHeaderValue> {
-        let original_host = match self.headers.remove(header::HOST) {
-            Some(host) => Some(host),
-            None => self
-                .uri
-                .authority()
-                .map(|authority| HeaderValue::from_str(authority.as_str()))
-                .transpose()?,
+        let host = self.headers.remove(header::HOST);
+        let authority = self
+            .uri
+            .authority()
+            .map(|authority| HeaderValue::from_str(authority.as_str()))
+            .transpose()?;
+        let original_host = match self.version >= Version::HTTP_2 {
+            true => authority.or(host),
+            false => host.or(authority),
         };
         match original_host {
             Some(host) => self.headers.insert(X_FORWARDED_HOST, host),
@@ -698,7 +700,7 @@ pub enum SrcAddr {
 }
 
 /// Parses the port of `authority`, or returns `None` if it is absent or empty.
-fn parse_port(authority: &http::uri::Authority) -> Result<Option<u16>> {
+pub(crate) fn parse_port(authority: &http::uri::Authority) -> Result<Option<u16>> {
     // `port_u16` also gives `None` for an invalid port, and that would pass as the default.
     let host_and_port = authority
         .as_str()
