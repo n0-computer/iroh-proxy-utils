@@ -213,14 +213,46 @@ impl RequestHandler for StaticForwardProxy {
 /// - Absolute-form requests in HTTP/1.x (forward proxy requests)
 /// - A request without a single valid `Host`, with 400, or for HTTP/2 a `Host`
 ///   other than the authority
-/// - A `Host` with a DNS name other than `localhost`, with 421, against DNS rebinding
+/// - A `Host` with a DNS name other than `localhost` or an
+///   [allowed host](Self::with_allowed_hosts), with 421, against DNS rebinding
 /// - An `Origin` of another site, with 403, against cross-site requests
 ///
 /// The first two get [`Deny::no_match`], so a chain tries its next handler.
 ///
+/// `Origin: null` counts as another site. Sandboxed pages send it, and so do
+/// form posts from pages with `Referrer-Policy: no-referrer`.
+///
 /// Transforms requests to absolute-form for forwarding to the upstream proxy,
 /// and adds `X-Forwarded-For` and `Via` headers.
-pub struct StaticReverseProxy(pub EndpointAuthority);
+pub struct StaticReverseProxy {
+    destination: EndpointAuthority,
+    allowed_hosts: Vec<String>,
+}
+
+impl StaticReverseProxy {
+    /// Creates a handler routing every request to `destination`.
+    pub fn new(destination: EndpointAuthority) -> Self {
+        Self {
+            destination,
+            allowed_hosts: Vec::new(),
+        }
+    }
+
+    /// Sets the hosts accepted besides local names and loopback, none by default.
+    ///
+    /// The `Host` and the `Origin` check both accept them. Hosts compare
+    /// case-insensitively, without the port and a trailing dot.
+    pub fn with_allowed_hosts(
+        mut self,
+        hosts: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.allowed_hosts = hosts
+            .into_iter()
+            .map(|host| normalize_host(&host.into()))
+            .collect();
+        self
+    }
+}
 
 impl RequestHandler for StaticReverseProxy {
     async fn handle_request(
@@ -236,20 +268,26 @@ impl RequestHandler for StaticReverseProxy {
                 "Absolute-form request targets are not supported",
             ));
         }
-        check_local_request(req)?;
+        check_local_request(req, &self.allowed_hosts)?;
         req.set_forwarded_for_if_tcp(src_addr)?
             .set_via(VIA_PSEUDONYM)?
-            .set_absolute_http_authority(self.0.authority.clone())
+            .set_absolute_http_authority(self.destination.authority.clone())
             .map_err(|err| Deny::new(StatusCode::INTERNAL_SERVER_ERROR, err))?;
-        Ok(self.0.endpoint_id)
+        Ok(self.destination.endpoint_id)
     }
 }
 
 /// Refuses a request a web page sent through DNS rebinding or from another site.
-fn check_local_request(req: &HttpRequest) -> Result<(), Deny> {
+///
+/// `allowed_hosts` pass both checks, and must be normalized.
+fn check_local_request(req: &HttpRequest, allowed_hosts: &[String]) -> Result<(), Deny> {
     let authority = local_request_authority(req)?;
+    let is_allowed_host = |host: &str| allowed_hosts.contains(&normalize_host(host));
     // A rebinding page sends its own DNS name, while IP literals need no lookup.
-    if !is_local_name(authority.host()) && parse_ip(authority.host()).is_none() {
+    if !is_local_name(authority.host())
+        && parse_ip(authority.host()).is_none()
+        && !is_allowed_host(authority.host())
+    {
         return Err(Deny::new(
             StatusCode::MISDIRECTED_REQUEST,
             "Host is not a local name",
@@ -260,10 +298,13 @@ fn check_local_request(req: &HttpRequest) -> Result<(), Deny> {
             .to_str()
             .ok()
             .and_then(|origin| Uri::from_str(origin).ok())
+            // `null` parses as an authority without a scheme.
+            .filter(|origin| origin.scheme().is_some())
             .and_then(|origin| origin.authority().cloned());
         let is_allowed = origin.is_some_and(|origin| {
             is_local_name(origin.host())
                 || parse_ip(origin.host()).is_some_and(|ip| ip.is_loopback())
+                || is_allowed_host(origin.host())
                 || origin.as_str().eq_ignore_ascii_case(authority.as_str())
         });
         if !is_allowed {
@@ -317,6 +358,15 @@ fn is_local_name(host: &str) -> bool {
     host == "localhost" || host.ends_with(".localhost")
 }
 
+/// Returns `host` in lowercase, without the brackets of an IPv6 host and a trailing dot.
+fn normalize_host(host: &str) -> String {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
+}
+
 /// Parses an IP literal, with or without the brackets of an IPv6 host.
 fn parse_ip(host: &str) -> Option<IpAddr> {
     let host = host
@@ -338,7 +388,7 @@ fn parse_ip(host: &str) -> Option<IpAddr> {
 /// ```ignore
 /// let handler = RequestHandlerChain::default()
 ///     .push(StaticForwardProxy(upstream_id))
-///     .push(StaticReverseProxy(destination));
+///     .push(StaticReverseProxy::new(destination));
 /// ```
 #[derive(Default)]
 pub struct RequestHandlerChain(Vec<Box<DynRequestHandler<'static>>>);

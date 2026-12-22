@@ -245,7 +245,7 @@ async fn cmd_reverse_proxy(port: u16, upstream: EndpointId, origin: String) -> R
     let addr = listener.local_addr()?;
     let authority = Authority::from_authority_str(&origin)?;
     let destination = EndpointAuthority::new(upstream, authority);
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     println!("reverse proxy listening on {addr}");
     tokio::select! {
         res = proxy.forward_tcp_listener(listener, mode) => res?,
@@ -352,7 +352,7 @@ async fn spawn_bench_server(
     let reverse_addr = reverse_listener.local_addr()?;
     let authority = Authority::from_authority_str(&origin_addr.to_string())?;
     let destination = EndpointAuthority::new(upstream_id, authority);
-    let reverse_mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let reverse_mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     tokio::spawn(async move {
         if let Err(e) = reverse_proxy
             .forward_tcp_listener(reverse_listener, reverse_mode)
