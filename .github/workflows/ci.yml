@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+# Default to read-only; jobs that need more grant it explicitly.
+permissions:
+  contents: read
+
 jobs:
   ci:
     runs-on: ${{ matrix.os }}
@@ -14,10 +18,16 @@ jobs:
         os: [macos-latest, ubuntu-latest, windows-latest]
 
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@cargo-make
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-make
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Cargo check
         run: cargo check --locked --workspace --examples --tests
@@ -26,12 +36,20 @@ jobs:
         run: cargo test --locked --workspace
 
       - name: Clippy check
-        run: cargo clippy --workspace --all-targets --lib --bins --tests --benches --examples
+        run: cargo clippy --locked --workspace --all-targets --lib --bins --tests --benches --examples
 
       - name: "Cargo fmt"
         run: cargo make format-check
 
+      - name: Check Cargo.lock is unchanged
+        # cargo make takes no --locked, assert the lockfile instead.
+        run: git diff --exit-code Cargo.lock
+
       - name: Docs
         env:
           RUSTDOCFLAGS: --cfg docsrs
-        run: cargo doc --workspace --all-features --no-deps --document-private-items
+        run: cargo doc --locked --workspace --all-features --no-deps --document-private-items
+
+  cargo_deny:
+    name: cargo deny
+    uses: "n0-computer/workflows/.github/workflows/cargo-deny.yaml@v2"
