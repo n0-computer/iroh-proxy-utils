@@ -4699,8 +4699,7 @@ mod tls {
             req: &HttpProxyRequest,
         ) -> Result<Resolution, Deny> {
             let origin = Origin::new(self.0.clone());
-            let is_https = matches!(&req.kind, HttpProxyRequestKind::Absolute { target, .. }
-                if target.scheme() == Some(&http::uri::Scheme::HTTPS));
+            let is_https = req.kind.scheme() == Some(&http::uri::Scheme::HTTPS);
             match is_https {
                 true => Ok(origin.with_tls().into()),
                 false => Ok(origin.into()),

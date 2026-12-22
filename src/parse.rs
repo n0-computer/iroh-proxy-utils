@@ -555,6 +555,15 @@ impl HttpProxyRequestKind {
             }
         }
     }
+
+    /// Returns the scheme of an absolute-form target, or `None` for a tunnel.
+    #[cfg(feature = "upstream")]
+    pub(crate) fn scheme(&self) -> Option<&Scheme> {
+        match self {
+            HttpProxyRequestKind::Tunnel { .. } => None,
+            HttpProxyRequestKind::Absolute { target, .. } => target.scheme(),
+        }
+    }
 }
 
 /// HTTP request suitable for proxy routing decisions.

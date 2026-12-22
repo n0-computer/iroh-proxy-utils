@@ -475,11 +475,7 @@ impl UpstreamProxy {
         let protocol = upgrade_protocol(&req.headers);
         filter_hop_by_hop_request_headers(&mut req.headers, protocol.is_some());
 
-        let scheme = match &req.kind {
-            HttpProxyRequestKind::Absolute { target, .. } => target.scheme().cloned(),
-            HttpProxyRequestKind::Tunnel { .. } => None,
-        }
-        .unwrap_or(Scheme::HTTP);
+        let scheme = req.kind.scheme().cloned().unwrap_or(Scheme::HTTP);
         if scheme != Scheme::HTTP && scheme != Scheme::HTTPS {
             debug!(%scheme, "unsupported scheme");
             let response = HttpResponse::new(StatusCode::BAD_REQUEST);

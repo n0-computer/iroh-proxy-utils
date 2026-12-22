@@ -8,9 +8,7 @@ use http::{
 };
 use iroh::EndpointId;
 
-use crate::{
-    Authority, Deny, HttpProxyRequestKind, parse::HttpProxyRequest, upstream::ForwardedHeaders,
-};
+use crate::{Authority, Deny, parse::HttpProxyRequest, upstream::ForwardedHeaders};
 
 /// Outcome of resolving a proxy request.
 ///
@@ -358,8 +356,7 @@ impl OriginResolver for AcceptAll {
     ) -> Result<Resolution, Deny> {
         let authority = req.kind.authority().map_err(Deny::bad_request)?;
         let origin = Origin::new(authority);
-        let is_https = matches!(&req.kind, HttpProxyRequestKind::Absolute { target, .. }
-            if target.scheme() == Some(&Scheme::HTTPS));
+        let is_https = req.kind.scheme() == Some(&Scheme::HTTPS);
         match is_https {
             true => Ok(origin.with_tls().into()),
             false => Ok(origin.into()),
