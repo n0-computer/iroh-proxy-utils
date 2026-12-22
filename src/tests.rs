@@ -321,6 +321,45 @@ impl OriginResolver for AllowAuthorities {
     }
 }
 
+/// Origin resolver that answers every request with `status` and a body framed wrong.
+struct RespondWith(StatusCode);
+
+impl OriginResolver for RespondWith {
+    async fn resolve(
+        &self,
+        _remote_id: EndpointId,
+        _req: &HttpProxyRequest,
+    ) -> Result<Resolution, Rejection> {
+        let response = http::Response::builder()
+            .status(self.0)
+            .header(http::header::CONTENT_LENGTH, "99")
+            .header(http::header::TRANSFER_ENCODING, "chunked")
+            .header(http::header::CONNECTION, "x-hop")
+            .header("x-hop", "1")
+            .header("x-kept", "1")
+            .body(bytes::Bytes::from_static(b"denied"))
+            .map_err(|_| Rejection::BadRequest)?;
+        Ok(Resolution::Respond(response))
+    }
+}
+
+/// Writes `head` on a new stream to the upstream proxy and returns the response and its body.
+async fn send_raw_to_upstream(
+    upstream_id: EndpointId,
+    head: &str,
+) -> Result<(HttpResponse, Vec<u8>)> {
+    let endpoint = bind_endpoint().await?;
+    let connection = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
+    let (mut send, recv) = connection.open_bi().await.anyerr()?;
+    send.write_all(head.as_bytes()).await.anyerr()?;
+    send.finish().anyerr()?;
+    let mut recv = Prebuffered::new(recv, 8192);
+    let response = HttpResponse::read(&mut recv).await?;
+    let mut body = Vec::new();
+    recv.read_to_end(&mut body).await?;
+    Ok((response, body))
+}
+
 // -- Tests --
 
 /// TCP mode: downstream proxy tunnels raw TCP to a fixed upstream destination.
@@ -1694,6 +1733,60 @@ async fn test_uds_http2_reverse() -> Result<()> {
     drop(proxy_task);
     let _ = std::fs::remove_file(&socket_path);
     upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+const GET_REQUEST: &str = "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
+const HEAD_REQUEST: &str = "HEAD http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
+const CONNECT_REQUEST: &str = "CONNECT site.example:80 HTTP/1.1\r\nHost: site.example:80\r\n\r\n";
+
+#[tokio::test]
+#[traced_test]
+async fn test_direct_responses_are_framed_by_their_body() -> Result {
+    for (head, status, length, body) in [
+        (
+            GET_REQUEST,
+            StatusCode::FORBIDDEN,
+            Some("6"),
+            &b"denied"[..],
+        ),
+        (CONNECT_REQUEST, StatusCode::FORBIDDEN, Some("6"), b"denied"),
+        (HEAD_REQUEST, StatusCode::OK, None, b""),
+        (GET_REQUEST, StatusCode::NO_CONTENT, None, b""),
+        (GET_REQUEST, StatusCode::NOT_MODIFIED, None, b""),
+    ] {
+        let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(RespondWith(status)).await?;
+        let (response, received) = send_raw_to_upstream(upstream_id, head).await?;
+        assert_eq!(response.status, status, "{head}");
+        let header = |name| response.headers.get(name).and_then(|v| v.to_str().ok());
+        assert_eq!(
+            header(http::header::CONTENT_LENGTH.as_str()),
+            length,
+            "{head}"
+        );
+        assert_eq!(received, body, "{head}");
+        assert_eq!(header("x-kept"), Some("1"));
+        for name in ["transfer-encoding", "connection", "x-hop"] {
+            assert_eq!(header(name), None, "{name}");
+        }
+        router.shutdown().await.anyerr()?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_direct_responses_claiming_a_handoff_get_500() -> Result {
+    for (head, status) in [
+        (CONNECT_REQUEST, StatusCode::OK),
+        (GET_REQUEST, StatusCode::SWITCHING_PROTOCOLS),
+    ] {
+        let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(RespondWith(status)).await?;
+        let (response, received) = send_raw_to_upstream(upstream_id, head).await?;
+        assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR, "{head}");
+        assert!(received.is_empty());
+        router.shutdown().await.anyerr()?;
+    }
     Ok(())
 }
 
