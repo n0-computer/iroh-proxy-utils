@@ -2302,6 +2302,47 @@ async fn test_listener_keeps_long_streams() -> Result {
 /// Multiple concurrent requests through the same proxy.
 #[tokio::test]
 #[traced_test]
+async fn test_listener_caps_connections() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (echo_addr, _echo_task) = spawn_echo_server().await?;
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&echo_addr.to_string())?,
+    );
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default())
+        .with_max_connections(Some(1));
+    let listener = TcpListener::bind("localhost:0").await?;
+    let proxy_addr = listener.local_addr()?;
+    let _proxy_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        proxy
+            .forward_tcp_listener(listener, ProxyMode::Tcp(destination))
+            .await
+    }));
+
+    let mut first = TcpStream::connect(proxy_addr).await?;
+    first.write_all(b"ping").await?;
+    let mut buf = [0u8; 4];
+    first.read_exact(&mut buf).await?;
+    let mut second = TcpStream::connect(proxy_addr).await?;
+    second.write_all(b"pong").await?;
+    let waiting = second
+        .read_exact(&mut buf)
+        .timeout(Duration::from_millis(300))
+        .await;
+    assert!(waiting.is_err());
+    drop(first);
+    second
+        .read_exact(&mut buf)
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()??;
+    assert_eq!(&buf, b"pong");
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_concurrent_requests() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;

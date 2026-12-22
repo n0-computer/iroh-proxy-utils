@@ -32,6 +32,7 @@ use pin_project::pin_project;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::{OwnedSemaphorePermit, Semaphore},
 };
 use tokio_util::{future::FutureExt, io::ReaderStream, sync::CancellationToken};
 use tracing::{Instrument, debug, error_span, warn};
@@ -91,6 +92,7 @@ pub struct DownstreamProxy {
     metrics: Arc<DownstreamMetrics>,
     is_host_forwarded: bool,
     header_read_timeout: Duration,
+    connections: Option<Arc<Semaphore>>,
 }
 
 impl DownstreamProxy {
@@ -132,6 +134,7 @@ impl DownstreamProxy {
             metrics,
             is_host_forwarded: true,
             header_read_timeout: HEADER_READ_TIMEOUT,
+            connections: None,
         }
     }
 
@@ -144,6 +147,15 @@ impl DownstreamProxy {
     /// Sets whether [`Self::send_request`] sets `X-Forwarded-Host` or removes it, on by default.
     pub fn with_forwarded_host(mut self, is_enabled: bool) -> Self {
         self.is_host_forwarded = is_enabled;
+        self
+    }
+
+    /// Sets how many client connections the listeners serve at once, unlimited by default.
+    ///
+    /// A connection beyond the cap waits in the listen backlog until another
+    /// one closes.
+    pub fn with_max_connections(mut self, max: Option<usize>) -> Self {
+        self.connections = max.map(|max| Arc::new(Semaphore::new(max.min(Semaphore::MAX_PERMITS))));
         self
     }
 
@@ -189,10 +201,12 @@ impl DownstreamProxy {
         let _cancel_guard = cancel_token.clone().drop_guard();
         let mut id = 0;
         loop {
+            let permit = self.acquire_connection().await?;
             let (stream, addr) = listener.accept().await?;
             let span = error_span!("tcp-accept", id);
             let addr = SrcAddr::Tcp(addr);
-            self.spawn_forward_stream(addr, stream, mode.clone(), span, cancel_token.child_token());
+            let cancel_token = cancel_token.child_token();
+            self.spawn_forward_stream(addr, stream, mode.clone(), span, cancel_token, permit);
             id += 1;
         }
     }
@@ -210,12 +224,25 @@ impl DownstreamProxy {
         let _cancel_guard = cancel_token.clone().drop_guard();
         let mut id = 0;
         loop {
+            let permit = self.acquire_connection().await?;
             let (stream, addr) = listener.accept().await?;
             let addr = SrcAddr::Unix(addr.into());
             let span = error_span!("uds-accept", id);
-            self.spawn_forward_stream(addr, stream, mode.clone(), span, cancel_token.child_token());
+            let cancel_token = cancel_token.child_token();
+            self.spawn_forward_stream(addr, stream, mode.clone(), span, cancel_token, permit);
             id += 1;
         }
+    }
+
+    /// Waits for a free connection slot if connections are capped.
+    async fn acquire_connection(&self) -> Result<Option<OwnedSemaphorePermit>> {
+        let Some(connections) = &self.connections else {
+            return Ok(None);
+        };
+        // A connection beyond the cap waits in the listen backlog and costs no task.
+        // The kernel refuses clients once the backlog is full.
+        let permit = connections.clone().acquire_owned().await.anyerr()?;
+        Ok(Some(permit))
     }
 
     fn spawn_forward_stream(
@@ -225,12 +252,14 @@ impl DownstreamProxy {
         mode: ProxyMode,
         span: tracing::Span,
         cancel_token: CancellationToken,
+        permit: Option<OwnedSemaphorePermit>,
     ) {
         let this = self.clone();
         tokio::spawn(
             cancel_token
                 .child_token()
                 .run_until_cancelled_owned(async move {
+                    let _permit = permit;
                     debug!(%client_addr, "accepted connection");
                     if let Err(err) = this.forward_stream(client_addr, stream, &mode).await {
                         warn!("Failed to handle connection: {err:#}");
