@@ -266,6 +266,21 @@ where
     Ok((sender, AbortOnDropHandle::new(tokio::spawn(conn))))
 }
 
+/// Returns a WebSocket handshake request for `uri`, with `host` as `Host`.
+fn websocket_request(uri: &str, host: SocketAddr) -> Result<http::Request<Empty<bytes::Bytes>>> {
+    http::Request::get(uri)
+        .header("Host", host.to_string())
+        .header("Upgrade", "websocket")
+        .header("Connection", "Upgrade")
+        .header(
+            "Sec-WebSocket-Key",
+            fastwebsockets::handshake::generate_key(),
+        )
+        .header("Sec-WebSocket-Version", "13")
+        .body(Empty::new())
+        .anyerr()
+}
+
 // -- Test resolvers --
 
 /// Extracts the endpoint id from Iroh-Destination header.
@@ -2776,7 +2791,6 @@ where
 #[traced_test]
 async fn test_websocket_http1_forward_connect() -> Result {
     use fastwebsockets::{FragmentCollector, Frame, OpCode, Payload, handshake};
-    use hyper::Request;
 
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_websocket_origin("wsorigin").await?;
@@ -2802,16 +2816,7 @@ async fn test_websocket_http1_forward_connect() -> Result {
     );
 
     // Now perform WebSocket handshake through the tunnel
-    let req = Request::builder()
-        .method("GET")
-        .uri("/ws")
-        .header("Host", origin_addr.to_string())
-        .header("Upgrade", "websocket")
-        .header("Connection", "Upgrade")
-        .header("Sec-WebSocket-Key", handshake::generate_key())
-        .header("Sec-WebSocket-Version", "13")
-        .body(http_body_util::Empty::<bytes::Bytes>::new())
-        .anyerr()?;
+    let req = websocket_request("/ws", origin_addr)?;
 
     let (ws, _) = handshake::client(&SpawnExecutor, req, stream)
         .await
@@ -2852,7 +2857,6 @@ async fn test_websocket_http1_forward_connect() -> Result {
 #[traced_test]
 async fn test_websocket_http1_forward_absolute() -> Result {
     use fastwebsockets::{FragmentCollector, Frame, OpCode, Payload, handshake};
-    use hyper::Request;
 
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_websocket_origin("wsorigin").await?;
@@ -2864,16 +2868,7 @@ async fn test_websocket_http1_forward_absolute() -> Result {
     let stream = TcpStream::connect(proxy_addr).await?;
 
     // Perform WebSocket handshake using absolute-form URI
-    let req = Request::builder()
-        .method("GET")
-        .uri(format!("http://{}/ws", origin_addr))
-        .header("Host", origin_addr.to_string())
-        .header("Upgrade", "websocket")
-        .header("Connection", "Upgrade")
-        .header("Sec-WebSocket-Key", handshake::generate_key())
-        .header("Sec-WebSocket-Version", "13")
-        .body(http_body_util::Empty::<bytes::Bytes>::new())
-        .anyerr()?;
+    let req = websocket_request(&format!("http://{}/ws", origin_addr), origin_addr)?;
 
     let (ws, _) = handshake::client(&SpawnExecutor, req, stream)
         .await
@@ -2913,7 +2908,6 @@ async fn test_websocket_http1_forward_absolute() -> Result {
 #[traced_test]
 async fn test_websocket_http1_reverse() -> Result {
     use fastwebsockets::{FragmentCollector, Frame, OpCode, Payload, handshake};
-    use hyper::Request;
 
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_websocket_origin("wsorigin").await?;
@@ -2929,16 +2923,7 @@ async fn test_websocket_http1_reverse() -> Result {
     let stream = TcpStream::connect(proxy_addr).await?;
 
     // Perform WebSocket handshake
-    let req = Request::builder()
-        .method("GET")
-        .uri("/ws")
-        .header("Host", proxy_addr.to_string())
-        .header("Upgrade", "websocket")
-        .header("Connection", "Upgrade")
-        .header("Sec-WebSocket-Key", handshake::generate_key())
-        .header("Sec-WebSocket-Version", "13")
-        .body(http_body_util::Empty::<bytes::Bytes>::new())
-        .anyerr()?;
+    let req = websocket_request("/ws", proxy_addr)?;
 
     let (ws, _) = handshake::client(&SpawnExecutor, req, stream)
         .await
@@ -2997,16 +2982,7 @@ async fn test_websocket_h2_forward_connect() -> Result {
 
     // Perform WebSocket handshake through the HTTP/2 tunnel
     // hyper::upgrade::Upgraded implements hyper's Read/Write, so we use TokioIo to get tokio traits
-    let req = Request::builder()
-        .method("GET")
-        .uri("/ws")
-        .header("Host", origin_addr.to_string())
-        .header("Upgrade", "websocket")
-        .header("Connection", "Upgrade")
-        .header("Sec-WebSocket-Key", handshake::generate_key())
-        .header("Sec-WebSocket-Version", "13")
-        .body(Empty::<Bytes>::new())
-        .anyerr()?;
+    let req = websocket_request("/ws", origin_addr)?;
 
     let (ws, _) = handshake::client(&SpawnExecutor, req, TokioIo::new(upgraded))
         .await
@@ -5262,17 +5238,7 @@ mod metrics {
         wait_for_counts(&metrics, 3, 1).await?;
 
         let stream = TcpStream::connect(proxy_addr).await?;
-        let req = http::Request::get(format!("http://{ws_addr}/ws"))
-            .header("Host", ws_addr.to_string())
-            .header("Upgrade", "websocket")
-            .header("Connection", "Upgrade")
-            .header(
-                "Sec-WebSocket-Key",
-                fastwebsockets::handshake::generate_key(),
-            )
-            .header("Sec-WebSocket-Version", "13")
-            .body(http_body_util::Empty::<Bytes>::new())
-            .anyerr()?;
+        let req = websocket_request(&format!("http://{ws_addr}/ws"), ws_addr)?;
         let (mut ws, _) = fastwebsockets::handshake::client(&SpawnExecutor, req, stream)
             .await
             .anyerr()?;
