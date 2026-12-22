@@ -12,7 +12,7 @@ use rustls::{
 };
 use rustls_platform_verifier::BuilderVerifierExt;
 
-use super::{RequestBody, pooled_client, tcp_connector};
+use super::{RequestBody, TimedConnector, pooled_client, tcp_connector};
 
 /// TLS settings for connections to origins marked with [`Origin::with_tls`].
 ///
@@ -84,19 +84,15 @@ impl From<Arc<ClientConfig>> for OriginTls {
 /// The pooled clients for TLS origins.
 #[derive(Debug, Clone)]
 pub(super) struct TlsClients {
-    verified: Client<HttpsConnector<HttpConnector>, RequestBody>,
+    verified: Client<TimedConnector<HttpsConnector<HttpConnector>>, RequestBody>,
     /// The client for origins on loopback, if their certificates are not verified.
-    loopback: Option<Client<HttpsConnector<HttpConnector>, RequestBody>>,
+    loopback: Option<Client<TimedConnector<HttpsConnector<HttpConnector>>, RequestBody>>,
 }
 
 impl TlsClients {
     /// Returns pooled clients connecting with the settings of `tls`.
     pub(super) fn new(tls: OriginTls) -> Self {
-        let client = |config| {
-            let mut connector = tcp_connector();
-            connector.enforce_http(false);
-            pooled_client(HttpsConnector::from((connector, config)))
-        };
+        let client = |config| pooled_client(TimedConnector::new(tls_connector(config)));
         Self {
             verified: client(tls.config),
             loopback: tls.loopback_config.map(client),
@@ -109,6 +105,13 @@ impl TlsClients {
         let client = self.loopback.as_ref().filter(|_| is_loopback);
         client.unwrap_or(&self.verified).request(request)
     }
+}
+
+/// Returns a connector for TLS connections to origins, verified with `config`.
+fn tls_connector(config: Arc<ClientConfig>) -> HttpsConnector<HttpConnector> {
+    let mut connector = tcp_connector();
+    connector.enforce_http(false);
+    HttpsConnector::from((connector, config))
 }
 
 /// Returns whether `host` is `localhost` or a loopback address.
@@ -171,7 +174,42 @@ impl ServerCertVerifier for AnyCertificate {
 
 #[cfg(test)]
 mod tests {
-    use super::is_loopback;
+    use std::time::Duration;
+
+    use http::Request;
+    use n0_error::{Result, StdResultExt};
+    use n0_future::task::AbortOnDropHandle;
+    use tokio::net::TcpListener;
+    use tokio_util::future::FutureExt;
+
+    use super::{OriginTls, RequestBody, TimedConnector, is_loopback, pooled_client, tls_connector};
+
+    #[tokio::test]
+    async fn test_connect_timeout_covers_the_tls_handshake() -> Result {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let _silent_origin = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut accepted = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                accepted.push(stream);
+            }
+        }));
+        let connector = TimedConnector {
+            inner: tls_connector(OriginTls::platform()?.config),
+            timeout: Duration::from_millis(200),
+        };
+        let request = Request::get(format!("https://{addr}/"))
+            .body(RequestBody::default())
+            .anyerr()?;
+        let response = pooled_client(connector)
+            .request(request)
+            .timeout(Duration::from_secs(5))
+            .await
+            .anyerr()?;
+        let err = response.expect_err("the origin never answers the handshake");
+        assert!(err.is_connect(), "{err:?}");
+        Ok(())
+    }
 
     #[test]
     fn test_is_loopback() {

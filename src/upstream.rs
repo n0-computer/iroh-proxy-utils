@@ -1,10 +1,13 @@
 use std::{
+    error::Error,
     io,
+    pin::Pin,
     str::FromStr,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -35,6 +38,7 @@ use n0_future::{
 };
 use tokio::{net::TcpStream, sync::oneshot};
 use tokio_util::{future::FutureExt, sync::CancellationToken, task::TaskTracker};
+use tower_service::Service;
 use tracing::{Instrument, debug, error_span, instrument, warn};
 
 use crate::{
@@ -59,7 +63,7 @@ pub use tls::OriginTls;
 
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Time allowed to open a TCP connection to an origin.
+/// Time allowed to open a connection to an origin, DNS and TLS included.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Time allowed for a request head.
@@ -185,7 +189,7 @@ impl UpstreamProxy {
             shutdown: CancellationToken::new(),
             tasks: TaskTracker::new(),
             http_client: OriginClient {
-                plain: pooled_client(tcp_connector()),
+                plain: pooled_client(TimedConnector::new(tcp_connector())),
                 #[cfg(feature = "origin-tls")]
                 tls: None,
                 head_timeout: Some(RESPONSE_HEAD_TIMEOUT),
@@ -537,7 +541,7 @@ impl UpstreamProxy {
 /// The pooled clients for origins, with the time an origin may stay silent while a response is due.
 #[derive(Debug, Clone)]
 struct OriginClient {
-    plain: Client<HttpConnector, RequestBody>,
+    plain: Client<TimedConnector<HttpConnector>, RequestBody>,
     #[cfg(feature = "origin-tls")]
     tls: Option<tls::TlsClients>,
     head_timeout: Option<Duration>,
@@ -569,19 +573,63 @@ impl OriginClient {
 /// Returns a connector for TCP connections to origins.
 fn tcp_connector() -> HttpConnector {
     let mut connector = HttpConnector::new();
+    // This splits the time among a name's addresses, without DNS.
     connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
     connector.set_nodelay(true);
     connector
 }
 
 /// Returns a pooled client for origins, connecting with `connector`.
-fn pooled_client<C>(connector: C) -> Client<C, RequestBody>
+fn pooled_client<C>(connector: TimedConnector<C>) -> Client<TimedConnector<C>, RequestBody>
 where
-    C: Connect + Clone,
+    TimedConnector<C>: Connect + Clone,
 {
     Client::builder(TokioExecutor::new())
         .pool_timer(TokioTimer::new())
         .build(connector)
+}
+
+/// A connector failing a connection that takes longer than `timeout` to set up.
+#[derive(Debug, Clone)]
+struct TimedConnector<C> {
+    inner: C,
+    timeout: Duration,
+}
+
+impl<C> TimedConnector<C> {
+    /// Returns `inner` failing after [`CONNECT_TIMEOUT`].
+    fn new(inner: C) -> Self {
+        Self {
+            inner,
+            timeout: CONNECT_TIMEOUT,
+        }
+    }
+}
+
+impl<C> Service<Uri> for TimedConnector<C>
+where
+    C: Service<Uri>,
+    C::Response: Send + 'static,
+    C::Error: Into<Box<dyn Error + Send + Sync>>,
+    C::Future: Send + 'static,
+{
+    type Response = C::Response;
+    type Error = Box<dyn Error + Send + Sync>;
+    type Future = Pin<Box<dyn Future<Output = Result<C::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let connecting = self.inner.call(uri).timeout(self.timeout);
+        Box::pin(async move {
+            match connecting.await {
+                Ok(connected) => connected.map_err(Into::into),
+                Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut).into()),
+            }
+        })
+    }
 }
 
 /// Opens a TCP connection to `authority`, failing after [`CONNECT_TIMEOUT`].
