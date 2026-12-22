@@ -936,14 +936,18 @@ fn recv_to_stream(
     stall_timeout: Option<Duration>,
 ) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
     let (init, recv) = recv.into_parts();
-    stream::unfold((Some(init), recv), async move |(mut init, mut recv)| {
+    let state = (Some(init), recv, stall_timeout);
+    stream::unfold(state, async |(mut init, mut recv, stall_timeout)| {
         let item: io::Result<Bytes> = if let Some(init) = init.take() {
             Ok(init)
         } else {
             let chunk = match stall_timeout {
                 Some(timeout) => match recv.read_chunk(8192).timeout(timeout).await {
                     Ok(chunk) => chunk,
-                    Err(_) => return Some((Err(io::ErrorKind::TimedOut.into()), (None, recv))),
+                    Err(_) => {
+                        let stalled = Err(io::ErrorKind::TimedOut.into());
+                        return Some((stalled, (None, recv, stall_timeout)));
+                    }
                 },
                 None => recv.read_chunk(8192).await,
             };
@@ -955,6 +959,6 @@ fn recv_to_stream(
                 Ok(Some(chunk)) => Ok(chunk),
             }
         };
-        Some((item, (None, recv)))
+        Some((item, (None, recv, stall_timeout)))
     })
 }
