@@ -53,8 +53,8 @@ use crate::{
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
     util::{
-        HEADER_SECTION_MAX_LENGTH, Prebuffered, StoppableRead, TrackedRead, TrackedWrite,
-        finish_or_reset, forward_bidi,
+        HEADER_SECTION_MAX_LENGTH, Prebuffered, StoppableRead, TrackedIo, finish_or_reset,
+        forward_bidi,
     },
 };
 
@@ -570,10 +570,10 @@ impl UpstreamProxy {
                         let mut origin_recv =
                             StoppableRead::new(origin_recv, downstream_send.stopped());
 
-                        let mut downstream_recv = TrackedRead::new(&mut downstream_recv, |d| {
+                        let mut downstream_recv = TrackedIo::new(&mut downstream_recv, |d| {
                             req_metrics.bytes_to_origin.inc_by(d);
                         });
-                        let mut downstream_send = TrackedWrite::new(downstream_send, |d| {
+                        let mut downstream_send = TrackedIo::new(downstream_send, |d| {
                             req_metrics.bytes_from_origin.inc_by(d);
                         });
 
@@ -825,8 +825,8 @@ async fn forward_bidi_until_idle(
     };
     // Bytes in both directions pass the downstream side, so it alone is watched.
     let activity = Notify::new();
-    let mut downstream_recv = TrackedRead::new(downstream_recv, |_| activity.notify_one());
-    let mut downstream_send = TrackedWrite::new(downstream_send, |_| activity.notify_one());
+    let mut downstream_recv = TrackedIo::new(downstream_recv, |_| activity.notify_one());
+    let mut downstream_send = TrackedIo::new(downstream_send, |_| activity.notify_one());
     let forward = forward_bidi(
         &mut downstream_recv,
         &mut downstream_send,
@@ -932,7 +932,7 @@ async fn forward_response(
     filter_hop_by_hop_headers(&mut head.headers);
     debug!(status = %head.status, "received response from origin");
     let stopped = send.stopped();
-    let mut tracked = TrackedWrite::new(&mut *send, |d| {
+    let mut tracked = TrackedIo::new(&mut *send, |d| {
         req_metrics.bytes_from_origin.inc_by(d);
     });
     if let Some((protocol, recv)) = upgrade {
@@ -941,7 +941,7 @@ async fn forward_response(
         let upgraded = on_upgrade.await.std_context("Origin upgrade failed")?;
         let (origin_recv, mut origin_send) = tokio::io::split(TokioIo::new(upgraded));
         let mut origin_recv = StoppableRead::new(origin_recv, stopped);
-        let mut recv = TrackedRead::new(recv, |d| {
+        let mut recv = TrackedIo::new(recv, |d| {
             req_metrics.bytes_to_origin.inc_by(d);
         });
         let (to_origin, from_origin) = forward_bidi_until_idle(

@@ -56,10 +56,7 @@ use crate::{
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType},
     traits::Prebufferable,
-    util::{
-        HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedRead, TrackedWrite, finish_or_reset,
-        forward_bidi,
-    },
+    util::{HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedIo, finish_or_reset, forward_bidi},
 };
 
 pub(crate) mod metrics;
@@ -302,9 +299,9 @@ impl DownstreamProxy {
                 debug!(endpoint_id=%conn.conn.remote_id().fmt_short(), "tunnel established");
                 let metrics = &self.metrics;
                 let mut tcp_recv =
-                    TrackedRead::new(tcp_recv, inc_by_delta!(metrics, bytes_to_upstream));
+                    TrackedIo::new(tcp_recv, inc_by_delta!(metrics, bytes_to_upstream));
                 let mut tcp_send =
-                    TrackedWrite::new(tcp_send, inc_by_delta!(metrics, bytes_from_upstream));
+                    TrackedIo::new(tcp_send, inc_by_delta!(metrics, bytes_from_upstream));
                 forward_bidi(&mut tcp_recv, &mut tcp_send, &mut conn.recv, &mut conn.send)
                     .await
                     .map_err(ProxyError::io)?;
@@ -564,9 +561,9 @@ impl DownstreamProxy {
 
         // We want to track bytes written to/from upstream. And we store the `conn_guard` into the streams.
         // Once both streams are dropped, the request is fully done, and we can drop the conn ref safely.
-        let mut upstream_send = TrackedWrite::new(send, inc_by_delta!(metrics, bytes_to_upstream))
+        let mut upstream_send = TrackedIo::new(send, inc_by_delta!(metrics, bytes_to_upstream))
             .with_guard(conn_guard.clone());
-        let upstream_recv = TrackedRead::new(recv, inc_by_delta!(metrics, bytes_from_upstream))
+        let upstream_recv = TrackedIo::new(recv, inc_by_delta!(metrics, bytes_from_upstream))
             .with_guard(conn_guard.clone());
         // We need to prebuffer for reading the response before passing it on.
         let mut upstream_recv = Prebuffered::new(upstream_recv, HEADER_SECTION_MAX_LENGTH);
@@ -1086,7 +1083,7 @@ where
 }
 
 /// Spawns the upload of `body` to `send`, cut off once the returned guard drops.
-fn spawn_upload<B, F, G>(body: B, mut send: TrackedWrite<SendStream, F, G>) -> DropGuard
+fn spawn_upload<B, F, G>(body: B, mut send: TrackedIo<SendStream, F, G>) -> DropGuard
 where
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
