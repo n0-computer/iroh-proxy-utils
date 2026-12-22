@@ -520,6 +520,33 @@ pub struct HttpProxyRequest {
     pub headers: HeaderMap<http::HeaderValue>,
 }
 
+impl HttpProxyRequest {
+    /// Rewrites the request target to point at `authority`.
+    ///
+    /// Preserves the method and, for absolute-form targets, the path and query.
+    /// Used by resolvers to redirect a forwarded request to a different origin
+    /// than the one named in the request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `authority` cannot be parsed into a URI authority.
+    pub fn set_target_authority(&mut self, authority: Authority) -> Result<()> {
+        match &mut self.kind {
+            HttpProxyRequestKind::Tunnel { target } => *target = authority,
+            HttpProxyRequestKind::Absolute { target, .. } => {
+                let mut parts = target.clone().into_parts();
+                parts.authority = Some(authority.to_string().parse().anyerr()?);
+                parts.scheme.get_or_insert(Scheme::HTTP);
+                if parts.path_and_query.is_none() {
+                    parts.path_and_query = Some(http::uri::PathAndQuery::from_static("/"));
+                }
+                *target = Uri::from_parts(parts).anyerr()?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Parsed HTTP response with status line and headers.
 ///
 /// Contains the status-line and header section of an HTTP response (RFC 9110 §6).
