@@ -34,6 +34,9 @@ const CLIENT_HEADERS: [HeaderName; 3] = [
 #[non_exhaustive]
 pub enum ForwardedHeaders {
     /// Replaces the headers of every remote endpoint with its pseudonym.
+    ///
+    /// The full id in `Forwarded` lets origins link an endpoint's requests
+    /// across origins, and [`Self::Strip`] avoids that.
     #[default]
     Replace,
     /// Removes the headers and adds none.

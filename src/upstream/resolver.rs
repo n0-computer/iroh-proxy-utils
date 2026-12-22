@@ -26,8 +26,10 @@ pub enum Resolution {
     /// Serves this response directly, without contacting any origin.
     ///
     /// Use this to answer a proxied request with locally generated content, such
-    /// as a static file or a status page. A `content-length` header is added if
-    /// the response does not already carry one. Envoy calls this a direct response.
+    /// as a static file or a status page. Hop-by-hop headers are removed, and
+    /// `content-length` is set from the body. A 1xx status, or a 2xx to CONNECT,
+    /// is answered with 500 Internal Server Error, as no switch or tunnel follows.
+    /// Envoy calls this a direct response.
     ///
     /// No `Proxy-Status` is added, so set one naming
     /// [`UPSTREAM_PROXY_NAME`](crate::UPSTREAM_PROXY_NAME) if wanted.
@@ -271,7 +273,12 @@ impl Origin {
             None => uri.path().to_owned(),
         };
         if self.has_relative_redirects {
-            return Some(format!("{path}{fragment}"));
+            // A path starting with `//`, or `/\` to browsers, would name another host.
+            let dot = match path.starts_with("//") || path.starts_with("/\\") {
+                true => "/.",
+                false => "",
+            };
+            return Some(format!("{dot}{path}{fragment}"));
         }
         let (scheme, authority) = match public {
             Some((scheme, authority)) => (scheme, authority),
