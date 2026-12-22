@@ -149,7 +149,7 @@ impl Authority {
 ///
 /// Contains the request-line and header section of an HTTP message (RFC 9110 Section 6).
 /// The message body is handled separately via streaming.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HttpRequest {
     /// HTTP version (e.g., HTTP/1.1, HTTP/2).
     pub version: Version,

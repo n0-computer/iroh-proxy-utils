@@ -160,9 +160,11 @@ pub trait RequestHandler: Send + Sync {
     /// Determines the upstream endpoint for this request.
     ///
     /// May modify `req` to add proxy headers or transform the request.
-    /// Return [`Deny`] to reject the request with an error response. `req`
-    /// arrives without hop-by-hop headers, except `Proxy-Authorization` and
-    /// those kept for an upgrade or a chunked body.
+    /// Return [`Deny`] to reject the request with an error response, or
+    /// [`Deny::no_match`] for a request this handler does not route, so a
+    /// [`RequestHandlerChain`] tries its next handler. `req` arrives without
+    /// hop-by-hop headers, except `Proxy-Authorization` and those kept for an
+    /// upgrade or a chunked body.
     fn handle_request(
         &self,
         src_addr: SrcAddr,
@@ -172,7 +174,8 @@ pub trait RequestHandler: Send + Sync {
 
 /// Forward proxy handler that routes all requests to a fixed endpoint.
 ///
-/// Validates that requests use proper forward-proxy form:
+/// Validates that requests use proper forward-proxy form, and answers any other
+/// with [`Deny::no_match`]:
 /// - CONNECT requests must use authority-form (`host:port`)
 /// - Other requests must use absolute-form (`http://host/path`)
 ///
@@ -190,13 +193,11 @@ impl RequestHandler for StaticForwardProxy {
                 || req.uri.scheme().is_some()
                 || req.uri.path_and_query().is_some()
             {
-                return Err(Deny::bad_request(
-                    "invalid request target for CONNECT request",
-                ));
+                return Err(Deny::no_match("invalid request target for CONNECT request"));
             }
         } else {
             if req.uri.authority().is_none() || req.uri.scheme().is_none() {
-                return Err(Deny::bad_request("missing absolute-form request target"));
+                return Err(Deny::no_match("missing absolute-form request target"));
             }
         }
         req.set_forwarded_for_if_tcp(src_addr)?
@@ -215,6 +216,8 @@ impl RequestHandler for StaticForwardProxy {
 /// - A `Host` with a DNS name other than `localhost`, with 421, against DNS rebinding
 /// - An `Origin` of another site, with 403, against cross-site requests
 ///
+/// The first two get [`Deny::no_match`], so a chain tries its next handler.
+///
 /// Transforms requests to absolute-form for forwarding to the upstream proxy,
 /// and adds `X-Forwarded-For` and `Via` headers.
 pub struct StaticReverseProxy(pub EndpointAuthority);
@@ -226,14 +229,10 @@ impl RequestHandler for StaticReverseProxy {
         req: &mut HttpRequest,
     ) -> Result<EndpointId, Deny> {
         if req.method == Method::CONNECT {
-            return Err(Deny::new(
-                StatusCode::BAD_REQUEST,
-                "CONNECT requests are not supported",
-            ));
+            return Err(Deny::no_match("CONNECT requests are not supported"));
         }
         if req.version < http::Version::HTTP_2 && req.uri.scheme().is_some() {
-            return Err(Deny::new(
-                StatusCode::BAD_REQUEST,
+            return Err(Deny::no_match(
                 "Absolute-form request targets are not supported",
             ));
         }
@@ -329,8 +328,10 @@ fn parse_ip(host: &str) -> Option<IpAddr> {
 
 /// Chains multiple request handlers, trying each in order.
 ///
-/// Returns the first successful result, or the last error if all handlers fail.
-/// Useful for supporting both forward and reverse proxy modes simultaneously.
+/// Returns the first successful result. A handler passes a request on to the
+/// next one only with [`Deny::no_match`], and the next one gets the request
+/// as the chain got it. Any other [`Deny`] ends the chain. Useful for
+/// supporting both forward and reverse proxy modes simultaneously.
 ///
 /// # Example
 ///
@@ -356,16 +357,23 @@ impl RequestHandler for RequestHandlerChain {
         src_addr: SrcAddr,
         req: &mut HttpRequest,
     ) -> Result<EndpointId, Deny> {
-        let mut last_err = None;
-        for handler in self.0.iter() {
+        let mut last_miss = None;
+        let mut handlers = self.0.iter().peekable();
+        while let Some(handler) = handlers.next() {
+            // A missing handler may have changed the request.
+            let original = handlers.peek().is_some().then(|| req.clone());
             match handler.handle_request(src_addr.clone(), req).await {
                 Ok(destination) => return Ok(destination),
-                Err(err) => {
-                    last_err = Some(err);
+                Err(deny) if deny.is_no_match() => {
+                    if let Some(original) = original {
+                        *req = original;
+                    }
+                    last_miss = Some(deny);
                 }
+                Err(deny) => return Err(deny),
             }
         }
-        let err = last_err.unwrap_or_else(|| {
+        let err = last_miss.unwrap_or_else(|| {
             Deny::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "The handler chain is empty",
@@ -384,6 +392,7 @@ pub struct Deny {
     pub reason: AnyError,
     /// HTTP status code to return to the client.
     pub code: StatusCode,
+    is_no_match: bool,
 }
 
 impl From<AnyError> for Deny {
@@ -403,7 +412,23 @@ impl Deny {
         Self {
             code,
             reason: reason.into(),
+            is_no_match: false,
         }
+    }
+
+    /// Creates a 400 Bad Request denial of a request the handler does not route.
+    ///
+    /// A [`RequestHandlerChain`] tries its next handler after this denial alone.
+    pub fn no_match(reason: impl Into<AnyError>) -> Self {
+        Self {
+            is_no_match: true,
+            ..Self::bad_request(reason)
+        }
+    }
+
+    /// Returns whether this denial is a [`no_match`](Self::no_match).
+    pub fn is_no_match(&self) -> bool {
+        self.is_no_match
     }
 }
 

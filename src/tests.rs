@@ -453,6 +453,35 @@ impl OriginResolver for RespondWithTarget {
     }
 }
 
+/// Request handler that adds `x-missed` and passes every request on.
+struct TagAndMiss;
+
+impl RequestHandler for TagAndMiss {
+    async fn handle_request(
+        &self,
+        _src_addr: SrcAddr,
+        req: &mut HttpRequest,
+    ) -> Result<EndpointId, Deny> {
+        req.headers
+            .insert("x-missed", http::HeaderValue::from_static("1"));
+        Err(Deny::no_match("never routes"))
+    }
+}
+
+/// Request handler that routes every request to its destination.
+struct RouteTo(EndpointAuthority);
+
+impl RequestHandler for RouteTo {
+    async fn handle_request(
+        &self,
+        _src_addr: SrcAddr,
+        req: &mut HttpRequest,
+    ) -> Result<EndpointId, Deny> {
+        req.set_absolute_http_authority(self.0.authority.clone())?;
+        Ok(self.0.endpoint_id)
+    }
+}
+
 // -- Tests --
 
 /// TCP mode: downstream proxy tunnels raw TCP to a fixed upstream destination.
@@ -962,6 +991,36 @@ async fn test_upstream_auth_authority() -> Result {
 }
 
 // -- Edge case tests --
+
+#[tokio::test]
+#[traced_test]
+async fn test_handler_chain_stops_at_a_denial() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task =
+        AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_headers(listener)));
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let handler = RequestHandlerChain::default()
+        .push(TagAndMiss)
+        .push(StaticReverseProxy(destination.clone()))
+        .push(RouteTo(destination));
+    let (proxy_addr, _, _proxy_task) =
+        spawn_downstream_proxy(ProxyMode::Http(HttpProxyOpts::new(handler))).await?;
+    for (origin, expected) in [("Origin: http://attacker.example\r\n", 403), ("", 200)] {
+        let mut stream = TcpStream::connect(proxy_addr).await?;
+        let request = format!("GET / HTTP/1.1\r\nHost: localhost\r\n{origin}\r\n");
+        stream.write_all(request.as_bytes()).await?;
+        let (status, body) = read_http_response(&mut stream).await?;
+        assert_eq!(status, expected, "{origin}");
+        assert!(!String::from_utf8_lossy(&body).contains("x-missed"));
+    }
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
 
 #[tokio::test]
 #[traced_test]
@@ -2420,36 +2479,43 @@ async fn test_forward_and_reverse_combined() -> Result {
         upstream_id,
         Authority::from_authority_str(&reverse_origin_addr.to_string())?,
     );
-    let handler = RequestHandlerChain::default()
-        .push(StaticForwardProxy(upstream_id))
-        .push(StaticReverseProxy(reverse_destination));
-    let mode = ProxyMode::Http(HttpProxyOpts::new(handler));
-    let (proxy_addr, _, proxy_task) = spawn_downstream_proxy(mode).await?;
+    let chains = [
+        RequestHandlerChain::default()
+            .push(StaticForwardProxy(upstream_id))
+            .push(StaticReverseProxy(reverse_destination.clone())),
+        RequestHandlerChain::default()
+            .push(StaticReverseProxy(reverse_destination))
+            .push(StaticForwardProxy(upstream_id)),
+    ];
+    for handler in chains {
+        let mode = ProxyMode::Http(HttpProxyOpts::new(handler));
+        let (proxy_addr, _, proxy_task) = spawn_downstream_proxy(mode).await?;
 
-    // Absolute-form request should go to forward origin
-    let client = reqwest::Client::builder()
-        .proxy(reqwest::Proxy::http(format!("http://{proxy_addr}")).anyerr()?)
-        .build()
-        .anyerr()?;
-    let res = client
-        .get(format!("http://{forward_origin_addr}/forward-path"))
-        .send()
-        .await
-        .anyerr()?;
-    assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(res.text().await.anyerr()?, "forward GET /forward-path");
+        // Absolute-form request should go to forward origin
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::http(format!("http://{proxy_addr}")).anyerr()?)
+            .build()
+            .anyerr()?;
+        let res = client
+            .get(format!("http://{forward_origin_addr}/forward-path"))
+            .send()
+            .await
+            .anyerr()?;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.text().await.anyerr()?, "forward GET /forward-path");
 
-    // Origin-form request should go to reverse origin
-    let client = reqwest::Client::new();
-    let res = client
-        .get(format!("http://{proxy_addr}/reverse-path"))
-        .send()
-        .await
-        .anyerr()?;
-    assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(res.text().await.anyerr()?, "reverse GET /reverse-path");
+        // Origin-form request should go to reverse origin
+        let client = reqwest::Client::new();
+        let res = client
+            .get(format!("http://{proxy_addr}/reverse-path"))
+            .send()
+            .await
+            .anyerr()?;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.text().await.anyerr()?, "reverse GET /reverse-path");
 
-    drop(proxy_task);
+        drop(proxy_task);
+    }
     upstream_router.shutdown().await.anyerr()?;
     Ok(())
 }
