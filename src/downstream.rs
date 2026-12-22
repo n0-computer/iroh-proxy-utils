@@ -601,9 +601,6 @@ impl DownstreamProxy {
                     Ok::<_, AnyError>(())
                 });
                 bodiless_response(response)
-            } else if request.method == Method::CONNECT {
-                outcome.complete();
-                bodiless_response(response)
             } else {
                 let upload = spawn(forward_hyper_body_and_finish(body, upstream_send));
                 let upload = AbortOnDropHandle::new(upload);

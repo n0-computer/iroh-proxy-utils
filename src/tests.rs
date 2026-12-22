@@ -4853,6 +4853,42 @@ async fn test_direct_responses_claiming_a_handoff_get_500() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_listener_forwards_the_body_of_a_refused_connect() -> Result {
+    use http_body_util::BodyExt;
+    use hyper_util::rt::TokioIo;
+
+    let (router, upstream_id, _) =
+        spawn_upstream_proxy_with_auth(RespondWith(StatusCode::FORBIDDEN)).await?;
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
+
+    let mut stream = TcpStream::connect(proxy_addr).await?;
+    stream.write_all(CONNECT_REQUEST.as_bytes()).await?;
+    let (status, body) = read_http_response(&mut stream).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN.as_u16());
+    assert_eq!(body, b"denied");
+
+    let stream = TcpStream::connect(proxy_addr).await?;
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .anyerr()?;
+    let _conn_task = AbortOnDropHandle::new(tokio::spawn(conn));
+    let request = hyper::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri("site.example:80")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .anyerr()?;
+    let response = sender.send_request(request).await.anyerr()?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = response.into_body().collect().await.anyerr()?.to_bytes();
+    assert_eq!(&body[..], b"denied");
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 mod origin_server {
     use std::{convert::Infallible, error::Error};
 
