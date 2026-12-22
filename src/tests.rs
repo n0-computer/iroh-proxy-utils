@@ -2737,6 +2737,25 @@ mod tls {
     use super::*;
     use crate::upstream::OriginTls;
 
+    /// Origin resolver that sends every request to one origin, over TLS for an `https` target.
+    struct RemapByScheme(Authority);
+
+    impl OriginResolver for RemapByScheme {
+        async fn resolve(
+            &self,
+            _remote_id: EndpointId,
+            req: &HttpProxyRequest,
+        ) -> Result<Resolution, Rejection> {
+            let origin = Origin::new(self.0.clone());
+            let is_https = matches!(&req.kind, HttpProxyRequestKind::Absolute { target, .. }
+                if target.scheme() == Some(&http::uri::Scheme::HTTPS));
+            match is_https {
+                true => Ok(origin.with_tls().into()),
+                false => Ok(origin.into()),
+            }
+        }
+    }
+
     /// Spawns a TLS origin at `localhost` with a self-signed certificate, answering with the request line.
     async fn spawn_tls_origin()
     -> Result<(Authority, CertificateDer<'static>, AbortOnDropHandle<()>)> {
@@ -2799,6 +2818,51 @@ mod tls {
         let (status, body) = get_through_upstream(proxy).await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, b"GET /tls HTTP/1.1");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_send_request_reaches_a_tls_origin_with_an_https_uri() -> Result {
+        let (origin, cert, _origin_task) = spawn_tls_origin().await?;
+        let mut roots = RootCertStore::empty();
+        roots.add(cert).anyerr()?;
+        let config = ClientConfig::builder_with_provider(iroh::tls::default_provider())
+            .with_safe_default_protocol_versions()
+            .anyerr()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let proxy = UpstreamProxy::new(RemapByScheme(origin))?
+            .with_origin_tls(OriginTls::from(Arc::new(config)));
+        let router = Router::builder(bind_endpoint().await?)
+            .accept(ALPN, proxy)
+            .spawn();
+        let downstream = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+        let site = Authority::new("site.example".to_owned(), 443);
+        let destination = EndpointAuthority::new(router.endpoint().id(), site);
+        for (uri, status, body) in [
+            (
+                "https://site.example/tls",
+                StatusCode::OK,
+                &b"GET /tls HTTP/1.1"[..],
+            ),
+            ("/tls", StatusCode::BAD_GATEWAY, b""),
+        ] {
+            let request = http::Request::get(uri)
+                .body(http_body_util::Empty::<bytes::Bytes>::new())
+                .anyerr()?;
+            let response = downstream
+                .send_request(&destination, request)
+                .await
+                .anyerr()?;
+            assert_eq!(response.status(), status, "{uri}");
+            let received = http_body_util::BodyExt::collect(response.into_body())
+                .await
+                .anyerr()?
+                .to_bytes();
+            assert_eq!(&received[..], body, "{uri}");
+        }
+        router.shutdown().await.anyerr()?;
         Ok(())
     }
 
