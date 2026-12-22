@@ -157,7 +157,8 @@ impl DownstreamProxy {
     /// Sets how many client connections the listeners serve at once, unlimited by default.
     ///
     /// A connection beyond the cap waits in the listen backlog until another
-    /// one closes.
+    /// one closes. A CONNECT tunnel or WebSocket keeps its connection open
+    /// until it ends.
     pub fn with_max_connections(mut self, max: Option<usize>) -> Self {
         self.connections = max.map(|max| Arc::new(Semaphore::new(max.min(Semaphore::MAX_PERMITS))));
         self
@@ -263,9 +264,12 @@ impl DownstreamProxy {
             cancel_token
                 .child_token()
                 .run_until_cancelled_owned(async move {
-                    let _permit = permit;
                     debug!(%client_addr, "accepted connection");
-                    if let Err(err) = this.forward_stream(client_addr, stream, &mode).await {
+                    let permit = permit.map(Arc::new);
+                    if let Err(err) = this
+                        .forward_stream(client_addr, stream, &mode, permit)
+                        .await
+                    {
                         warn!("Failed to handle connection: {err:#}");
                     }
                 })
@@ -279,11 +283,14 @@ impl DownstreamProxy {
     /// to the configured [`HttpProxyOpts`].
     /// For [`ProxyMode::Tcp`], this creates a CONNECT tunnel to the configured upstream and authority, and forwards the TCP
     /// stream without parsing anything.
+    ///
+    /// An upgraded connection outlives this call, so it holds a share of `permit` itself.
     async fn forward_stream(
         &self,
         src_addr: SrcAddr,
         mut stream: impl SplittableStream + 'static,
         mode: &ProxyMode,
+        permit: Option<Arc<OwnedSemaphorePermit>>,
     ) -> Result<()> {
         match mode {
             ProxyMode::Tcp(destination) => {
@@ -309,8 +316,12 @@ impl DownstreamProxy {
                     let this = self.clone();
                     let opts = opts.clone();
                     let src_addr = src_addr.clone();
+                    let permit = permit.clone();
                     async move {
-                        let res = match this.handle_hyper_request(src_addr, req, &opts).await {
+                        let res = match this
+                            .handle_hyper_request(src_addr, req, &opts, permit)
+                            .await
+                        {
                             Ok(res) => res,
                             Err(err) => {
                                 warn!("Error while forwarding HTTP/2 request: {err:#}");
@@ -426,16 +437,8 @@ impl DownstreamProxy {
         if !self.is_host_forwarded {
             request.headers.remove(X_FORWARDED_HOST);
         }
-        let outcome = self.accept_request(flags);
-        self.forward_request(
-            destination.endpoint_id,
-            request,
-            body,
-            upgrade,
-            flags,
-            outcome,
-        )
-        .await
+        self.forward_request(destination.endpoint_id, request, body, upgrade, flags, None)
+            .await
     }
 
     async fn handle_hyper_request(
@@ -443,6 +446,7 @@ impl DownstreamProxy {
         src_addr: SrcAddr,
         request: Request<Incoming>,
         opts: &HttpProxyOpts,
+        permit: Option<Arc<OwnedSemaphorePermit>>,
     ) -> Result<Response<ResponseBody>, ProxyError> {
         // The headers, userinfo and path may hold credentials, so logs leave them out.
         let authority = request.uri().authority().map(strip_userinfo);
@@ -471,9 +475,8 @@ impl DownstreamProxy {
         // A client sends `Proxy-Authorization` for this proxy, so it stays here.
         request.headers.remove(header::PROXY_AUTHORIZATION);
 
-        let outcome = self.accept_request(flags);
         let mut response = self
-            .forward_request(destination, request, body, upgrade, flags, outcome)
+            .forward_request(destination, request, body, upgrade, flags, permit)
             .await?;
         if !opts.is_proxy_status_enabled {
             response.headers_mut().remove(PROXY_STATUS);
@@ -514,7 +517,9 @@ impl DownstreamProxy {
 
     /// Writes `request` to a new stream to `destination` and reads the response.
     ///
-    /// Any return before the response ends counts `outcome` as failed.
+    /// Counts the request as accepted, and any return before the response
+    /// ends as failed. An upgrade holds the listener's connection `permit`
+    /// until it ends.
     async fn forward_request<B>(
         &self,
         destination: EndpointId,
@@ -522,12 +527,13 @@ impl DownstreamProxy {
         body: B,
         upgrade: Option<hyper::upgrade::OnUpgrade>,
         flags: RequestFlags,
-        outcome: RequestOutcome,
+        permit: Option<Arc<OwnedSemaphorePermit>>,
     ) -> Result<Response<ResponseBody>, ProxyError>
     where
         B: Body<Data = Bytes> + Send + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
+        let outcome = self.accept_request(flags);
         let RequestFlags {
             original_version,
             is_connect,
@@ -603,6 +609,7 @@ impl DownstreamProxy {
 
             if is_ok {
                 spawn(async move {
+                    let _permit = permit;
                     forward_hyper_upgrade(upgrade_fut, upstream_recv, upstream_send).await?;
                     outcome.complete();
                     Ok::<_, AnyError>(())
