@@ -48,7 +48,7 @@ use crate::{
     Authority, HttpResponse,
     parse::{
         HttpProxyRequestKind, HttpRequest, filter_hop_by_hop_headers,
-        filter_hop_by_hop_request_headers, set_upgrade,
+        filter_hop_by_hop_request_headers, set_upgrade, upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
     util::{
@@ -84,9 +84,6 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Default time an origin may take for a response head once it has the request.
 const RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Upgrade protocols the upstream forwards as upgrades.
-const SUPPORTED_UPGRADE_PROTOCOLS: &[&str] = &["websocket"];
 
 /// Body of the requests sent to origins.
 type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
@@ -438,17 +435,7 @@ impl UpstreamProxy {
             )
             .await;
         }
-        let protocol = req
-            .headers
-            .get(header::UPGRADE)
-            .filter(|value| {
-                value.to_str().is_ok_and(|proto| {
-                    SUPPORTED_UPGRADE_PROTOCOLS
-                        .iter()
-                        .any(|p| p.eq_ignore_ascii_case(proto))
-                })
-            })
-            .cloned();
+        let protocol = upgrade_protocol(&req.headers);
         filter_hop_by_hop_request_headers(&mut req.headers, protocol.is_some());
 
         let scheme = match &req.kind {

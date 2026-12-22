@@ -44,7 +44,7 @@ use crate::{
     ALPN, Authority, inc_by_delta,
     parse::{
         HttpRequest, HttpResponse, X_FORWARDED_HOST, connection_options,
-        filter_hop_by_hop_request_headers, set_upgrade,
+        filter_hop_by_hop_request_headers, set_upgrade, upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType},
     traits::Prebufferable,
@@ -588,7 +588,7 @@ fn split_request<B: Body>(
     RequestFlags,
 ) {
     let original_version = request.version();
-    let is_upgrade = is_upgrade_request(request.headers());
+    let is_upgrade = upgrade_protocol(request.headers()).is_some();
     if !is_upgrade {
         request.headers_mut().remove(header::UPGRADE);
     }
@@ -647,19 +647,6 @@ fn join_cookies(headers: &mut http::HeaderMap) {
     if let Ok(joined) = HeaderValue::from_bytes(&cookies.join(&b"; "[..])) {
         headers.insert(header::COOKIE, joined);
     }
-}
-
-/// Returns whether `headers` ask for an upgrade, with `Connection: upgrade` and no body.
-fn is_upgrade_request(headers: &http::HeaderMap) -> bool {
-    let lists_upgrade =
-        connection_options(headers).any(|option| option.eq_ignore_ascii_case("upgrade"));
-    // An upgrade's body goes out after the response, and an origin may answer only after it.
-    let has_body = headers.contains_key(header::TRANSFER_ENCODING)
-        || headers
-            .get_all(header::CONTENT_LENGTH)
-            .iter()
-            .any(|value| value.as_bytes() != b"0");
-    headers.contains_key(header::UPGRADE) && lists_upgrade && !has_body
 }
 
 fn convert_h2_extended_connect_to_upgrade<B>(request: &mut Request<B>) -> bool {

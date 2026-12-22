@@ -986,6 +986,41 @@ async fn test_downstream_forwards_upgrade_request_with_body() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_unsupported_upgrades_are_ordinary_requests() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
+    for upgrade in ["foo", "websocket, foo", "websocket\r\nUpgrade: foo"] {
+        let mut stream = TcpStream::connect(proxy_addr).await?;
+        let request = format!(
+            "POST http://{origin_addr}/up HTTP/1.1\r\nHost: {origin_addr}\r\n\
+             Connection: upgrade\r\nUpgrade: {upgrade}\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await?;
+        let (status, body) = read_http_response(&mut stream).await?;
+        assert_eq!(status, 200, "{upgrade}");
+        assert_eq!(body, b"origin POST /up: ", "{upgrade}");
+    }
+    for upgrade in [
+        "Connection: upgrade\r\nUpgrade: websocket\r\n",
+        "Upgrade: websocket\r\n",
+        "Connection: upgrade\r\nUpgrade: websocket, foo\r\n",
+    ] {
+        let head = format!(
+            "POST http://{origin_addr}/up HTTP/1.1\r\nHost: {origin_addr}\r\n{upgrade}\
+             Content-Length: 5\r\n\r\nhello"
+        );
+        let (response, body) = send_raw_to_upstream(upstream_id, &head).await?;
+        assert_eq!(response.status, StatusCode::OK, "{upgrade}");
+        assert_eq!(body, b"origin POST /up: hello", "{upgrade}");
+    }
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// POST request with body is forwarded correctly through absolute-form proxy.
 #[tokio::test]
 #[traced_test]

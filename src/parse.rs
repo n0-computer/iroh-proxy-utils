@@ -18,6 +18,10 @@ pub(crate) const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwa
 /// Maximum number of headers in a request or response head.
 const MAX_HEADERS: usize = 100;
 
+/// The upgrade protocols both proxies forward.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+const SUPPORTED_UPGRADE_PROTOCOLS: [&str; 1] = ["websocket"];
+
 /// Hop-by-hop headers that MUST NOT be forwarded by proxies per RFC 9110 Section 7.6.1.
 ///
 /// `Keep-Alive` and `Proxy-Connection` are the legacy ones RFC 9110 names.
@@ -753,6 +757,34 @@ pub(crate) fn connection_options(headers: &HeaderMap) -> impl Iterator<Item = &s
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
         .map(str::trim)
+}
+
+/// Returns whether both proxies forward upgrades to `protocol`.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+fn is_supported_upgrade(protocol: &str) -> bool {
+    SUPPORTED_UPGRADE_PROTOCOLS
+        .iter()
+        .any(|supported| supported.eq_ignore_ascii_case(protocol))
+}
+
+/// Returns the protocol a request with `headers` upgrades to, if both proxies forward it.
+///
+/// That takes `Connection: upgrade`, a single supported `Upgrade` and no body.
+/// Any other upgrade is an ordinary request.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn upgrade_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
+    let lists_upgrade =
+        connection_options(headers).any(|option| option.eq_ignore_ascii_case("upgrade"));
+    // An upgrade's body goes out after the response, and an origin may answer only after it.
+    let has_body = headers.contains_key(header::TRANSFER_ENCODING)
+        || headers
+            .get_all(header::CONTENT_LENGTH)
+            .iter()
+            .any(|value| value.as_bytes() != b"0");
+    let mut protocols = headers.get_all(header::UPGRADE).iter();
+    let protocol = protocols.next().filter(|_| protocols.next().is_none())?;
+    let is_supported = protocol.to_str().is_ok_and(is_supported_upgrade);
+    (lists_upgrade && !has_body && is_supported).then(|| protocol.clone())
 }
 
 /// Sets `Connection: upgrade` and `Upgrade: protocol` in `headers`.
