@@ -4381,7 +4381,7 @@ async fn headers_at_origin(
     Ok((downstream_id, headers))
 }
 
-fn assert_endpoint_addr(value: &str, endpoint_id: EndpointId) -> Result {
+fn assert_endpoint_ip(value: &str, endpoint_id: EndpointId) -> Result {
     let octets = value.parse::<Ipv6Addr>().anyerr()?.octets();
     assert_eq!(octets[..8], [1, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(octets[8..], endpoint_id.as_bytes()[..8]);
@@ -4399,7 +4399,7 @@ async fn test_forwarded_headers_are_replaced_by_default() -> Result {
         |proxy| proxy,
     )
     .await?;
-    assert_endpoint_addr(&headers["x-forwarded-for"], id)?;
+    assert_endpoint_ip(&headers["x-forwarded-for"], id)?;
     assert_eq!(headers["forwarded"], format!("for=\"_{id}\""));
     assert_eq!(headers["x-forwarded-proto"], "https");
     assert!(!headers.contains_key("x-forwarded-host"));
@@ -4475,7 +4475,7 @@ async fn test_trusted_endpoints_keep_forwarded_headers() -> Result {
         .split_once(", ")
         .expect("endpoint address appended");
     assert_eq!(client, "127.0.0.1");
-    assert_endpoint_addr(peer, id)?;
+    assert_endpoint_ip(peer, id)?;
     assert_eq!(
         headers["forwarded"],
         format!("for=127.0.0.1, for=\"_{id}\"")

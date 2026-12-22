@@ -19,9 +19,8 @@ const CLIENT_HEADERS: [HeaderName; 3] = [
 
 /// Handling of `Forwarded`, `X-Forwarded-*` and `X-Real-IP` from remote endpoints.
 ///
-/// The address of a remote endpoint is `X-Forwarded-For: 100::<first 8 bytes
-/// of its id>`, in the RFC 6666 discard prefix, and `Forwarded: for="_<its
-/// id>"`. Unless headers pass through, only the upstream and trusted endpoints
+/// A remote endpoint appears as `X-Forwarded-For: 100::<first 8 bytes of its
+/// id>`, in the RFC 6666 discard prefix, and as `Forwarded: for="_<its id>"`. Unless headers pass through, only the upstream and trusted endpoints
 /// add addresses in `100::/64`, so origins can trust that range as proxies.
 ///
 /// Headers a resolver sets with [`Origin::with_public_url`] and
@@ -32,7 +31,7 @@ const CLIENT_HEADERS: [HeaderName; 3] = [
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ForwardedHeaders {
-    /// Replaces the headers of every remote endpoint with its address.
+    /// Replaces the headers with ones naming the remote endpoint.
     ///
     /// The full id in `Forwarded` lets origins link an endpoint's requests
     /// across origins, and [`Self::Strip`] avoids that.
@@ -40,7 +39,7 @@ pub enum ForwardedHeaders {
     Replace,
     /// Removes the headers and adds none.
     Strip,
-    /// Appends the address to the headers of these endpoints, and replaces those of others.
+    /// Appends the remote endpoint to the headers of these endpoints, and replaces the others.
     Trust(BTreeSet<EndpointId>),
     /// Passes the headers on unchanged.
     PassThrough,
@@ -62,14 +61,14 @@ impl ForwardedHeaders {
             Self::Trust(trusted) if trusted.contains(&remote_id) => {}
             Self::Replace | Self::Trust(_) => remove_forwarded_headers(headers),
         }
-        let addr = endpoint_addr(remote_id).to_string();
-        append_to_list(headers, X_FORWARDED_FOR, &addr)?;
+        let ip = endpoint_ip(remote_id).to_string();
+        append_to_list(headers, X_FORWARDED_FOR, &ip)?;
         append_to_list(headers, header::FORWARDED, &format!("for=\"_{remote_id}\""))
     }
 
     /// Sets `scheme://authority` as the forwarded host and proto in `headers`, after [`Self::apply`].
     ///
-    /// `Forwarded` gets them in the element holding the address, or in a new
+    /// `Forwarded` gets them in the element naming the remote endpoint, or in a new
     /// element if this policy adds none.
     pub(crate) fn set_public_url(
         &self,
@@ -94,8 +93,8 @@ impl ForwardedHeaders {
     }
 }
 
-/// Returns the address in `100::/64` standing for `endpoint_id`.
-fn endpoint_addr(endpoint_id: EndpointId) -> Ipv6Addr {
+/// Returns the IPv6 address in `100::/64` standing for `endpoint_id`.
+fn endpoint_ip(endpoint_id: EndpointId) -> Ipv6Addr {
     let &[a, b, c, d, e, f, g, h, ..] = endpoint_id.as_bytes();
     let [w, x, y, z] = [[a, b], [c, d], [e, f], [g, h]].map(u16::from_be_bytes);
     Ipv6Addr::new(0x100, 0, 0, 0, w, x, y, z)
