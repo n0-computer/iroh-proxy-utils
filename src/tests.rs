@@ -987,6 +987,52 @@ async fn test_upstream_refuses_schemes_other_than_http() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_request_body_timeout_cuts_stalled_uploads_only() -> Result {
+    let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
+    let proxy =
+        UpstreamProxy::new(AcceptAll)?.with_request_body_timeout(Some(Duration::from_millis(300)));
+    let router = Router::builder(bind_endpoint().await?)
+        .accept(ALPN, proxy)
+        .spawn();
+    let endpoint = bind_endpoint().await?;
+    let connection = endpoint
+        .connect(router.endpoint().id(), ALPN)
+        .await
+        .anyerr()?;
+    let head = format!(
+        "POST http://{origin_addr}/upload HTTP/1.1\r\nHost: {origin_addr}\r\nTransfer-Encoding: chunked\r\n\r\n"
+    );
+
+    let (mut send, recv) = connection.open_bi().await.anyerr()?;
+    send.write_all(head.as_bytes()).await.anyerr()?;
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        send.write_all(b"x").await.anyerr()?;
+    }
+    send.finish().anyerr()?;
+    let mut recv = Prebuffered::new(recv, 8192);
+    let response = HttpResponse::read(&mut recv).await?;
+    assert_eq!(response.status, StatusCode::OK);
+    let mut body = Vec::new();
+    recv.read_to_end(&mut body).await?;
+    assert_eq!(body, b"origin POST /upload: xxxxx");
+
+    let (mut send, recv) = connection.open_bi().await.anyerr()?;
+    send.write_all(head.as_bytes()).await.anyerr()?;
+    send.write_all(b"x").await.anyerr()?;
+    let mut recv = Prebuffered::new(recv, 8192);
+    let response = HttpResponse::read(&mut recv)
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()??;
+    assert_eq!(response.status, StatusCode::REQUEST_TIMEOUT);
+    drop(send);
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// An `https` target gets 502 with TLS to origins off, or with a plain origin.
 #[tokio::test]
 #[traced_test]

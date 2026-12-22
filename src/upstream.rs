@@ -5,7 +5,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -125,7 +125,8 @@ type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
 ///
 /// An origin has 60 s for the response head and no limit between body chunks,
 /// so server-sent events stay open. See [`Self::with_response_head_timeout`]
-/// and [`Self::with_response_body_timeout`].
+/// and [`Self::with_response_body_timeout`]. Uploads have no limit unless
+/// [`Self::with_request_body_timeout`] sets one.
 ///
 /// # Resolution
 ///
@@ -200,6 +201,7 @@ impl UpstreamProxy {
                 tls: None,
                 head_timeout: Some(RESPONSE_HEAD_TIMEOUT),
                 body_timeout: None,
+                request_body_timeout: None,
             },
             metrics: Default::default(),
             forwarded_headers: Default::default(),
@@ -220,6 +222,16 @@ impl UpstreamProxy {
     /// `proxy_read_timeout` does.
     pub fn with_response_body_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.http_client.body_timeout = timeout;
+        self
+    }
+
+    /// Sets how long a request body may stall between chunks, unlimited by default.
+    ///
+    /// The upload is cut off when the limit passes, and answered with 408
+    /// Request Timeout if no response has begun, as nginx's
+    /// `client_body_timeout` does.
+    pub fn with_request_body_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.http_client.request_body_timeout = timeout;
         self
     }
 
@@ -477,6 +489,7 @@ impl UpstreamProxy {
                 }
                 // The origin's response is due once hyper drops the request body.
                 let (sent, is_sent) = oneshot::channel::<()>();
+                let is_stalled = Arc::new(AtomicBool::new(false));
                 // An upgrade keeps the downstream stream for after the 101, so
                 // its request has no body.
                 let (body, upgrade) = match protocol {
@@ -488,9 +501,15 @@ impl UpstreamProxy {
                     }
                     None => {
                         let req_metrics = req_metrics.clone();
-                        let body = recv_to_stream(downstream_recv).map(move |res| {
+                        let is_stalled = is_stalled.clone();
+                        let timeout = http_client.request_body_timeout;
+                        let body = recv_to_stream(downstream_recv, timeout).map(move |res| {
                             let _sent = &sent;
-                            let bytes = res?;
+                            let bytes = res.inspect_err(|err| {
+                                if err.kind() == io::ErrorKind::TimedOut {
+                                    is_stalled.store(true, Ordering::Relaxed);
+                                }
+                            })?;
                             req_metrics.bytes_to_origin.inc_by(bytes.len() as u64);
                             Ok(Frame::data(bytes))
                         });
@@ -515,6 +534,13 @@ impl UpstreamProxy {
                 };
                 let mut response = match response {
                     Ok(response) => response,
+                    Err(err) if is_stalled.load(Ordering::Relaxed) => {
+                        let response = HttpResponse::new(StatusCode::REQUEST_TIMEOUT);
+                        respond_and_finish(&mut downstream_send, response).await?;
+                        metrics.requests_failed.inc();
+                        req_metrics.requests_failed.inc();
+                        return Err(err).context("Request body stalled");
+                    }
                     Err(err) => {
                         error_response_and_finish(downstream_send).await?;
                         metrics.requests_failed.inc();
@@ -561,6 +587,7 @@ struct OriginClient {
     tls: Option<tls::TlsClients>,
     head_timeout: Option<Duration>,
     body_timeout: Option<Duration>,
+    request_body_timeout: Option<Duration>,
 }
 
 impl OriginClient {
@@ -878,16 +905,24 @@ fn rewrite_redirect(
     }
 }
 
-// Converts a [`Prebuffered`] recv stream into a stream of [`Bytes`].
+// Converts a [`Prebuffered`] recv stream into a stream of [`Bytes`], failing a read stalled for `stall_timeout`.
 fn recv_to_stream(
     recv: Prebuffered<RecvStream>,
+    stall_timeout: Option<Duration>,
 ) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
     let (init, recv) = recv.into_parts();
-    stream::unfold((Some(init), recv), async |(mut init, mut recv)| {
+    stream::unfold((Some(init), recv), async move |(mut init, mut recv)| {
         let item: io::Result<Bytes> = if let Some(init) = init.take() {
             Ok(init)
         } else {
-            match recv.read_chunk(8192).await {
+            let chunk = match stall_timeout {
+                Some(timeout) => match recv.read_chunk(8192).timeout(timeout).await {
+                    Ok(chunk) => chunk,
+                    Err(_) => return Some((Err(io::ErrorKind::TimedOut.into()), (None, recv))),
+                },
+                None => recv.read_chunk(8192).await,
+            };
+            match chunk {
                 Err(err) => Err(err.into()),
                 Ok(None) => {
                     return None;
