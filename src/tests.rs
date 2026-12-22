@@ -22,7 +22,7 @@ use n0_tracing_test::traced_test;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::oneshot,
+    sync::{mpsc, oneshot},
 };
 use tokio_util::time::FutureExt;
 use tracing::debug;
@@ -3290,6 +3290,117 @@ async fn test_send_request() -> Result {
 }
 
 /// `send_request` takes bodies whose error is a boxed error, as hyper's client does.
+/// Returns a chunked POST to `/upload` with a body streaming what `rx` receives.
+fn channel_upload(
+    rx: mpsc::Receiver<bytes::Bytes>,
+) -> Result<http::Request<impl hyper::body::Body<Data = bytes::Bytes, Error = std::io::Error>>> {
+    let frames = n0_future::stream::unfold(rx, |mut rx| async move {
+        let bytes = rx.recv().await?;
+        Some((Ok::<_, std::io::Error>(hyper::body::Frame::data(bytes)), rx))
+    });
+    http::Request::post("/upload")
+        .header(http::header::TRANSFER_ENCODING, "chunked")
+        .body(http_body_util::StreamBody::new(frames))
+        .anyerr()
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_uploads_end_with_early_responses() -> Result {
+    let (direct_router, direct_id, _) = spawn_upstream_proxy_with_auth(RespondDirectly).await?;
+    let (deny_router, deny_id, _) = spawn_upstream_proxy_with_auth(DenyAll).await?;
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    for (upstream_id, expected) in [
+        (direct_id, StatusCode::OK),
+        (deny_id, StatusCode::FORBIDDEN),
+    ] {
+        let destination = EndpointAuthority::new(
+            upstream_id,
+            Authority::from_authority_str("site.example:80")?,
+        );
+        let (tx, rx) = mpsc::channel(1);
+        let response = proxy
+            .send_request(&destination, channel_upload(rx)?)
+            .await
+            .anyerr()?;
+        assert_eq!(response.status(), expected);
+        tx.closed().timeout(Duration::from_secs(5)).await.anyerr()?;
+        drop(response);
+    }
+    direct_router.shutdown().await.anyerr()?;
+    deny_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_uploads_end_with_cancelled_requests() -> Result {
+    let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Stall(Weak::new())).await?;
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str("site.example:80")?,
+    );
+    let (tx, rx) = mpsc::channel(1);
+    let sent = proxy
+        .send_request(&destination, channel_upload(rx)?)
+        .timeout(Duration::from_millis(200))
+        .await;
+    assert!(sent.is_err());
+    tx.closed().timeout(Duration::from_secs(5)).await.anyerr()?;
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_uploads_stream_beside_their_response() -> Result {
+    let (router, upstream_id) = spawn_upstream_proxy().await?;
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task =
+        AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_stream(listener)));
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let (tx, rx) = mpsc::channel(1);
+    let response = proxy
+        .send_request(&destination, channel_upload(rx)?)
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()?
+        .anyerr()?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    for chunk in [&b"ping"[..], b"pong"] {
+        tx.send(bytes::Bytes::from_static(chunk)).await.anyerr()?;
+        let mut echoed = Vec::new();
+        while echoed.len() < chunk.len() {
+            let frame = http_body_util::BodyExt::frame(&mut body)
+                .timeout(Duration::from_secs(5))
+                .await
+                .anyerr()?;
+            let Some(frame) = frame else {
+                n0_error::bail_any!("Response ended before the upload");
+            };
+            if let Ok(data) = frame.anyerr()?.into_data() {
+                echoed.extend_from_slice(&data);
+            }
+        }
+        assert_eq!(echoed, chunk);
+    }
+    drop(tx);
+    let end = http_body_util::BodyExt::frame(&mut body)
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()?;
+    assert!(end.is_none());
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 #[tokio::test]
 #[traced_test]
 async fn test_send_request_with_boxed_error_body() -> Result {
@@ -4598,6 +4709,14 @@ mod origin_server {
                 Some((Ok::<_, Infallible>(frame), sent + 1))
             });
             Ok::<_, Infallible>(Response::new(http_body_util::StreamBody::new(chunks)))
+        })
+        .await
+    }
+
+    /// Streams each request's body back as the response body.
+    pub(super) async fn run_echo_stream(listener: TcpListener) {
+        serve(listener, |req: Request<Incoming>| async move {
+            Ok::<_, Infallible>(Response::new(req.into_body()))
         })
         .await
     }

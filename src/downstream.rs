@@ -27,7 +27,7 @@ use iroh::{
 };
 use iroh_util::connection_pool::{self, ConnectionPool, ConnectionRef, PoolConnectError};
 use n0_error::{AnyError, Result, StdResultExt, anyerr, stack_error};
-use n0_future::{Stream, TryStreamExt};
+use n0_future::{Stream, TryStreamExt, task::AbortOnDropHandle};
 use pin_project::{pin_project, pinned_drop};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
@@ -574,16 +574,19 @@ impl DownstreamProxy {
                     upstream_recv,
                     upstream_send,
                 ));
-                response_to_hyper::<tokio::io::Empty>(response, None, metrics)
+                response_to_hyper::<tokio::io::Empty>(response, None, None, metrics)
             } else if request.method == Method::CONNECT {
-                response_to_hyper::<tokio::io::Empty>(response, None, metrics)
+                response_to_hyper::<tokio::io::Empty>(response, None, None, metrics)
             } else {
-                spawn(forward_hyper_body_and_finish(body, upstream_send));
-                response_to_hyper(response, Some(upstream_recv), metrics)
+                let upload = spawn(forward_hyper_body_and_finish(body, upstream_send));
+                let upload = AbortOnDropHandle::new(upload);
+                response_to_hyper(response, Some(upstream_recv), Some(upload), metrics)
             }
         } else {
             // For non-upgrade requests: Forward the body and read the response concurrently.
-            spawn(forward_hyper_body_and_finish(body, upstream_send));
+            // The upload ends with the response, or with this future if it is dropped first.
+            let upload = spawn(forward_hyper_body_and_finish(body, upstream_send));
+            let upload = AbortOnDropHandle::new(upload);
             let response = read_response(&mut upstream_recv).await.inspect_err(|_| {
                 metrics.requests_failed.inc();
             })?;
@@ -601,7 +604,7 @@ impl DownstreamProxy {
                     err,
                 ));
             }
-            response_to_hyper(response, Some(upstream_recv), metrics)
+            response_to_hyper(response, Some(upstream_recv), Some(upload), metrics)
         };
 
         Ok(response)
@@ -941,6 +944,8 @@ struct RequestFlags {
 }
 
 /// A byte stream reporting its end to `on_done`, on its last item or on drop.
+///
+/// Dropping it aborts the `upload` of the request body.
 #[pin_project(PinnedDrop)]
 #[derive(Debug)]
 struct TrackedStream<S, F>
@@ -950,6 +955,7 @@ where
     #[pin]
     inner: S,
     on_done: Option<F>,
+    _upload: Option<AbortOnDropHandle<()>>,
 }
 
 impl<S, F> TrackedStream<S, F>
@@ -957,10 +963,11 @@ where
     S: Stream<Item = Result<Bytes, io::Error>> + Send,
     F: for<'a> Fn(Result<(), &'a io::Error>) + Unpin + Send + 'static,
 {
-    fn new(inner: S, on_done: F) -> Self {
+    fn new(inner: S, upload: Option<AbortOnDropHandle<()>>, on_done: F) -> Self {
         Self {
             inner,
             on_done: Some(on_done),
+            _upload: upload,
         }
     }
 }
@@ -1004,9 +1011,11 @@ where
     }
 }
 
+/// Converts `response` for hyper, with `body` read from the upstream while `upload` runs.
 fn response_to_hyper<R>(
     response: HttpResponse,
     body: Option<R>,
+    upload: Option<AbortOnDropHandle<()>>,
     metrics: Arc<DownstreamMetrics>,
 ) -> Response<ResponseBody>
 where
@@ -1015,7 +1024,7 @@ where
     let body = match body {
         Some(body) => {
             let stream = ReaderStream::new(body);
-            let stream = TrackedStream::new(stream, move |res| match res {
+            let stream = TrackedStream::new(stream, upload, move |res| match res {
                 Ok(()) => {
                     metrics.requests_completed.inc();
                 }
@@ -1042,7 +1051,15 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     F: Fn(u64) + Unpin + Send + 'static,
 {
-    let result = forward_hyper_body(body, &mut send).await;
+    // A body pending its next frame would hold the stream after the upstream answered.
+    let stopped = send.get_ref().stopped();
+    let result = tokio::select! {
+        result = forward_hyper_body(body, &mut send) => result,
+        _ = stopped => {
+            debug!("upstream stopped reading the request body");
+            return Ok(());
+        }
+    };
     finish_or_reset(&mut send.into_inner(), result)
 }
 
