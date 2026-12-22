@@ -241,7 +241,6 @@ async fn read_http_response(
     Ok((response.status.as_u16(), body))
 }
 
-/// Returns a client sending its requests through the forward proxy at `proxy_addr`.
 fn proxied_client(proxy_addr: SocketAddr) -> Result<reqwest::Client> {
     let proxy = reqwest::Proxy::http(format!("http://{proxy_addr}")).anyerr()?;
     reqwest::Client::builder().proxy(proxy).build().anyerr()
@@ -266,7 +265,6 @@ where
     Ok((sender, AbortOnDropHandle::new(tokio::spawn(conn))))
 }
 
-/// Returns a WebSocket handshake request for `uri`, with `host` as `Host`.
 fn websocket_request(uri: &str, host: SocketAddr) -> Result<http::Request<Empty<bytes::Bytes>>> {
     http::Request::get(uri)
         .header("Host", host.to_string())
