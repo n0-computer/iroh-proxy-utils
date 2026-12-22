@@ -37,6 +37,9 @@ jobs:
       - name: Cargo test
         run: cargo test --locked --workspace --all-features
 
+      - name: Cargo test with default features
+        run: cargo test --locked --workspace
+
       - name: Clippy check
         run: cargo clippy --locked --workspace --all-features --all-targets --lib --bins --tests --benches --examples
 
