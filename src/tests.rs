@@ -2080,6 +2080,50 @@ async fn test_upstream_shutdown_drops_stuck_streams() -> Result {
     Ok(())
 }
 
+/// Writes a CONNECT to `target` on a new stream and returns the status of the response.
+async fn raw_connect_status(connection: &Connection, target: SocketAddr) -> Result<StatusCode> {
+    let head = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    let (mut send, recv) = connection.open_bi().await.anyerr()?;
+    send.write_all(head.as_bytes()).await.anyerr()?;
+    let mut recv = Prebuffered::new(recv, 8192);
+    Ok(HttpResponse::read(&mut recv).await?.status)
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_enforces_lowered_concurrent_streams() -> Result {
+    let (echo_addr, _echo_task) = spawn_echo_server().await?;
+    for limit in [0, 1] {
+        let transport = QuicTransportConfig::builder()
+            .max_concurrent_bidi_streams(VarInt::from_u32(3))
+            .build();
+        let upstream = UpstreamProxy::new(AcceptAll)?.with_max_concurrent_streams(limit);
+        let router = Router::builder(bind_endpoint_with_transport(transport).await?)
+            .accept(ALPN, upstream)
+            .spawn();
+        let upstream_id = router.endpoint().id();
+        let endpoint = bind_endpoint().await?;
+        let connection = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
+        let held = match limit {
+            0 => None,
+            _ => Some(connect_raw_tunnel(&connection, echo_addr).await?),
+        };
+        let status = raw_connect_status(&connection, echo_addr).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "limit {limit}");
+        if held.is_some() {
+            let other = bind_endpoint().await?;
+            let other_connection = other.connect(upstream_id, ALPN).await.anyerr()?;
+            connect_raw_tunnel(&other_connection, echo_addr).await?;
+            drop(held);
+            connection.close(VarInt::from_u32(0), b"done");
+            let reconnected = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
+            connect_raw_tunnel(&reconnected, echo_addr).await?;
+        }
+        router.shutdown().await.anyerr()?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[traced_test]
 async fn test_upstream_closes_idle_tunnels() -> Result {

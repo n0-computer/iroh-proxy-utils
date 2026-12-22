@@ -153,7 +153,7 @@ pub struct UpstreamProxy {
     metrics: Arc<UpstreamMetrics>,
     forwarded_headers: Arc<ForwardedHeaders>,
     is_proxy_status_enabled: bool,
-    max_concurrent_streams: Option<VarInt>,
+    max_concurrent_streams: Option<u32>,
     streams: Arc<Semaphore>,
 }
 
@@ -166,7 +166,7 @@ impl ProtocolHandler for UpstreamProxy {
         debug!(remote_id=%connection.remote_id().fmt_short(), "accepted connection");
         self.metrics.connections_accepted.inc();
         if let Some(count) = self.max_concurrent_streams {
-            connection.set_max_concurrent_bi_streams(count);
+            connection.set_max_concurrent_bi_streams(VarInt::from_u32(count));
         }
         let res = self
             .handle_connection(connection)
@@ -269,10 +269,11 @@ impl UpstreamProxy {
     /// Sets how many requests a single connection may have open at once.
     ///
     /// Each open WebSocket, SSE stream or tunnel holds one, so sites serving
-    /// them may want to raise this. Unset, the endpoint's transport config
+    /// them may want to raise this. A stream beyond the limit gets `503
+    /// Service Unavailable` at once. Unset, the endpoint's transport config
     /// applies.
     pub fn with_max_concurrent_streams(mut self, count: u32) -> Self {
-        self.max_concurrent_streams = Some(VarInt::from_u32(count));
+        self.max_concurrent_streams = Some(count);
         self
     }
 
@@ -306,6 +307,11 @@ impl UpstreamProxy {
 
     async fn handle_connection(&self, connection: Connection) -> Result<()> {
         let remote_id = connection.remote_id();
+        // The peer may still hold stream credit from before the limit was set.
+        let connection_streams = self.max_concurrent_streams.map(|count| {
+            let count = usize::try_from(count).unwrap_or(Semaphore::MAX_PERMITS);
+            Arc::new(Semaphore::new(count.min(Semaphore::MAX_PERMITS)))
+        });
         let mut stream_id = 0;
         loop {
             let (mut send, recv) = match connection
@@ -325,17 +331,20 @@ impl UpstreamProxy {
             };
             // A stream is open for the downstream before it is accepted, so waiting
             // for a permit would leave its request hanging.
+            let connection_permit = match &connection_streams {
+                Some(streams) => match streams.clone().try_acquire_owned() {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        debug!("connection stream limit reached, answering 503");
+                        self.refuse_stream(&mut send).await;
+                        continue;
+                    }
+                },
+                None => None,
+            };
             let Ok(permit) = self.streams.clone().try_acquire_owned() else {
                 debug!("stream cap reached, answering 503");
-                let mut response = HttpResponse::new(StatusCode::SERVICE_UNAVAILABLE);
-                response
-                    .headers
-                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-                let error = ProxyErrorType::ConnectionLimitReached;
-                let is_enabled = self.is_proxy_status_enabled;
-                if let Err(err) = respond_and_finish(&mut send, response, error, is_enabled).await {
-                    debug!("failed to refuse a stream: {err:#}");
-                }
+                self.refuse_stream(&mut send).await;
                 continue;
             };
             let auth = self.auth.clone();
@@ -349,7 +358,7 @@ impl UpstreamProxy {
             self.tasks.spawn(
                 abort.run_until_cancelled_owned(
                     async move {
-                        let _permit = permit;
+                        let _permits = (permit, connection_permit);
                         if let Err(err) = Self::handle_remote_streams(
                             auth,
                             remote_id,
@@ -372,6 +381,19 @@ impl UpstreamProxy {
                 ),
             );
             stream_id += 1;
+        }
+    }
+
+    /// Answers a stream over a stream limit with `503 Service Unavailable`.
+    async fn refuse_stream(&self, send: &mut SendStream) {
+        let mut response = HttpResponse::new(StatusCode::SERVICE_UNAVAILABLE);
+        response
+            .headers
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        let error = ProxyErrorType::ConnectionLimitReached;
+        let is_enabled = self.is_proxy_status_enabled;
+        if let Err(err) = respond_and_finish(send, response, error, is_enabled).await {
+            debug!("failed to refuse a stream: {err:#}");
         }
     }
 
