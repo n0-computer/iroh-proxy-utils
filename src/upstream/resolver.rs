@@ -26,8 +26,10 @@ pub enum Resolution {
     /// Serves this response directly, without contacting any origin.
     ///
     /// Use this to answer a proxied request with locally generated content, such
-    /// as a static file or a status page. A `content-length` header is added if
-    /// the response does not already carry one. Envoy calls this a direct response.
+    /// as a static file or a status page. Hop-by-hop headers are removed, and
+    /// `content-length` is set from the body. A 1xx status, or a 2xx to CONNECT,
+    /// is answered with 500 Internal Server Error, as no switch or tunnel follows.
+    /// Envoy calls this a direct response.
     Respond(Response<Bytes>),
 }
 
