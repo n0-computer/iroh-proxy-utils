@@ -64,7 +64,7 @@ pub(crate) async fn forward_bidi(
     Ok((r1, r2))
 }
 
-/// Tracks bytes read from or written to `inner` and reports them via `inc`.
+/// An I/O wrapper reporting the bytes read from or written to `inner` via `inc`.
 pub(crate) struct TrackedIo<T, F, G = ()> {
     inner: T,
     inc: F,
