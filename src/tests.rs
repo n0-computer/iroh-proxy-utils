@@ -240,6 +240,12 @@ async fn read_http_response(
     Ok((response.status.as_u16(), body))
 }
 
+/// Returns a client sending its requests through the forward proxy at `proxy_addr`.
+fn proxied_client(proxy_addr: SocketAddr) -> Result<reqwest::Client> {
+    let proxy = reqwest::Proxy::http(format!("http://{proxy_addr}")).anyerr()?;
+    reqwest::Client::builder().proxy(proxy).build().anyerr()
+}
+
 // -- Test resolvers --
 
 /// Extracts the endpoint id from Iroh-Destination header.
@@ -512,10 +518,7 @@ async fn test_http_forward_absolute_form() -> Result {
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     // Use reqwest with proxy - it uses absolute-form for HTTP
-    let client = reqwest::Client::builder()
-        .proxy(reqwest::Proxy::http(format!("http://{proxy_addr}")).anyerr()?)
-        .build()
-        .anyerr()?;
+    let client = proxied_client(proxy_addr)?;
     let res = client
         .get(format!("http://{origin_addr}/test/path"))
         .send()
@@ -798,10 +801,7 @@ async fn test_http_forward_dynamic_missing_header() -> Result {
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     // Request without Iroh-Destination header should fail
-    let client = reqwest::Client::builder()
-        .proxy(reqwest::Proxy::http(format!("http://{proxy_addr}")).anyerr()?)
-        .build()
-        .anyerr()?;
+    let client = proxied_client(proxy_addr)?;
     let res = client
         .get("http://example.com/path")
         .send()
@@ -1097,10 +1097,7 @@ async fn test_http_forward_post_with_body() -> Result {
     let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
-    let client = reqwest::Client::builder()
-        .proxy(reqwest::Proxy::http(format!("http://{proxy_addr}")).anyerr()?)
-        .build()
-        .anyerr()?;
+    let client = proxied_client(proxy_addr)?;
     let res = client
         .post(format!("http://{origin_addr}/upload"))
         .body("hello request body")
@@ -1989,10 +1986,7 @@ async fn test_downstream_forwards_the_upstream_proxy_status_if_on() -> Result {
     for (is_enabled, expected) in [(true, Some(denied)), (false, None)] {
         let opts = HttpProxyOpts::new(StaticForwardProxy(upstream_id)).proxy_status(is_enabled);
         let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(ProxyMode::Http(opts)).await?;
-        let client = reqwest::Client::builder()
-            .proxy(reqwest::Proxy::http(format!("http://{proxy_addr}")).anyerr()?)
-            .build()
-            .anyerr()?;
+        let client = proxied_client(proxy_addr)?;
         let res = client.get("http://site.example/").send().await.anyerr()?;
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
         let header = res.headers().get("proxy-status");
@@ -2578,10 +2572,7 @@ async fn test_concurrent_requests() -> Result {
     let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
-    let client = reqwest::Client::builder()
-        .proxy(reqwest::Proxy::http(format!("http://{proxy_addr}")).anyerr()?)
-        .build()
-        .anyerr()?;
+    let client = proxied_client(proxy_addr)?;
 
     // Spawn multiple concurrent requests
     let mut handles = Vec::new();
@@ -2615,10 +2606,7 @@ async fn test_large_request_body() -> Result {
     let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
-    let client = reqwest::Client::builder()
-        .proxy(reqwest::Proxy::http(format!("http://{proxy_addr}")).anyerr()?)
-        .build()
-        .anyerr()?;
+    let client = proxied_client(proxy_addr)?;
 
     // 1MB body
     let body = "x".repeat(1024 * 1024);
@@ -2661,10 +2649,7 @@ async fn test_forward_and_reverse_combined() -> Result {
         let (proxy_addr, _, proxy_task) = spawn_downstream_proxy(mode).await?;
 
         // Absolute-form request should go to forward origin
-        let client = reqwest::Client::builder()
-            .proxy(reqwest::Proxy::http(format!("http://{proxy_addr}")).anyerr()?)
-            .build()
-            .anyerr()?;
+        let client = proxied_client(proxy_addr)?;
         let res = client
             .get(format!("http://{forward_origin_addr}/forward-path"))
             .send()
@@ -5291,10 +5276,7 @@ mod metrics {
         let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
         let (proxy_addr, _, downstream_metrics, proxy_task) =
             spawn_downstream_proxy_with_metrics(mode).await?;
-        let client = reqwest::Client::builder()
-            .proxy(reqwest::Proxy::http(format!("http://{proxy_addr}")).anyerr()?)
-            .build()
-            .anyerr()?;
+        let client = proxied_client(proxy_addr)?;
         let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(1);
         let body = reqwest::Body::wrap_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
 
@@ -5389,10 +5371,7 @@ mod metrics {
         let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
         let (proxy_addr, _, metrics, _proxy_task) =
             spawn_downstream_proxy_with_metrics(mode).await?;
-        let client = reqwest::Client::builder()
-            .proxy(reqwest::Proxy::http(format!("http://{proxy_addr}")).anyerr()?)
-            .build()
-            .anyerr()?;
+        let client = proxied_client(proxy_addr)?;
 
         let res = client
             .get(format!("http://{origin_addr}/"))
@@ -5565,10 +5544,7 @@ mod metrics {
         let mode = ProxyMode::Http(HttpProxyOpts::new(RejectAll));
         let (proxy_addr, _, metrics, proxy_task) =
             spawn_downstream_proxy_with_metrics(mode).await?;
-        let client = reqwest::Client::builder()
-            .proxy(reqwest::Proxy::http(format!("http://{proxy_addr}")).anyerr()?)
-            .build()
-            .anyerr()?;
+        let client = proxied_client(proxy_addr)?;
         let res = client
             .get("http://example.com/denied")
             .send()
