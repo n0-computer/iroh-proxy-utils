@@ -1,7 +1,7 @@
 use std::{convert::Infallible, fmt::Debug, io, net::SocketAddr, sync::Arc};
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header, uri::Scheme};
 use http_body_util::{BodyExt, Empty, StreamBody, combinators::BoxBody};
 use hyper::{
     Request, Response,
@@ -285,6 +285,7 @@ impl DownstreamProxy {
     ///
     /// The request target is rewritten to absolute form for the destination's
     /// authority, and the original `Host`, if any, moves to `X-Forwarded-Host`.
+    /// An `https` request URI keeps its scheme, and any other becomes `http`.
     /// No `X-Forwarded-For` or `Via` is added. A request upgrading its
     /// connection, such as a WebSocket handshake or an HTTP/2 extended
     /// CONNECT, is joined with the upstream once the upgrade is accepted. The
@@ -314,8 +315,12 @@ impl DownstreamProxy {
         if flags.is_connect && !flags.is_h2_extended_connect {
             return Err(Deny::bad_request(anyerr!("CONNECT requests are not supported")).into());
         }
+        let scheme = match request.uri.scheme() == Some(&Scheme::HTTPS) {
+            true => Scheme::HTTPS,
+            false => Scheme::HTTP,
+        };
         request
-            .set_absolute_http_authority(destination.authority.clone())
+            .set_absolute_authority(scheme, destination.authority.clone())
             .map_err(|err| ProxyError::new(Some(StatusCode::BAD_REQUEST), err))?;
         self.count_accepted(flags);
         self.forward_request(destination.endpoint_id, request, body, upgrade, flags)

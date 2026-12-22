@@ -343,6 +343,24 @@ impl OriginResolver for RespondWith {
     }
 }
 
+/// Origin resolver that answers every request with its target as the body.
+struct RespondWithTarget;
+
+impl OriginResolver for RespondWithTarget {
+    async fn resolve(
+        &self,
+        _remote_id: EndpointId,
+        req: &HttpProxyRequest,
+    ) -> Result<Resolution, Rejection> {
+        let target = match &req.kind {
+            HttpProxyRequestKind::Tunnel { target } => target.to_string(),
+            HttpProxyRequestKind::Absolute { target, .. } => target.to_string(),
+        };
+        let response = http::Response::new(bytes::Bytes::from(target));
+        Ok(Resolution::Respond(response))
+    }
+}
+
 /// Writes `head` on a new stream to the upstream proxy and returns the response and its body.
 async fn send_raw_to_upstream(
     upstream_id: EndpointId,
@@ -1825,6 +1843,38 @@ async fn test_send_request_forwards_bodies_without_framing() -> Result {
         let response = proxy.send_request(&destination, request).await.anyerr()?;
         let body = response.into_body().collect().await.anyerr()?.to_bytes();
         assert_eq!(&body[..], expected.as_bytes());
+    }
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_send_request_keeps_an_https_scheme() -> Result {
+    let (upstream_router, upstream_id, _) =
+        spawn_upstream_proxy_with_auth(RespondWithTarget).await?;
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    for (port, uri, target) in [
+        (443, "https://visitor.example/a", "https://site.example/a"),
+        (
+            8443,
+            "https://visitor.example/a",
+            "https://site.example:8443/a",
+        ),
+        (443, "/a", "http://site.example:443/a"),
+        (80, "http://visitor.example/a", "http://site.example/a"),
+    ] {
+        let authority = Authority::new("site.example".to_owned(), port);
+        let destination = EndpointAuthority::new(upstream_id, authority);
+        let request = http::Request::get(uri)
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .anyerr()?;
+        let response = proxy.send_request(&destination, request).await.anyerr()?;
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .anyerr()?
+            .to_bytes();
+        assert_eq!(&body[..], target.as_bytes(), "{uri}");
     }
     upstream_router.shutdown().await.anyerr()?;
     Ok(())
