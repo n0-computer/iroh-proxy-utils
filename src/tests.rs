@@ -3935,6 +3935,35 @@ async fn test_chunked_get_through_the_downstream_keeps_its_body() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_unasked_protocol_switch_gets_502() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_canned_origin(
+        |_, _| {
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n"
+                .to_owned()
+        },
+        Duration::from_secs(1),
+    )
+    .await?;
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let request = http::Request::get("/")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .anyerr()?;
+    let refused = proxy.send_request(&destination, request).await;
+    assert_eq!(
+        refused.err().and_then(|err| err.response_status()),
+        Some(StatusCode::BAD_GATEWAY)
+    );
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// A response body the origin cuts off ends in an error at the client.
 #[tokio::test]
 #[traced_test]
