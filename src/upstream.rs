@@ -620,13 +620,13 @@ impl UpstreamProxy {
                 );
                 let headers = req.headers;
                 // The origin's response is due once hyper drops the request body.
-                let (sent, is_sent) = oneshot::channel::<()>();
+                let (body_dropped_tx, body_dropped) = oneshot::channel::<()>();
                 let is_stalled = Arc::new(AtomicBool::new(false));
                 // An upgrade keeps the downstream stream for after the 101, so
                 // its request has no body.
                 let (body, upgrade) = match protocol {
                     Some(protocol) => {
-                        drop(sent);
+                        drop(body_dropped_tx);
                         (RequestBody::default(), Some((protocol, downstream_recv)))
                     }
                     None => {
@@ -634,7 +634,7 @@ impl UpstreamProxy {
                         let is_stalled = is_stalled.clone();
                         let timeout = http_client.request_body_timeout;
                         let body = recv_to_stream(downstream_recv, timeout).map(move |res| {
-                            let _sent = &sent;
+                            let _body_dropped_tx = &body_dropped_tx;
                             let bytes = res.inspect_err(|err| {
                                 if err.kind() == io::ErrorKind::TimedOut {
                                     is_stalled.store(true, Ordering::Relaxed);
@@ -652,7 +652,7 @@ impl UpstreamProxy {
                 *request.headers_mut() = headers;
 
                 let silence = async {
-                    is_sent.await.ok();
+                    body_dropped.await.ok();
                     match http_client.response_head_timeout {
                         Some(timeout) => tokio::time::sleep(timeout).await,
                         None => std::future::pending().await,
