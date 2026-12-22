@@ -270,9 +270,11 @@ impl UpstreamProxy {
     /// Sets how many requests a single connection may have open at once.
     ///
     /// Each open WebSocket, SSE stream or tunnel holds one, so sites serving
-    /// them may want to raise this. A stream beyond the limit gets `503
-    /// Service Unavailable` at once. Unset, the endpoint's transport config
-    /// applies.
+    /// them may want to raise this. The peer gets no stream credit beyond the
+    /// limit, so a downstream proxy waits for a stream and answers `504
+    /// Gateway Timeout` after 10 s. A stream on credit from before the limit
+    /// was set gets `503 Service Unavailable` at once. Unset, the endpoint's
+    /// transport config applies.
     pub fn with_max_concurrent_streams(mut self, count: u32) -> Self {
         self.max_concurrent_streams = Some(count);
         self
