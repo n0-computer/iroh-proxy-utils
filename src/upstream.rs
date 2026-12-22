@@ -336,16 +336,14 @@ impl UpstreamProxy {
             };
             // A stream is open for the downstream before it is accepted, so waiting
             // for a permit would leave its request hanging.
-            let connection_permit = match &connection_streams {
-                Some(streams) => match streams.clone().try_acquire_owned() {
-                    Ok(permit) => Some(permit),
-                    Err(_) => {
-                        debug!("connection stream limit reached, answering 503");
-                        self.refuse_stream(&mut send).await;
-                        continue;
-                    }
-                },
-                None => None,
+            let connection_permit = connection_streams
+                .as_ref()
+                .map(|streams| streams.clone().try_acquire_owned())
+                .transpose();
+            let Ok(connection_permit) = connection_permit else {
+                debug!("connection stream limit reached, answering 503");
+                self.refuse_stream(&mut send).await;
+                continue;
             };
             let Ok(permit) = self.streams.clone().try_acquire_owned() else {
                 debug!("stream cap reached, answering 503");
