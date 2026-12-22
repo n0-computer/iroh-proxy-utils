@@ -369,6 +369,10 @@ impl HttpRequest {
     ///
     /// Per the de facto standard, this identifies the originating client IP
     /// for requests forwarded through proxies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidHeaderValue`] if the address text is not a valid header value.
     pub fn set_forwarded_for(
         &mut self,
         src_addr: SocketAddr,
@@ -381,6 +385,10 @@ impl HttpRequest {
     /// Appends an `X-Forwarded-For` header with the client address if the source is a TCP address.
     ///
     /// Does nothing if `src_addr` is [`SrcAddr::Unix`].
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::set_forwarded_for`] does.
     pub fn set_forwarded_for_if_tcp(
         &mut self,
         src_addr: SrcAddr,
