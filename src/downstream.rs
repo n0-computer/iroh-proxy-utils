@@ -41,8 +41,8 @@ pub use self::opts::{
 pub use crate::parse::SrcAddr;
 use crate::{
     ALPN, Authority, inc_by_delta,
-    parse::{HttpRequest, HttpResponse},
-    proxy_status::ProxyErrorType,
+    parse::{HttpRequest, HttpResponse, X_FORWARDED_HOST},
+    proxy_status::{PROXY_STATUS, ProxyErrorType},
     traits::Prebufferable,
     util::{
         HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedRead, TrackedWrite, finish_or_reset,
@@ -118,7 +118,7 @@ impl DownstreamProxy {
         }
     }
 
-    /// Sets whether [`Self::send_request`] copies `Host` to `X-Forwarded-Host`, on by default.
+    /// Sets whether [`Self::send_request`] sets `X-Forwarded-Host` or removes it, on by default.
     pub fn with_forwarded_host(mut self, is_enabled: bool) -> Self {
         self.is_host_forwarded = is_enabled;
         self
@@ -304,8 +304,9 @@ impl DownstreamProxy {
     /// Sends `request` to `destination` over iroh and returns the upstream's response.
     ///
     /// The request target is rewritten to absolute form for the destination's
-    /// authority, and the original `Host`, if any, moves to `X-Forwarded-Host`
-    /// unless turned off with [`Self::with_forwarded_host`].
+    /// authority. `X-Forwarded-Host` is replaced by the original `Host`, or else
+    /// the URI authority, unless turned off with [`Self::with_forwarded_host`].
+    /// The caller filters the client's other forwarded headers.
     /// No `X-Forwarded-For` or `Via` is added. A request upgrading its
     /// connection, such as a WebSocket handshake or an HTTP/2 extended
     /// CONNECT, is joined with the upstream once the upgrade is accepted. The
@@ -315,6 +316,8 @@ impl DownstreamProxy {
     ///
     /// The upstream's own refusals, such as 403 Forbidden from its resolver,
     /// arrive as responses with an RFC 9209 `Proxy-Status`.
+    /// [`HttpProxyOpts::proxy_status`] does not apply, and the caller keeps or
+    /// removes the header.
     ///
     /// # Errors
     ///
@@ -335,16 +338,15 @@ impl DownstreamProxy {
         if flags.is_connect && !flags.is_h2_extended_connect {
             return Err(Deny::bad_request(anyerr!("CONNECT requests are not supported")).into());
         }
-        // Without `Host`, the target rewrite sets no `X-Forwarded-Host`.
-        if !self.is_host_forwarded {
-            request.headers.remove(header::HOST);
-        }
         request
             .set_absolute_http_authority(destination.authority.clone())
             .map_err(|err| {
                 let error_type = ProxyErrorType::HttpRequestError;
                 ProxyError::with_cause(StatusCode::BAD_REQUEST, error_type, err)
             })?;
+        if !self.is_host_forwarded {
+            request.headers.remove(X_FORWARDED_HOST);
+        }
         self.count_accepted(flags);
         self.forward_request(destination.endpoint_id, request, body, upgrade, flags)
             .await
@@ -371,8 +373,13 @@ impl DownstreamProxy {
         };
 
         self.count_accepted(flags);
-        self.forward_request(destination, request, body, upgrade, flags)
-            .await
+        let mut response = self
+            .forward_request(destination, request, body, upgrade, flags)
+            .await?;
+        if !opts.is_proxy_status_enabled {
+            response.headers_mut().remove(PROXY_STATUS);
+        }
+        Ok(response)
     }
 
     /// Counts an accepted request in the metrics.
