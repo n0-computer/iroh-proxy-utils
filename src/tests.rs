@@ -3050,7 +3050,7 @@ async fn test_downstream_forwards_the_h1_host_if_on() -> Result {
 #[tokio::test]
 #[traced_test]
 async fn test_downstream_forwards_the_h2_authority_as_host() -> Result {
-    let request = http::Request::get("https://visitor.example/")
+    let request = http::Request::get("http://visitor.example/")
         .version(http::Version::HTTP_2)
         .body(http_body_util::Empty::new())
         .anyerr()?;
@@ -3065,7 +3065,7 @@ async fn test_downstream_replaces_a_client_forwarded_host() -> Result {
     for (is_enabled, expected) in [(true, Some("visitor.example")), (false, None)] {
         for version in [http::Version::HTTP_11, http::Version::HTTP_2] {
             let request = match version {
-                http::Version::HTTP_2 => http::Request::get("https://visitor.example/"),
+                http::Version::HTTP_2 => http::Request::get("http://visitor.example/"),
                 _ => http::Request::get("/").header(http::header::HOST, "visitor.example"),
             }
             .version(version)
