@@ -2270,6 +2270,68 @@ async fn test_upstream_shutdown_drops_stuck_streams() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_shutdown_resets_cut_off_streams() -> Result {
+    let (router, upstream_id) = spawn_upstream_proxy().await?;
+    let (early_addr, _early_task) = spawn_canned_origin(
+        |_, _| "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_owned(),
+        Duration::from_secs(30),
+    )
+    .await?;
+    let (chunked_addr, _chunked_task) = spawn_canned_origin(
+        |_, _| "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n".to_owned(),
+        Duration::from_secs(30),
+    )
+    .await?;
+    let (quiet_addr, _quiet_task) =
+        spawn_canned_origin(|_, _| "pong".to_owned(), Duration::from_secs(30)).await?;
+    let endpoint = bind_endpoint().await?;
+    let connection = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
+
+    let (mut upload, upload_recv) = connection.open_bi().await.anyerr()?;
+    let head = format!(
+        "POST http://{early_addr}/ HTTP/1.1\r\nHost: {early_addr}\r\nTransfer-Encoding: chunked\r\n\r\n"
+    );
+    upload.write_all(head.as_bytes()).await.anyerr()?;
+    let mut upload_recv = Prebuffered::new(upload_recv, 8192);
+    assert_eq!(
+        HttpResponse::read(&mut upload_recv).await?.status,
+        StatusCode::OK
+    );
+
+    let (mut send, recv) = connection.open_bi().await.anyerr()?;
+    let head = format!("GET http://{chunked_addr}/ HTTP/1.1\r\nHost: {chunked_addr}\r\n\r\n");
+    send.write_all(head.as_bytes()).await.anyerr()?;
+    send.finish().anyerr()?;
+    let mut download = Prebuffered::new(recv, 8192);
+    assert_eq!(
+        HttpResponse::read(&mut download).await?.status,
+        StatusCode::OK
+    );
+    let mut buf = [0u8; 5];
+    download.read_exact(&mut buf).await?;
+    assert_eq!(&buf, b"hello");
+
+    let (mut tunnel_send, mut tunnel_recv) = connect_raw_tunnel(&connection, quiet_addr).await?;
+    tunnel_send.write_all(b"ping").await.anyerr()?;
+    let mut buf = [0u8; 4];
+    tunnel_recv.read_exact(&mut buf).await?;
+    assert_eq!(&buf, b"pong");
+
+    router.shutdown().await.anyerr()?;
+    for mut recv in [download, tunnel_recv] {
+        let rest = recv
+            .read_to_end(&mut Vec::new())
+            .timeout(Duration::from_secs(5))
+            .await
+            .anyerr()?;
+        assert!(rest.is_err(), "{rest:?}");
+    }
+    drop(upload);
+    Ok(())
+}
+
 /// Writes a CONNECT to `target` on a new stream and returns the status of the response.
 async fn raw_connect_status(connection: &Connection, target: SocketAddr) -> Result<StatusCode> {
     let head = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");

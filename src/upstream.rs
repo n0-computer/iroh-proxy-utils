@@ -354,32 +354,35 @@ impl UpstreamProxy {
             let metrics = self.metrics.clone();
             let forwarded_headers = self.forwarded_headers.clone();
             let is_proxy_status_enabled = self.is_proxy_status_enabled;
-            // Shutdown drops a task still running after the grace period.
+            // Shutdown ends a task still running after the grace period.
             let abort = self.abort.clone();
             self.tasks.spawn(
-                abort.run_until_cancelled_owned(
-                    async move {
-                        let _permits = (permit, connection_permit);
-                        if let Err(err) = Self::handle_remote_streams(
-                            auth,
-                            remote_id,
-                            (send, recv),
-                            http_client,
-                            metrics,
-                            &forwarded_headers,
-                            is_proxy_status_enabled,
-                        )
-                        .await
-                        {
-                            if shutdown.is_cancelled() {
-                                debug!("aborted at shutdown: {err:#}");
-                            } else {
-                                warn!("failed to handle streams: {err:#}");
-                            }
+                async move {
+                    let _permits = (permit, connection_permit);
+                    let handled = Self::handle_remote_streams(
+                        auth,
+                        remote_id,
+                        (&mut send, recv),
+                        http_client,
+                        metrics,
+                        &forwarded_headers,
+                        is_proxy_status_enabled,
+                    );
+                    // The stream finishes when dropped, so a cut-off response resets it.
+                    let Some(result) = abort.run_until_cancelled(handled).await else {
+                        send.reset(VarInt::from_u32(0)).ok();
+                        debug!("aborted at shutdown");
+                        return;
+                    };
+                    if let Err(err) = result {
+                        if shutdown.is_cancelled() {
+                            debug!("aborted at shutdown: {err:#}");
+                        } else {
+                            warn!("failed to handle streams: {err:#}");
                         }
                     }
-                    .instrument(error_span!("stream", id=%stream_id)),
-                ),
+                }
+                .instrument(error_span!("stream", id=%stream_id)),
             );
             stream_id += 1;
         }
@@ -401,7 +404,7 @@ impl UpstreamProxy {
     async fn handle_remote_streams(
         auth: Arc<DynOriginResolver<'static>>,
         remote_id: EndpointId,
-        (mut downstream_send, downstream_recv): (SendStream, RecvStream),
+        (downstream_send, downstream_recv): (&mut SendStream, RecvStream),
         http_client: OriginClient,
         metrics: Arc<UpstreamMetrics>,
         forwarded_headers: &ForwardedHeaders,
@@ -421,13 +424,8 @@ impl UpstreamProxy {
                 if is_too_large {
                     let response = HttpResponse::new(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
                     let error = ProxyErrorType::HttpRequestError;
-                    respond_and_finish(
-                        &mut downstream_send,
-                        response,
-                        error,
-                        is_proxy_status_enabled,
-                    )
-                    .await?;
+                    respond_and_finish(downstream_send, response, error, is_proxy_status_enabled)
+                        .await?;
                 }
                 return Err(err);
             }
@@ -448,7 +446,7 @@ impl UpstreamProxy {
                 let response = HttpResponse::new(StatusCode::BAD_REQUEST);
                 let error = ProxyErrorType::HttpRequestError;
                 return respond_and_finish(
-                    &mut downstream_send,
+                    downstream_send,
                     response,
                     error,
                     is_proxy_status_enabled,
@@ -467,13 +465,8 @@ impl UpstreamProxy {
             debug!(%status, "refused request framing");
             let response = HttpResponse::new(status);
             let error = ProxyErrorType::HttpRequestError;
-            return respond_and_finish(
-                &mut downstream_send,
-                response,
-                error,
-                is_proxy_status_enabled,
-            )
-            .await;
+            return respond_and_finish(downstream_send, response, error, is_proxy_status_enabled)
+                .await;
         }
         let protocol = upgrade_protocol(&req.headers);
         filter_hop_by_hop_request_headers(&mut req.headers, protocol.is_some());
@@ -487,13 +480,8 @@ impl UpstreamProxy {
             debug!(%scheme, "unsupported scheme");
             let response = HttpResponse::new(StatusCode::BAD_REQUEST);
             let error = ProxyErrorType::HttpRequestError;
-            return respond_and_finish(
-                &mut downstream_send,
-                response,
-                error,
-                is_proxy_status_enabled,
-            )
-            .await;
+            return respond_and_finish(downstream_send, response, error, is_proxy_status_enabled)
+                .await;
         }
         // A proxy replaces `Host` with the target's authority (RFC 9112 Section 3.2.2).
         let host = HeaderValue::try_from(requested.to_uri_authority(&scheme)).anyerr()?;
@@ -512,7 +500,7 @@ impl UpstreamProxy {
                 let response = HttpResponse::new(reason.status());
                 let error = ProxyErrorType::from_refusal(reason.status());
                 return respond_and_finish(
-                    &mut downstream_send,
+                    downstream_send,
                     response,
                     error,
                     is_proxy_status_enabled,
@@ -534,16 +522,11 @@ impl UpstreamProxy {
                 if status.is_informational() || (method == Method::CONNECT && status.is_success()) {
                     let response = HttpResponse::new(StatusCode::INTERNAL_SERVER_ERROR);
                     let error = ProxyErrorType::ProxyConfigurationError;
-                    respond_and_finish(
-                        &mut downstream_send,
-                        response,
-                        error,
-                        is_proxy_status_enabled,
-                    )
-                    .await?;
+                    respond_and_finish(downstream_send, response, error, is_proxy_status_enabled)
+                        .await?;
                     bail_any!("Resolver answered {method} with {status} without a handoff");
                 }
-                write_bytes_response(&method, response, &mut downstream_send).await?;
+                write_bytes_response(&method, response, downstream_send).await?;
                 downstream_send.finish().anyerr()?;
                 outcome.complete();
                 return Ok(());
@@ -577,7 +560,7 @@ impl UpstreamProxy {
                     Ok(tcp_stream) => {
                         debug!(%authority, "connected to origin");
                         HttpResponse::with_reason(StatusCode::OK, "Connection Established")
-                            .write(&mut downstream_send)
+                            .write(downstream_send)
                             .await
                             .context("Failed to write CONNECT response to downstream")?;
                         let (origin_recv, mut origin_send) = tcp_stream.into_split();
@@ -588,7 +571,7 @@ impl UpstreamProxy {
                         let mut downstream_recv = TrackedRead::new(&mut downstream_recv, |d| {
                             req_metrics.bytes_to_origin.inc_by(d);
                         });
-                        let mut downstream_send = TrackedWrite::new(&mut downstream_send, |d| {
+                        let mut downstream_send = TrackedWrite::new(downstream_send, |d| {
                             req_metrics.bytes_from_origin.inc_by(d);
                         });
 
@@ -616,13 +599,8 @@ impl UpstreamProxy {
                 if let Some(reason) = refusal {
                     let response = HttpResponse::with_reason(StatusCode::BAD_GATEWAY, reason);
                     let error = ProxyErrorType::ProxyConfigurationError;
-                    respond_and_finish(
-                        &mut downstream_send,
-                        response,
-                        error,
-                        is_proxy_status_enabled,
-                    )
-                    .await?;
+                    respond_and_finish(downstream_send, response, error, is_proxy_status_enabled)
+                        .await?;
                     return Err(anyerr!(
                         "{reason} for {}://{}",
                         origin.scheme(),
@@ -684,7 +662,7 @@ impl UpstreamProxy {
                         let response = HttpResponse::new(StatusCode::GATEWAY_TIMEOUT);
                         let error = ProxyErrorType::HttpResponseTimeout;
                         respond_and_finish(
-                            &mut downstream_send,
+                            downstream_send,
                             response,
                             error,
                             is_proxy_status_enabled,
@@ -699,7 +677,7 @@ impl UpstreamProxy {
                         let response = HttpResponse::new(StatusCode::REQUEST_TIMEOUT);
                         let error = ProxyErrorType::HttpRequestError;
                         respond_and_finish(
-                            &mut downstream_send,
+                            downstream_send,
                             response,
                             error,
                             is_proxy_status_enabled,
@@ -718,7 +696,7 @@ impl UpstreamProxy {
                 let res = forward_response(
                     response,
                     upgrade,
-                    &mut downstream_send,
+                    downstream_send,
                     http_client.body_timeout,
                     http_client.tunnel_idle_timeout,
                     &req_metrics,
@@ -1012,12 +990,12 @@ async fn forward_response(
 }
 
 async fn error_response_and_finish(
-    mut send: SendStream,
+    send: &mut SendStream,
     error: ProxyErrorType,
     is_proxy_status_enabled: bool,
 ) -> Result<()> {
     let response = HttpResponse::with_reason(StatusCode::BAD_GATEWAY, "Origin Is Unreachable");
-    respond_and_finish(&mut send, response, error, is_proxy_status_enabled).await
+    respond_and_finish(send, response, error, is_proxy_status_enabled).await
 }
 
 /// Writes `response` with no body and an optional `Proxy-Status` for `error`, then finishes `send`.
