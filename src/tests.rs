@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     net::{Ipv6Addr, SocketAddr},
+    num::NonZeroUsize,
     str::FromStr,
     sync::{Arc, OnceLock, Weak},
     time::Duration,
@@ -2045,7 +2046,7 @@ async fn test_upstream_raises_concurrent_streams() -> Result {
 #[tokio::test]
 #[traced_test]
 async fn test_upstream_caps_total_streams() -> Result {
-    let upstream = UpstreamProxy::new(AcceptAll).with_max_total_streams(1);
+    let upstream = UpstreamProxy::new(AcceptAll).with_max_total_streams(NonZeroUsize::new(1));
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -2104,7 +2105,7 @@ async fn connect_raw_tunnel(
 #[tokio::test]
 #[traced_test]
 async fn test_upstream_drops_responses_the_downstream_stops() -> Result {
-    let upstream = UpstreamProxy::new(AcceptAll).with_max_total_streams(1);
+    let upstream = UpstreamProxy::new(AcceptAll).with_max_total_streams(NonZeroUsize::new(1));
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -2158,7 +2159,7 @@ async fn test_upstream_drops_responses_the_downstream_stops() -> Result {
 #[traced_test]
 async fn test_upstream_drops_requests_the_downstream_stops_before_the_head() -> Result {
     let upstream = UpstreamProxy::new(AcceptAll)
-        .with_max_total_streams(1)
+        .with_max_total_streams(NonZeroUsize::new(1))
         .with_response_head_timeout(None);
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
@@ -2206,7 +2207,7 @@ async fn test_upstream_drops_requests_the_downstream_stops_before_the_head() -> 
 #[tokio::test]
 #[traced_test]
 async fn test_upstream_ends_tunnels_the_downstream_stops() -> Result {
-    let upstream = UpstreamProxy::new(AcceptAll).with_max_total_streams(1);
+    let upstream = UpstreamProxy::new(AcceptAll).with_max_total_streams(NonZeroUsize::new(1));
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -2519,7 +2520,7 @@ async fn test_listener_caps_connections() -> Result {
         Authority::from_authority_str(&echo_addr.to_string())?,
     );
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default())
-        .with_max_connections(Some(1));
+        .with_max_connections(NonZeroUsize::new(1));
     let listener = TcpListener::bind("localhost:0").await?;
     let proxy_addr = listener.local_addr()?;
     let _proxy_task = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -2556,7 +2557,7 @@ async fn test_listener_caps_upgraded_connections() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (echo_addr, _echo_task) = spawn_echo_server().await?;
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default())
-        .with_max_connections(Some(1));
+        .with_max_connections(NonZeroUsize::new(1));
     let listener = TcpListener::bind("localhost:0").await?;
     let proxy_addr = listener.local_addr()?;
     let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));

@@ -1,6 +1,7 @@
 use std::{
     error::Error,
     io,
+    num::NonZeroUsize,
     pin::Pin,
     sync::{
         Arc,
@@ -286,9 +287,10 @@ impl UpstreamProxy {
     ///
     /// A stream beyond the cap gets `503 Service Unavailable` at once. The cap
     /// also bounds concurrent DNS lookups under pass-through resolvers such as
-    /// [`AcceptAll`]. Defaults to 512.
-    pub fn with_max_total_streams(mut self, count: usize) -> Self {
-        self.streams = Arc::new(Semaphore::new(count.min(Semaphore::MAX_PERMITS)));
+    /// [`AcceptAll`]. Defaults to 512, and `None` removes the cap.
+    pub fn with_max_total_streams(mut self, max: Option<NonZeroUsize>) -> Self {
+        let max = max.map_or(Semaphore::MAX_PERMITS, NonZeroUsize::get);
+        self.streams = Arc::new(Semaphore::new(max.min(Semaphore::MAX_PERMITS)));
         self
     }
 

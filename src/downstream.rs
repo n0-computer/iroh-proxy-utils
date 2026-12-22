@@ -3,6 +3,7 @@ use std::{
     fmt::Debug,
     io,
     net::SocketAddr,
+    num::NonZeroUsize,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
@@ -158,9 +159,10 @@ impl DownstreamProxy {
     ///
     /// A connection beyond the cap waits in the listen backlog until another
     /// one closes. A CONNECT tunnel or WebSocket keeps its connection open
-    /// until it ends.
-    pub fn with_max_connections(mut self, max: Option<usize>) -> Self {
-        self.connections = max.map(|max| Arc::new(Semaphore::new(max.min(Semaphore::MAX_PERMITS))));
+    /// until it ends. `None` removes the cap.
+    pub fn with_max_connections(mut self, max: Option<NonZeroUsize>) -> Self {
+        self.connections =
+            max.map(|max| Arc::new(Semaphore::new(max.get().min(Semaphore::MAX_PERMITS))));
         self
     }
 
