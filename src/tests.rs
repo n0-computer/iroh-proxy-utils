@@ -1252,7 +1252,7 @@ async fn test_refused_upgrades_forward_their_response() -> Result {
             linger,
         )
         .await?;
-        let origin = Origin::new(Authority::from(origin_addr));
+        let origin = Origin::from(origin_addr);
         let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
         let head = format!(
             "GET http://{site}/ws HTTP/1.1\r\nHost: {site}\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n"
@@ -3781,7 +3781,7 @@ async fn test_upstream_sets_headers_a_remote_names_in_connection() -> Result {
     let _origin_task =
         AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_headers(listener)));
     let public = Authority::new("public.example".to_owned(), 443)?;
-    let origin = Origin::new(Authority::from(origin_addr))
+    let origin = Origin::from(origin_addr)
         .with_host(http::HeaderValue::from_static("public.example"))
         .with_public_url(Scheme::HTTPS, public)
         .with_header(
@@ -4151,7 +4151,7 @@ async fn test_redirects_to_the_origin_are_mapped_back() -> Result {
     let origin_addr = listener.local_addr()?;
     let _origin_task =
         AbortOnDropHandle::new(tokio::spawn(origin_server::run_redirect_to_host(listener)));
-    let origin = Origin::new(Authority::from(origin_addr));
+    let origin = Origin::from(origin_addr);
     let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let site = Authority::new("site.example".to_owned(), 80)?;
@@ -4176,7 +4176,7 @@ async fn test_redirects_to_the_origin_map_to_the_public_url() -> Result {
     let _origin_task =
         AbortOnDropHandle::new(tokio::spawn(origin_server::run_redirect_to_host(listener)));
     let public = Authority::new("public.example".to_owned(), 443)?;
-    let origin = Origin::new(Authority::from(origin_addr)).with_public_url(Scheme::HTTPS, public);
+    let origin = Origin::from(origin_addr).with_public_url(Scheme::HTTPS, public);
     let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let site = Authority::new("site.example".to_owned(), 80)?;
