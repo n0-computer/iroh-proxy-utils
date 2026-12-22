@@ -1061,25 +1061,18 @@ fn recv_to_stream(
     let (init, recv) = recv.into_parts();
     let state = (Some(init), recv, stall_timeout);
     stream::unfold(state, async |(mut init, mut recv, stall_timeout)| {
-        let item: io::Result<Bytes> = if let Some(init) = init.take() {
-            Ok(init)
-        } else {
-            let chunk = match stall_timeout {
-                Some(timeout) => match recv.read_chunk(8192).timeout(timeout).await {
-                    Ok(chunk) => chunk,
-                    Err(_) => {
-                        let stalled = Err(io::ErrorKind::TimedOut.into());
-                        return Some((stalled, (None, recv, stall_timeout)));
-                    }
-                },
-                None => recv.read_chunk(8192).await,
-            };
-            match chunk {
-                Err(err) => Err(err.into()),
-                Ok(None) => {
-                    return None;
-                }
-                Ok(Some(chunk)) => Ok(chunk),
+        let item = match init.take() {
+            Some(init) => Ok(init),
+            None => {
+                let read = async { recv.read_chunk(8192).await.map_err(io::Error::from) };
+                let chunk = match stall_timeout {
+                    Some(timeout) => read
+                        .timeout(timeout)
+                        .await
+                        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
+                    None => read.await,
+                };
+                chunk.transpose()?
             }
         };
         Some((item, (None, recv, stall_timeout)))
