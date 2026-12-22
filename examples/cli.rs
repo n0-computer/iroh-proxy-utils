@@ -42,7 +42,7 @@ enum Cli {
         #[clap(short, long, default_value_t = 0)]
         port: u16,
     },
-    /// Spawn an upstream iroh proxy.
+    /// Spawn a demo upstream iroh proxy forwarding to any host it can reach.
     Upstream,
     /// Spawn a reverse proxy that forwards to an origin via an upstream proxy.
     ReverseProxy {
@@ -226,10 +226,11 @@ async fn origin_server(listener: TcpListener) -> Result<()> {
 async fn cmd_upstream() -> Result<()> {
     let endpoint = Endpoint::bind(presets::N0).await?;
     let endpoint_id = endpoint.id();
+    // A demo only: `AcceptAll` lets every remote reach this host's network.
     let router = Router::builder(endpoint)
         .accept(ALPN, UpstreamProxy::new(AcceptAll)?)
         .spawn();
-    println!("upstream endpoint: {endpoint_id}");
+    println!("demo upstream endpoint, open to any host: {endpoint_id}");
     tokio::signal::ctrl_c().await?;
     router.shutdown().await.anyerr()?;
     Ok(())
