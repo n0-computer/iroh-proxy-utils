@@ -246,6 +246,25 @@ fn proxied_client(proxy_addr: SocketAddr) -> Result<reqwest::Client> {
     reqwest::Client::builder().proxy(proxy).build().anyerr()
 }
 
+/// Opens an HTTP/2 connection to `addr`, driven until the returned task drops.
+async fn h2_handshake<B>(
+    addr: SocketAddr,
+) -> Result<(
+    hyper::client::conn::http2::SendRequest<B>,
+    AbortOnDropHandle<hyper::Result<()>>,
+)>
+where
+    B: hyper::body::Body + Send + Unpin + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let io = hyper_util::rt::TokioIo::new(TcpStream::connect(addr).await?);
+    let (sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+        .await
+        .anyerr()?;
+    Ok((sender, AbortOnDropHandle::new(tokio::spawn(conn))))
+}
+
 // -- Test resolvers --
 
 /// Extracts the endpoint id from Iroh-Destination header.
@@ -694,7 +713,6 @@ async fn test_http_reverse_checks_the_h2_authority() -> Result {
     use bytes::Bytes;
     use http_body_util::{BodyExt, Empty};
     use hyper::Request;
-    use hyper_util::rt::TokioIo;
 
     let listener = TcpListener::bind("localhost:0").await?;
     let origin_addr = listener.local_addr()?;
@@ -711,12 +729,7 @@ async fn test_http_reverse_checks_the_h2_authority() -> Result {
     );
     let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
-    let stream = TcpStream::connect(proxy_addr).await?;
-    let (mut sender, conn) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
-            .await
-            .anyerr()?;
-    let _conn_task = AbortOnDropHandle::new(tokio::spawn(conn));
+    let (mut sender, _conn_task) = h2_handshake(proxy_addr).await?;
 
     let authority = format!("localhost:{}", proxy_addr.port());
     let upper = authority.to_ascii_uppercase();
@@ -2445,7 +2458,6 @@ async fn test_listener_keeps_long_streams() -> Result {
     use bytes::Bytes;
     use http_body_util::{BodyExt, Empty};
     use hyper::Request;
-    use hyper_util::rt::TokioIo;
 
     let listener = TcpListener::bind("localhost:0").await?;
     let origin_addr = listener.local_addr()?;
@@ -2471,12 +2483,7 @@ async fn test_listener_keeps_long_streams() -> Result {
         .anyerr()?;
     assert_eq!(response.bytes().await.anyerr()?.as_ref(), b"xxxxxxxx");
 
-    let stream = TcpStream::connect(proxy_addr).await?;
-    let (mut sender, conn) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
-            .await
-            .anyerr()?;
-    let _conn_task = AbortOnDropHandle::new(tokio::spawn(conn));
+    let (mut sender, _conn_task) = h2_handshake(proxy_addr).await?;
     for _ in 0..2 {
         let request = Request::get(format!("http://{proxy_addr}/"))
             .body(Empty::<Bytes>::new())
@@ -2687,19 +2694,13 @@ async fn h2_multiple_connect_requests_single_connection() -> Result<()> {
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use hyper::Request;
-    use hyper_util::rt::{TokioExecutor, TokioIo};
 
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
     let opts = HttpProxyOpts::new(StaticForwardProxy(upstream_id));
     let (proxy_addr, _, proxy_task) = spawn_downstream_proxy(ProxyMode::Http(opts)).await?;
 
-    let stream = TcpStream::connect(proxy_addr).await?;
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
-        .await
-        .anyerr()?;
-    let conn_task = tokio::spawn(conn);
+    let (mut sender, conn_task) = h2_handshake(proxy_addr).await?;
 
     // Test multiple requests over a single HTTP/2 connection
     let req1 = Request::builder()
@@ -3012,12 +3013,7 @@ async fn test_websocket_h2_forward_connect() -> Result {
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     // Establish HTTP/2 connection to the proxy
-    let stream = TcpStream::connect(proxy_addr).await?;
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
-        .await
-        .anyerr()?;
-    let conn_task = tokio::spawn(conn);
+    let (mut sender, conn_task) = h2_handshake(proxy_addr).await?;
 
     // Send CONNECT request to establish tunnel
     let connect_req = Request::builder()
@@ -3087,7 +3083,6 @@ async fn test_h2_extended_connect_refused_by_origin() -> Result {
     use bytes::Bytes;
     use http_body_util::Empty;
     use hyper::Request;
-    use hyper_util::rt::TokioIo;
 
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
@@ -3098,12 +3093,7 @@ async fn test_h2_extended_connect_refused_by_origin() -> Result {
     let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
-    let stream = TcpStream::connect(proxy_addr).await?;
-    let (mut sender, conn) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
-            .await
-            .anyerr()?;
-    let _conn_task = AbortOnDropHandle::new(tokio::spawn(conn));
+    let (mut sender, _conn_task) = h2_handshake(proxy_addr).await?;
     let req = Request::builder()
         .method(http::Method::CONNECT)
         .uri(format!("http://{proxy_addr}/ws"))
@@ -3136,20 +3126,13 @@ async fn send_h2_websocket_request(
     origin_addr: SocketAddr,
     protocol: &'static str,
 ) -> Result<http::Response<hyper::body::Incoming>> {
-    use hyper_util::rt::TokioIo;
-
     let destination = EndpointAuthority::new(
         upstream_id,
         Authority::from_authority_str(&origin_addr.to_string())?,
     );
     let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
-    let stream = TcpStream::connect(proxy_addr).await?;
-    let (mut sender, conn) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
-            .await
-            .anyerr()?;
-    let _conn_task = AbortOnDropHandle::new(tokio::spawn(conn));
+    let (mut sender, _conn_task) = h2_handshake(proxy_addr).await?;
     let request = hyper::Request::builder()
         .method(http::Method::CONNECT)
         .uri(format!("http://{proxy_addr}/ws"))
@@ -3260,7 +3243,6 @@ async fn test_downstream_joins_h2_cookies() -> Result {
     use bytes::Bytes;
     use http_body_util::{BodyExt, Empty};
     use hyper::Request;
-    use hyper_util::rt::TokioIo;
 
     let listener = TcpListener::bind("localhost:0").await?;
     let origin_addr = listener.local_addr()?;
@@ -3280,12 +3262,7 @@ async fn test_downstream_joins_h2_cookies() -> Result {
     let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
-    let stream = TcpStream::connect(proxy_addr).await?;
-    let (mut sender, conn) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
-            .await
-            .anyerr()?;
-    let _conn_task = AbortOnDropHandle::new(tokio::spawn(conn));
+    let (mut sender, _conn_task) = h2_handshake(proxy_addr).await?;
     let req = Request::builder()
         .uri(format!("http://{proxy_addr}/"))
         .header(http::header::COOKIE, "a=1")
@@ -3320,12 +3297,7 @@ async fn test_websocket_h2_reverse() -> Result {
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     // Establish HTTP/2 connection to the reverse proxy
-    let stream = TcpStream::connect(proxy_addr).await?;
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
-        .await
-        .anyerr()?;
-    let conn_task = tokio::spawn(conn);
+    let (mut sender, conn_task) = h2_handshake(proxy_addr).await?;
 
     // Build extended CONNECT request with :protocol pseudo-header
     let req = Request::builder()
@@ -5007,7 +4979,6 @@ async fn test_direct_responses_claiming_a_handoff_get_500() -> Result {
 #[traced_test]
 async fn test_listener_forwards_the_body_of_a_refused_connect() -> Result {
     use http_body_util::BodyExt;
-    use hyper_util::rt::TokioIo;
 
     let (router, upstream_id, _) =
         spawn_upstream_proxy_with_auth(RespondWith(StatusCode::FORBIDDEN)).await?;
@@ -5020,12 +4991,7 @@ async fn test_listener_forwards_the_body_of_a_refused_connect() -> Result {
     assert_eq!(status, StatusCode::FORBIDDEN.as_u16());
     assert_eq!(body, b"denied");
 
-    let stream = TcpStream::connect(proxy_addr).await?;
-    let (mut sender, conn) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
-            .await
-            .anyerr()?;
-    let _conn_task = AbortOnDropHandle::new(tokio::spawn(conn));
+    let (mut sender, _conn_task) = h2_handshake(proxy_addr).await?;
     let request = hyper::Request::builder()
         .method(http::Method::CONNECT)
         .uri("site.example:80")
