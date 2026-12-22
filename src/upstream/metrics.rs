@@ -136,12 +136,18 @@ impl TargetMetrics {
             .saturating_sub(self.requests_failed.get())
     }
 
-    /// Returns the total bytes sent to the origin server for this target.
+    /// Returns the bytes of requests to this target, as received over iroh.
+    ///
+    /// The count is of the iroh stream, not the origin socket, so header
+    /// rewrites, chunk framing and TLS are left out.
     pub fn bytes_to_origin(&self) -> u64 {
         self.bytes_to_origin.get()
     }
 
-    /// Returns the total bytes received from the origin server for this target.
+    /// Returns the bytes of responses from this target, as written back over iroh.
+    ///
+    /// The count is of the iroh stream, not the origin socket, so header
+    /// rewrites, chunk framing and TLS are left out.
     pub fn bytes_from_origin(&self) -> u64 {
         self.bytes_from_origin.get()
     }
