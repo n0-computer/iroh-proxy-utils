@@ -267,7 +267,7 @@ impl RequestHandler for HeaderResolver {
     ) -> Result<EndpointId, Deny> {
         let header = req
             .headers
-            .get(IROH_DESTINATION_HEADER)
+            .remove(IROH_DESTINATION_HEADER)
             .ok_or_else(|| Deny::bad_request("missing iroh-destination header"))?;
         let header_str = header
             .to_str()
