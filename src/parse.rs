@@ -739,10 +739,12 @@ pub(crate) fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
 /// Removes the hop-by-hop headers except `Proxy-Authorization`, and `Upgrade` unless `is_upgrade`.
 ///
 /// A proxy calls this on a request it receives, before it sets its own headers.
+/// A chunked body stays marked `chunked`.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn filter_hop_by_hop_request_headers(headers: &mut HeaderMap, is_upgrade: bool) {
     // Transfer-Encoding overrides Content-Length, and the body ends at FIN upstream.
-    if headers.contains_key(header::TRANSFER_ENCODING) {
+    let is_chunked = headers.contains_key(header::TRANSFER_ENCODING);
+    if is_chunked {
         headers.remove(header::CONTENT_LENGTH);
     }
     let protocol = headers.get(header::UPGRADE).cloned().filter(|_| is_upgrade);
@@ -750,6 +752,13 @@ pub(crate) fn filter_hop_by_hop_request_headers(headers: &mut HeaderMap, is_upgr
     filter_hop_by_hop_headers(headers);
     if let Some(proxy_authorization) = proxy_authorization {
         headers.insert(header::PROXY_AUTHORIZATION, proxy_authorization);
+    }
+    // hyper drops the body of a GET without a framing header.
+    if is_chunked {
+        headers.insert(
+            header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
     }
     if let Some(protocol) = protocol {
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));

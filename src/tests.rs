@@ -2782,6 +2782,26 @@ async fn test_upstream_sets_headers_a_remote_names_in_connection() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_chunked_get_through_the_downstream_keeps_its_body() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
+    let mut stream = TcpStream::connect(proxy_addr).await?;
+    let request = format!(
+        "GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n\
+         Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await?;
+    let (status, body) = read_http_response(&mut stream).await?;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"origin GET /: hello");
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// A response body the origin cuts off ends in an error at the client.
 #[tokio::test]
 #[traced_test]

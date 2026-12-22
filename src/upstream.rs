@@ -422,7 +422,6 @@ impl UpstreamProxy {
             )
             .await;
         }
-        let is_chunked = req.headers.contains_key(header::TRANSFER_ENCODING);
         let protocol = req
             .headers
             .get(header::UPGRADE)
@@ -589,14 +588,7 @@ impl UpstreamProxy {
                     ));
                 }
                 debug!(%target, ?protocol, "origin request: connecting to origin");
-                let mut headers = req.headers;
-                // hyper drops the body of a GET without a framing header.
-                if is_chunked {
-                    headers.insert(
-                        header::TRANSFER_ENCODING,
-                        HeaderValue::from_static("chunked"),
-                    );
-                }
+                let headers = req.headers;
                 // The origin's response is due once hyper drops the request body.
                 let (sent, is_sent) = oneshot::channel::<()>();
                 let is_stalled = Arc::new(AtomicBool::new(false));

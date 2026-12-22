@@ -159,7 +159,7 @@ pub trait RequestHandler: Send + Sync {
     /// May modify `req` to add proxy headers or transform the request.
     /// Return [`Deny`] to reject the request with an error response. `req`
     /// arrives without hop-by-hop headers, except `Proxy-Authorization` and
-    /// those of an upgrade.
+    /// those kept for an upgrade or a chunked body.
     fn handle_request(
         &self,
         src_addr: SrcAddr,
