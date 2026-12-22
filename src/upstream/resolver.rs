@@ -271,7 +271,12 @@ impl Origin {
             None => uri.path().to_owned(),
         };
         if self.has_relative_redirects {
-            return Some(format!("{path}{fragment}"));
+            // A path starting with `//`, or `/\` to browsers, would name another host.
+            let dot = match path.starts_with("//") || path.starts_with("/\\") {
+                true => "/.",
+                false => "",
+            };
+            return Some(format!("{dot}{path}{fragment}"));
         }
         let (scheme, authority) = match public {
             Some((scheme, authority)) => (scheme, authority),

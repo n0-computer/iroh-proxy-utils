@@ -2612,6 +2612,61 @@ fn test_locations_map_to_the_public_url_or_its_path() {
     assert_eq!(map(&private.with_relative_redirects(), location), "/a");
 }
 
+#[test]
+fn test_relative_redirects_stay_on_the_origin() -> Result {
+    let origin = Origin::new(Authority::new("localhost".to_owned(), 3000)).with_public_url(
+        Scheme::HTTPS,
+        Authority::new("public.example".to_owned(), 443),
+    );
+    let base = reqwest::Url::parse("https://public.example/base/").anyerr()?;
+    for (location, path, query, fragment) in [
+        (
+            "http://localhost:3000//evil.example/x",
+            "//evil.example/x",
+            None,
+            None,
+        ),
+        (
+            "http://localhost:3000/\\evil.example",
+            "//evil.example",
+            None,
+            None,
+        ),
+        (
+            "http://localhost:3000//evil.example?a=b",
+            "//evil.example",
+            Some("a=b"),
+            None,
+        ),
+        (
+            "http://localhost:3000//evil.example#c",
+            "//evil.example",
+            None,
+            Some("c"),
+        ),
+        ("http://localhost:3000/a?b#c", "/a", Some("b"), Some("c")),
+    ] {
+        for origin in [origin.clone(), origin.clone().with_relative_redirects()] {
+            let names = [http::header::LOCATION, http::header::CONTENT_LOCATION];
+            let mut headers = http::HeaderMap::new();
+            for name in &names {
+                headers.insert(name, location.parse().anyerr()?);
+            }
+            let requested = Authority::new("site.example".to_owned(), 80);
+            origin.map_locations(&mut headers, &Scheme::HTTP, &requested);
+            for name in &names {
+                let mapped = headers[name].to_str().anyerr()?;
+                let url = base.join(mapped).anyerr()?;
+                assert_eq!(url.host_str(), Some("public.example"), "{mapped}");
+                assert_eq!(url.path(), path, "{mapped}");
+                assert_eq!(url.query(), query, "{mapped}");
+                assert_eq!(url.fragment(), fragment, "{mapped}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A rejection reaches the client with the status of its reason.
 #[tokio::test]
 #[traced_test]
