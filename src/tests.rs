@@ -4885,6 +4885,212 @@ mod metrics {
         Ok(())
     }
 
+    /// Waits for `metrics` to count `completed` and `failed` requests, with none active.
+    async fn wait_for_counts(metrics: &DownstreamMetrics, completed: u64, failed: u64) -> Result {
+        let counts = || {
+            (
+                metrics.requests_completed.get(),
+                metrics.requests_failed.get(),
+                metrics.active_requests(),
+            )
+        };
+        let wait = async {
+            while counts() != (completed, failed, 0) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        wait.timeout(Duration::from_secs(5))
+            .await
+            .map_err(|_| n0_error::anyerr!("Unsettled metrics {:?}", counts()))
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn downstream_settles_each_request_once() -> Result {
+        let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+        let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
+        let listener = TcpListener::bind("localhost:0").await?;
+        let slow_addr = listener.local_addr()?;
+        let _slow_task = AbortOnDropHandle::new(tokio::spawn(origin_server::run_slow_stream(
+            listener,
+            100,
+            Duration::from_millis(50),
+        )));
+        let (echo_addr, _echo_task) = spawn_echo_server().await?;
+        let (ws_addr, _ws_task) = spawn_websocket_origin("wsorigin").await?;
+        let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+        let (proxy_addr, _, metrics, _proxy_task) =
+            spawn_downstream_proxy_with_metrics(mode).await?;
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::http(format!("http://{proxy_addr}")).anyerr()?)
+            .build()
+            .anyerr()?;
+
+        let res = client
+            .get(format!("http://{origin_addr}/"))
+            .send()
+            .await
+            .anyerr()?;
+        res.bytes().await.anyerr()?;
+        wait_for_counts(&metrics, 1, 0).await?;
+
+        let res = client
+            .head(format!("http://{origin_addr}/"))
+            .send()
+            .await
+            .anyerr()?;
+        assert_eq!(res.status(), StatusCode::OK);
+        wait_for_counts(&metrics, 2, 0).await?;
+
+        let mut res = client
+            .get(format!("http://{slow_addr}/"))
+            .send()
+            .await
+            .anyerr()?;
+        res.chunk().await.anyerr()?;
+        drop(res);
+        wait_for_counts(&metrics, 2, 1).await?;
+
+        let mut stream = TcpStream::connect(proxy_addr).await?;
+        let head = format!("CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\n");
+        stream.write_all(head.as_bytes()).await?;
+        let response = HttpResponse::read(&mut Prebuffered::new(&mut stream, 8192)).await?;
+        assert_eq!(response.status, StatusCode::OK);
+        stream.write_all(b"ping").await?;
+        stream.shutdown().await?;
+        let mut echoed = Vec::new();
+        stream.read_to_end(&mut echoed).await?;
+        assert_eq!(echoed, b"ping");
+        wait_for_counts(&metrics, 3, 1).await?;
+
+        let stream = TcpStream::connect(proxy_addr).await?;
+        let req = http::Request::get(format!("http://{ws_addr}/ws"))
+            .header("Host", ws_addr.to_string())
+            .header("Upgrade", "websocket")
+            .header("Connection", "Upgrade")
+            .header(
+                "Sec-WebSocket-Key",
+                fastwebsockets::handshake::generate_key(),
+            )
+            .header("Sec-WebSocket-Version", "13")
+            .body(http_body_util::Empty::<Bytes>::new())
+            .anyerr()?;
+        let (mut ws, _) = fastwebsockets::handshake::client(&SpawnExecutor, req, stream)
+            .await
+            .anyerr()?;
+        ws.write_frame(fastwebsockets::Frame::close_raw(vec![].into()))
+            .await
+            .anyerr()?;
+        while ws.read_frame().await.is_ok() {}
+        drop(ws);
+        wait_for_counts(&metrics, 4, 1).await?;
+        assert_eq!(metrics.requests_accepted.get(), 5);
+
+        let endpoint = bind_endpoint().await?;
+        let pool_opts = crate::downstream::PoolOpts {
+            connect_timeout: Duration::from_millis(300),
+            ..Default::default()
+        };
+        let proxy = DownstreamProxy::new(endpoint, pool_opts);
+        let unknown = EndpointAuthority::new(
+            iroh::SecretKey::generate().public(),
+            Authority::from_authority_str("site.example:80")?,
+        );
+        let request = http::Request::get("/")
+            .body(http_body_util::Empty::<Bytes>::new())
+            .anyerr()?;
+        assert!(proxy.send_request(&unknown, request).await.is_err());
+        wait_for_counts(proxy.metrics(), 0, 1).await?;
+
+        upstream_router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
+    /// Origin resolver answering every request directly after 200 ms.
+    struct RespondLater;
+
+    impl OriginResolver for RespondLater {
+        async fn resolve(
+            &self,
+            _remote_id: EndpointId,
+            _req: &HttpProxyRequest,
+        ) -> Result<Resolution, Rejection> {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(Resolution::Respond(http::Response::new(
+                Bytes::from_static(b"late"),
+            )))
+        }
+    }
+
+    /// Waits for `metrics` to show no active requests.
+    async fn wait_for_no_active(metrics: &UpstreamMetrics) -> Result {
+        let wait = async {
+            while metrics.active_requests() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        wait.timeout(Duration::from_secs(5)).await.anyerr()
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn upstream_settles_each_request_once() -> Result {
+        let (router, upstream_id, metrics) = spawn_upstream_proxy_with_metrics().await?;
+        let (echo_addr, _echo_task) = spawn_echo_server().await?;
+        let closed_addr = TcpListener::bind("localhost:0").await?.local_addr()?;
+
+        let head = format!("CONNECT {closed_addr} HTTP/1.1\r\nHost: {closed_addr}\r\n\r\n");
+        let (response, _) = send_raw_to_upstream(upstream_id, &head).await?;
+        assert_eq!(response.status, StatusCode::BAD_GATEWAY);
+        wait_for_no_active(&metrics).await?;
+        let closed = Authority::from_authority_str(&closed_addr.to_string())?;
+        let closed_metrics = metrics
+            .get(&closed)
+            .ok_or_else(|| n0_error::anyerr!("No metrics for the target"))?;
+        assert_eq!(closed_metrics.failed_requests(), 1);
+
+        let head = format!("CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\n");
+        let (response, _) = send_raw_to_upstream(upstream_id, &head).await?;
+        assert_eq!(response.status, StatusCode::OK);
+        wait_for_no_active(&metrics).await?;
+        let echo = Authority::from_authority_str(&echo_addr.to_string())?;
+        let echo_metrics = metrics
+            .get(&echo)
+            .ok_or_else(|| n0_error::anyerr!("No metrics for the target"))?;
+        assert_eq!(echo_metrics.failed_requests(), 0);
+        assert_eq!(echo_metrics.active_requests(), 0);
+        assert_eq!(metrics.accepted_requests(), 2);
+        router.shutdown().await.anyerr()?;
+
+        let (router, upstream_id, metrics) = spawn_upstream_proxy_with_auth(RespondLater).await?;
+        let endpoint = bind_endpoint().await?;
+        let connection = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
+        let (mut send, recv) = connection.open_bi().await.anyerr()?;
+        send.write_all(b"GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n")
+            .await
+            .anyerr()?;
+        send.finish().anyerr()?;
+        drop(recv);
+        let accepted = async {
+            while metrics.accepted_requests() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        accepted.timeout(Duration::from_secs(5)).await.anyerr()?;
+        wait_for_no_active(&metrics).await?;
+        router.shutdown().await.anyerr()?;
+
+        let (router, upstream_id, metrics) = spawn_upstream_proxy_with_auth(DenyAll).await?;
+        let head = "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
+        let (response, _) = send_raw_to_upstream(upstream_id, head).await?;
+        assert_eq!(response.status, StatusCode::FORBIDDEN);
+        assert_eq!(metrics.denied_requests(), 1);
+        assert_eq!(metrics.accepted_requests(), 0);
+        assert_eq!(metrics.active_requests(), 0);
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    }
+
     #[tokio::test]
     #[traced_test]
     async fn http_metrics_deny_behavior() -> Result {

@@ -28,7 +28,7 @@ use iroh::{
 use iroh_util::connection_pool::{self, ConnectionPool, ConnectionRef, PoolConnectError};
 use n0_error::{AnyError, Result, StdResultExt, anyerr, stack_error};
 use n0_future::{Stream, TryStreamExt, task::AbortOnDropHandle};
-use pin_project::{pin_project, pinned_drop};
+use pin_project::pin_project;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -254,7 +254,7 @@ impl DownstreamProxy {
     ) -> Result<()> {
         match mode {
             ProxyMode::Tcp(destination) => {
-                self.metrics.requests_accepted.inc();
+                let outcome = RequestOutcome::accept(self.metrics.clone());
                 self.metrics.requests_accepted_tcp.inc();
                 let (tcp_recv, tcp_send) = stream.split();
                 let mut conn = self.create_tunnel(destination).await?;
@@ -264,20 +264,11 @@ impl DownstreamProxy {
                     TrackedRead::new(tcp_recv, inc_by_delta!(metrics, bytes_to_upstream));
                 let mut tcp_send =
                     TrackedWrite::new(tcp_send, inc_by_delta!(metrics, bytes_from_upstream));
-                let res =
-                    forward_bidi(&mut tcp_recv, &mut tcp_send, &mut conn.recv, &mut conn.send)
-                        .await
-                        .map_err(ProxyError::io);
-                match res {
-                    Ok(_) => {
-                        self.metrics.requests_completed.inc();
-                        Ok(())
-                    }
-                    Err(err) => {
-                        self.metrics.requests_failed.inc();
-                        Err(err.into())
-                    }
-                }
+                forward_bidi(&mut tcp_recv, &mut tcp_send, &mut conn.recv, &mut conn.send)
+                    .await
+                    .map_err(ProxyError::io)?;
+                outcome.complete();
+                Ok(())
             }
             ProxyMode::Http(opts) => {
                 let io = TokioIo::new(stream);
@@ -399,9 +390,16 @@ impl DownstreamProxy {
         if !self.is_host_forwarded {
             request.headers.remove(X_FORWARDED_HOST);
         }
-        self.count_accepted(flags);
-        self.forward_request(destination.endpoint_id, request, body, upgrade, flags)
-            .await
+        let outcome = self.accept_request(flags);
+        self.forward_request(
+            destination.endpoint_id,
+            request,
+            body,
+            upgrade,
+            flags,
+            outcome,
+        )
+        .await
     }
 
     async fn handle_hyper_request(
@@ -435,9 +433,9 @@ impl DownstreamProxy {
         // A client sends `Proxy-Authorization` for this proxy, so it stays here.
         request.headers.remove(header::PROXY_AUTHORIZATION);
 
-        self.count_accepted(flags);
+        let outcome = self.accept_request(flags);
         let mut response = self
-            .forward_request(destination, request, body, upgrade, flags)
+            .forward_request(destination, request, body, upgrade, flags, outcome)
             .await?;
         if !opts.is_proxy_status_enabled {
             response.headers_mut().remove(PROXY_STATUS);
@@ -445,16 +443,16 @@ impl DownstreamProxy {
         Ok(response)
     }
 
-    /// Counts an accepted request in the metrics.
-    fn count_accepted(&self, flags: RequestFlags) {
+    /// Counts an accepted request in the metrics, and returns its outcome.
+    fn accept_request(&self, flags: RequestFlags) -> RequestOutcome {
         let RequestFlags {
             original_version,
             is_connect,
             is_h2_extended_connect,
             is_upgrade,
         } = flags;
+        let outcome = RequestOutcome::accept(self.metrics.clone());
         let metrics = &self.metrics;
-        metrics.requests_accepted.inc();
         if original_version == Version::HTTP_2 {
             metrics.requests_accepted_h2.inc();
             if is_connect {
@@ -473,9 +471,12 @@ impl DownstreamProxy {
                 metrics.requests_accepted_h1_upgrade.inc();
             }
         }
+        outcome
     }
 
     /// Writes `request` to a new stream to `destination` and reads the response.
+    ///
+    /// Any return before the response ends counts `outcome` as failed.
     async fn forward_request<B>(
         &self,
         destination: EndpointId,
@@ -483,6 +484,7 @@ impl DownstreamProxy {
         body: B,
         upgrade: Option<hyper::upgrade::OnUpgrade>,
         flags: RequestFlags,
+        outcome: RequestOutcome,
     ) -> Result<Response<ResponseBody>, ProxyError>
     where
         B: Body<Data = Bytes> + Send + 'static,
@@ -503,9 +505,7 @@ impl DownstreamProxy {
         }
         let websocket_accept = match is_h2_extended_connect {
             true => {
-                let accept = set_websocket_key(&mut request.headers).inspect_err(|_| {
-                    metrics.requests_failed.inc();
-                })?;
+                let accept = set_websocket_key(&mut request.headers)?;
                 Some(accept)
             }
             false => None,
@@ -539,9 +539,7 @@ impl DownstreamProxy {
         let response = if let Some(upgrade_fut) = upgrade {
             // For upgrade requests: First read the response to see if the upgrade was accepted.
             // Only then forward the request body as upgrade stream.
-            let mut response = read_response(&mut upstream_recv).await.inspect_err(|_| {
-                metrics.requests_failed.inc();
-            })?;
+            let mut response = read_response(&mut upstream_recv).await?;
             debug!(?response, "read connect response");
 
             let is_ok = match is_h2_extended_connect {
@@ -552,16 +550,12 @@ impl DownstreamProxy {
                 }
             };
             if let Some(accept) = websocket_accept.as_ref().filter(|_| is_ok) {
-                check_websocket_handshake(&request.headers, &response.headers, accept)
-                    .inspect_err(|_| {
-                        metrics.requests_failed.inc();
-                    })?;
+                check_websocket_handshake(&request.headers, &response.headers, accept)?;
                 response.status = StatusCode::OK;
                 filter_hop_by_hop_headers(&mut response.headers);
                 response.headers.remove(header::SEC_WEBSOCKET_ACCEPT);
             } else if is_h2_extended_connect && response.status.is_success() {
                 // An extended CONNECT client reads any 2xx as an open tunnel.
-                metrics.requests_failed.inc();
                 return Err(ProxyError::bad_gateway(anyerr!(
                     "Origin answered the upgrade with {}",
                     response.status
@@ -569,33 +563,31 @@ impl DownstreamProxy {
             }
 
             if is_ok {
-                spawn(forward_hyper_upgrade(
-                    upgrade_fut,
-                    upstream_recv,
-                    upstream_send,
-                ));
-                response_to_hyper::<tokio::io::Empty>(response, None, None, metrics)
+                spawn(async move {
+                    forward_hyper_upgrade(upgrade_fut, upstream_recv, upstream_send).await?;
+                    outcome.complete();
+                    Ok::<_, AnyError>(())
+                });
+                bodiless_response(response)
             } else if request.method == Method::CONNECT {
-                response_to_hyper::<tokio::io::Empty>(response, None, None, metrics)
+                outcome.complete();
+                bodiless_response(response)
             } else {
                 let upload = spawn(forward_hyper_body_and_finish(body, upstream_send));
                 let upload = AbortOnDropHandle::new(upload);
-                response_to_hyper(response, Some(upstream_recv), Some(upload), metrics)
+                response_to_hyper(response, &request.method, upstream_recv, upload, outcome)
             }
         } else {
             // For non-upgrade requests: Forward the body and read the response concurrently.
             // The upload ends with the response, or with this future if it is dropped first.
             let upload = spawn(forward_hyper_body_and_finish(body, upstream_send));
             let upload = AbortOnDropHandle::new(upload);
-            let response = read_response(&mut upstream_recv).await.inspect_err(|_| {
-                metrics.requests_failed.inc();
-            })?;
+            let response = read_response(&mut upstream_recv).await?;
             debug!(
                 status = %response.status,
                 "received response header from upstream"
             );
             if response.status == StatusCode::SWITCHING_PROTOCOLS {
-                metrics.requests_failed.inc();
                 let error_type = ProxyErrorType::HttpProtocolError;
                 let err = anyerr!("Upstream switched protocols unasked");
                 return Err(ProxyError::with_cause(
@@ -604,7 +596,7 @@ impl DownstreamProxy {
                     err,
                 ));
             }
-            response_to_hyper(response, Some(upstream_recv), Some(upload), metrics)
+            response_to_hyper(response, &request.method, upstream_recv, upload, outcome)
         };
 
         Ok(response)
@@ -943,99 +935,140 @@ struct RequestFlags {
     is_upgrade: bool,
 }
 
-/// A byte stream reporting its end to `on_done`, on its last item or on drop.
-///
-/// Dropping it aborts the `upload` of the request body.
-#[pin_project(PinnedDrop)]
+/// A single accepted request, counted as failed unless completed first.
 #[derive(Debug)]
-struct TrackedStream<S, F>
-where
-    F: for<'a> Fn(Result<(), &'a io::Error>) + Unpin + Send + 'static,
-{
-    #[pin]
-    inner: S,
-    on_done: Option<F>,
-    _upload: Option<AbortOnDropHandle<()>>,
+struct RequestOutcome {
+    metrics: Arc<DownstreamMetrics>,
+    is_completed: bool,
 }
 
-impl<S, F> TrackedStream<S, F>
+impl RequestOutcome {
+    /// Counts a request as accepted.
+    fn accept(metrics: Arc<DownstreamMetrics>) -> Self {
+        metrics.requests_accepted.inc();
+        Self {
+            metrics,
+            is_completed: false,
+        }
+    }
+
+    /// Counts the request as completed.
+    fn complete(mut self) {
+        self.is_completed = true;
+        self.metrics.requests_completed.inc();
+    }
+}
+
+impl Drop for RequestOutcome {
+    fn drop(&mut self) {
+        if !self.is_completed {
+            self.metrics.requests_failed.inc();
+        }
+    }
+}
+
+/// A response body stream completing `outcome` at its last byte and aborting `upload` on drop.
+#[pin_project]
+#[derive(Debug)]
+struct TrackedStream<S> {
+    #[pin]
+    inner: S,
+    remaining: Option<u64>,
+    outcome: Option<RequestOutcome>,
+    _upload: AbortOnDropHandle<()>,
+}
+
+impl<S> TrackedStream<S>
 where
     S: Stream<Item = Result<Bytes, io::Error>> + Send,
-    F: for<'a> Fn(Result<(), &'a io::Error>) + Unpin + Send + 'static,
 {
-    fn new(inner: S, upload: Option<AbortOnDropHandle<()>>, on_done: F) -> Self {
+    fn new(
+        inner: S,
+        length: Option<u64>,
+        outcome: RequestOutcome,
+        upload: AbortOnDropHandle<()>,
+    ) -> Self {
+        let outcome = match length {
+            Some(0) => {
+                outcome.complete();
+                None
+            }
+            _ => Some(outcome),
+        };
         Self {
             inner,
-            on_done: Some(on_done),
+            remaining: length,
+            outcome,
             _upload: upload,
         }
     }
 }
 
-#[pinned_drop]
-impl<S, F> PinnedDrop for TrackedStream<S, F>
-where
-    F: for<'a> Fn(Result<(), &'a io::Error>) + Unpin + Send + 'static,
-{
-    fn drop(self: Pin<&mut Self>) {
-        if let Some(f) = self.project().on_done.take() {
-            f(Ok(()));
-        }
-    }
-}
-
-impl<S, F> Stream for TrackedStream<S, F>
+impl<S> Stream for TrackedStream<S>
 where
     S: Stream<Item = Result<Bytes, io::Error>> + Send,
-    F: for<'a> Fn(Result<(), &'a io::Error>) + Unpin + Send + 'static,
 {
     type Item = S::Item;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.project();
         let item = ready!(this.inner.poll_next(cx));
-        match &item {
-            None => {
-                if let Some(f) = this.on_done.take() {
-                    f(Ok(()));
-                }
+        let is_complete = match &item {
+            None => true,
+            Some(Err(_)) => {
+                this.outcome.take();
+                false
             }
-            Some(Err(e)) => {
-                if let Some(f) = this.on_done.take() {
-                    f(Err(e));
-                }
-            }
-            Some(Ok(_)) => {}
+            // hyper drops a body unread once `Content-Length` bytes are out.
+            Some(Ok(bytes)) => this.remaining.as_mut().is_some_and(|remaining| {
+                *remaining = remaining.saturating_sub(bytes.len() as u64);
+                *remaining == 0
+            }),
+        };
+        if let Some(outcome) = this.outcome.take_if(|_| is_complete) {
+            outcome.complete();
         }
         Poll::Ready(item)
     }
 }
 
-/// Converts `response` for hyper, with `body` read from the upstream while `upload` runs.
+/// Converts `response` for hyper, with no body.
+fn bodiless_response(response: HttpResponse) -> Response<ResponseBody> {
+    let mut hyper_response = Response::new(Empty::new().map_err(infallible_to_io).boxed());
+    *hyper_response.status_mut() = response.status;
+    *hyper_response.headers_mut() = response.headers;
+    hyper_response
+}
+
+/// Converts the response to a `method` request for hyper, with `body` read while `upload` runs.
+///
+/// `outcome` completes once the body is out.
 fn response_to_hyper<R>(
     response: HttpResponse,
-    body: Option<R>,
-    upload: Option<AbortOnDropHandle<()>>,
-    metrics: Arc<DownstreamMetrics>,
+    method: &Method,
+    body: R,
+    upload: AbortOnDropHandle<()>,
+    outcome: RequestOutcome,
 ) -> Response<ResponseBody>
 where
     R: AsyncRead + Send + Sync + Unpin + 'static,
 {
-    let body = match body {
-        Some(body) => {
-            let stream = ReaderStream::new(body);
-            let stream = TrackedStream::new(stream, upload, move |res| match res {
-                Ok(()) => {
-                    metrics.requests_completed.inc();
-                }
-                Err(_) => {
-                    metrics.requests_failed.inc();
-                }
-            });
-            StreamBody::new(stream.map_ok(Frame::data)).boxed()
-        }
-        None => Empty::new().map_err(infallible_to_io).boxed(),
-    };
+    // hyper sends no body for these, and drops it unread.
+    let has_body = method != Method::HEAD
+        && !matches!(
+            response.status,
+            StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+        );
+    if !has_body {
+        outcome.complete();
+        return bodiless_response(response);
+    }
+    let length = response
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse().ok());
+    let stream = TrackedStream::new(ReaderStream::new(body), length, outcome, upload);
+    let body = StreamBody::new(stream.map_ok(Frame::data)).boxed();
     let mut hyper_response = Response::new(body);
     *hyper_response.status_mut() = response.status;
     *hyper_response.headers_mut() = response.headers;

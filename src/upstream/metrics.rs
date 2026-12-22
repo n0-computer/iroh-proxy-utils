@@ -91,23 +91,6 @@ impl UpstreamMetrics {
         value.clone()
     }
 
-    /// Counts a request forwarded to `target` as failed.
-    pub(super) fn count_failure(&self, target: &TargetMetrics) {
-        self.requests_failed.inc();
-        target.requests_failed.inc();
-    }
-
-    /// Counts a request forwarded to `target` as completed or failed, by its `result`.
-    pub(super) fn count_outcome<T, E>(&self, target: &TargetMetrics, result: &Result<T, E>) {
-        match result {
-            Ok(_) => {
-                self.requests_completed.inc();
-                target.requests_completed.inc();
-            }
-            Err(_) => self.count_failure(target),
-        }
-    }
-
     /// Calls `f` for each tracked target and its metrics.
     ///
     /// Holds a read lock on the target map for the duration of the call.
@@ -115,6 +98,55 @@ impl UpstreamMetrics {
         let inner = self.targets.read().expect("poisoned");
         for (k, v) in inner.iter() {
             f(k, v);
+        }
+    }
+}
+
+/// A single accepted request, counted as failed unless completed first.
+#[derive(Debug)]
+pub(super) struct RequestOutcome {
+    metrics: Arc<UpstreamMetrics>,
+    target: Option<Arc<TargetMetrics>>,
+    is_completed: bool,
+}
+
+impl RequestOutcome {
+    /// Counts a request as accepted.
+    pub(super) fn accept(metrics: Arc<UpstreamMetrics>) -> Self {
+        metrics.requests_accepted.inc();
+        Self {
+            metrics,
+            target: None,
+            is_completed: false,
+        }
+    }
+
+    /// Counts the request as accepted for `target`, and returns the metrics of `target`.
+    pub(super) fn set_target(&mut self, target: Authority) -> Arc<TargetMetrics> {
+        let target = self.metrics.get_or_insert(target);
+        target.requests_accepted.inc();
+        self.target = Some(target.clone());
+        target
+    }
+
+    /// Counts the request as completed.
+    pub(super) fn complete(mut self) {
+        self.is_completed = true;
+        self.metrics.requests_completed.inc();
+        if let Some(target) = &self.target {
+            target.requests_completed.inc();
+        }
+    }
+}
+
+impl Drop for RequestOutcome {
+    fn drop(&mut self) {
+        if self.is_completed {
+            return;
+        }
+        self.metrics.requests_failed.inc();
+        if let Some(target) = &self.target {
+            target.requests_failed.inc();
         }
     }
 }

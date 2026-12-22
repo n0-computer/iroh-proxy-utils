@@ -500,7 +500,6 @@ impl UpstreamProxy {
             .anyerr()?;
         let resolved = match auth.resolve(remote_id, &req).await {
             Ok(resolved) => {
-                metrics.requests_accepted.inc();
                 debug!("request resolved, continue");
                 resolved
             }
@@ -519,6 +518,8 @@ impl UpstreamProxy {
             }
         };
 
+        // Any return before `complete` counts the request as failed.
+        let mut outcome = RequestOutcome::accept(metrics);
         let origin = match resolved {
             Resolution::Respond(response) => {
                 let method = match &req.kind {
@@ -537,12 +538,11 @@ impl UpstreamProxy {
                         is_proxy_status_enabled,
                     )
                     .await?;
-                    metrics.requests_failed.inc();
                     bail_any!("Resolver answered {method} with {status} without a handoff");
                 }
                 write_bytes_response(&method, response, &mut downstream_send).await?;
                 downstream_send.finish().anyerr()?;
-                metrics.requests_completed.inc();
+                outcome.complete();
                 return Ok(());
             }
             Resolution::Forward(origin) => {
@@ -557,8 +557,7 @@ impl UpstreamProxy {
         };
         // Per-target metrics are keyed by the resolved origin. A pass-through
         // resolver such as `AcceptAll` lets remotes fill the map to its limit.
-        let req_metrics = metrics.get_or_insert(origin.authority().clone());
-        req_metrics.requests_accepted.inc();
+        let req_metrics = outcome.set_target(origin.authority().clone());
         req_metrics.bytes_to_origin.inc_by(request_len as u64);
 
         match req.kind {
@@ -567,7 +566,6 @@ impl UpstreamProxy {
                 match connect_origin(&authority).await {
                     Err(err) => {
                         warn!("Failed to connect to origin server: {err:#}");
-                        metrics.count_failure(&req_metrics);
                         let error = ProxyErrorType::from_connect_error(&err);
                         error_response_and_finish(downstream_send, error, is_proxy_status_enabled)
                             .await?;
@@ -599,9 +597,9 @@ impl UpstreamProxy {
                             &mut origin_send,
                         )
                         .await;
-                        metrics.count_outcome(&req_metrics, &res);
                         let (to_origin, from_origin) = res?;
                         debug!(to_origin, from_origin, "finish");
+                        outcome.complete();
                         Ok(())
                     }
                 }
@@ -622,7 +620,6 @@ impl UpstreamProxy {
                         is_proxy_status_enabled,
                     )
                     .await?;
-                    metrics.count_failure(&req_metrics);
                     return Err(anyerr!(
                         "{reason} for {}://{}",
                         origin.scheme(),
@@ -682,7 +679,6 @@ impl UpstreamProxy {
                             is_proxy_status_enabled,
                         )
                         .await?;
-                        metrics.count_failure(&req_metrics);
                         bail_any!("Timed out waiting for the origin's response head");
                     }
                 };
@@ -698,14 +694,12 @@ impl UpstreamProxy {
                             is_proxy_status_enabled,
                         )
                         .await?;
-                        metrics.count_failure(&req_metrics);
                         return Err(err).std_context("Request body stalled");
                     }
                     Err(err) => {
                         let error = ProxyErrorType::from_client_error(&err);
                         error_response_and_finish(downstream_send, error, is_proxy_status_enabled)
                             .await?;
-                        metrics.count_failure(&req_metrics);
                         return Err(err).anyerr();
                     }
                 };
@@ -720,7 +714,9 @@ impl UpstreamProxy {
                     is_proxy_status_enabled,
                 )
                 .await;
-                metrics.count_outcome(&req_metrics, &res);
+                if res.is_ok() {
+                    outcome.complete();
+                }
                 res
             }
         }
