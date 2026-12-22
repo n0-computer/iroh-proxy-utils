@@ -2077,18 +2077,28 @@ async fn test_upstream_caps_total_streams() -> Result {
     Ok(())
 }
 
+/// Writes a CONNECT to `target` on a new stream, and returns the stream and the response status.
+async fn raw_connect(
+    connection: &Connection,
+    target: SocketAddr,
+) -> Result<(SendStream, Prebuffered<RecvStream>, StatusCode)> {
+    let head = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    let (mut send, recv) = connection.open_bi().await.anyerr()?;
+    send.write_all(head.as_bytes()).await.anyerr()?;
+    let mut recv = Prebuffered::new(recv, 8192);
+    let status = HttpResponse::read(&mut recv).await?.status;
+    Ok((send, recv, status))
+}
+
 /// Opens a CONNECT tunnel to `target`, retrying for 5 s while the upstream refuses it.
 async fn connect_raw_tunnel(
     connection: &Connection,
     target: SocketAddr,
 ) -> Result<(SendStream, Prebuffered<RecvStream>)> {
-    let head = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
     let open = async {
         loop {
-            let (mut send, recv) = connection.open_bi().await.anyerr()?;
-            send.write_all(head.as_bytes()).await.anyerr()?;
-            let mut recv = Prebuffered::new(recv, 8192);
-            if HttpResponse::read(&mut recv).await?.status == StatusCode::OK {
+            let (send, recv, status) = raw_connect(connection, target).await?;
+            if status == StatusCode::OK {
                 return Ok((send, recv));
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2340,15 +2350,6 @@ async fn test_upstream_shutdown_resets_cut_off_streams() -> Result {
     Ok(())
 }
 
-/// Writes a CONNECT to `target` on a new stream and returns the status of the response.
-async fn raw_connect_status(connection: &Connection, target: SocketAddr) -> Result<StatusCode> {
-    let head = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
-    let (mut send, recv) = connection.open_bi().await.anyerr()?;
-    send.write_all(head.as_bytes()).await.anyerr()?;
-    let mut recv = Prebuffered::new(recv, 8192);
-    Ok(HttpResponse::read(&mut recv).await?.status)
-}
-
 #[tokio::test]
 #[traced_test]
 async fn test_upstream_enforces_lowered_concurrent_streams() -> Result {
@@ -2368,7 +2369,7 @@ async fn test_upstream_enforces_lowered_concurrent_streams() -> Result {
             0 => None,
             _ => Some(connect_raw_tunnel(&connection, echo_addr).await?),
         };
-        let status = raw_connect_status(&connection, echo_addr).await?;
+        let (_, _, status) = raw_connect(&connection, echo_addr).await?;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "limit {limit}");
         if held.is_some() {
             let other = bind_endpoint().await?;
