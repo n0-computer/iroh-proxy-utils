@@ -1675,6 +1675,11 @@ fn test_authority_checks_its_host() -> Result {
         "",
         "[::1",
         "a..b",
+        "2130706433",
+        "0x7f.1",
+        "127.1",
+        "127.0.0.01",
+        "site.0x1f",
     ] {
         assert!(Authority::new(host.to_owned(), 80).is_err(), "{host:?}");
     }
@@ -1683,7 +1688,10 @@ fn test_authority_checks_its_host() -> Result {
     }
     for (host, expected) in [
         ("site.example", "site.example"),
+        ("1.example", "1.example"),
+        ("site.1a", "site.1a"),
         ("127.0.0.1", "127.0.0.1"),
+        ("127.0.0.1.", "127.0.0.1."),
         ("[::1]", "[::1]"),
         ("::1", "[::1]"),
     ] {

@@ -1,5 +1,5 @@
 use std::{
-    net::{IpAddr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     str::FromStr,
 };
 
@@ -757,7 +757,15 @@ fn is_dns_name(host: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     };
-    name.len() <= 253 && name.split('.').all(is_label)
+    let is_number = |label: &str| match label.strip_prefix("0x").or(label.strip_prefix("0X")) {
+        Some(hex) => hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => label.bytes().all(|b| b.is_ascii_digit()),
+    };
+    // Resolvers read a numeric last label as IPv4, as in `127.1` or `0x7f000001`.
+    let ends_in_number = name.rsplit('.').next().is_some_and(is_number);
+    name.len() <= 253
+        && name.split('.').all(is_label)
+        && (!ends_in_number || name.parse::<Ipv4Addr>().is_ok())
 }
 
 /// Returns `authority` without its userinfo.
