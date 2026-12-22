@@ -15,6 +15,9 @@ use crate::traits::Prebufferable;
 const X_FORWARDED_FOR: &str = "x-forwarded-for";
 const X_FORWARDED_HOST: &str = "x-forwarded-host";
 
+/// Maximum number of headers in a request or response head.
+const MAX_HEADERS: usize = 100;
+
 /// Host and port extracted from HTTP request targets (RFC 9110 §7.2).
 ///
 /// Represents the authority component of a URI, containing the host (domain name
@@ -154,9 +157,9 @@ impl HttpRequest {
     /// On success, returns the byte length consumed and the parsed request.
     /// Use this for incremental parsing when data arrives in chunks.
     pub fn parse_with_len(buf: &[u8]) -> Result<Option<(usize, Self)>> {
-        let mut headers = [httparse::EMPTY_HEADER; 64];
+        let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
         let mut req = httparse::Request::new(&mut headers);
-        match req.parse(buf).std_context("Invalid HTTP request")? {
+        match check_parsed(req.parse(buf), "Invalid HTTP request")? {
             httparse::Status::Partial => Ok(None),
             httparse::Status::Complete(header_len) => {
                 Self::from_parsed_request(req).map(|req| Some((header_len, req)))
@@ -192,7 +195,8 @@ impl HttpRequest {
     ///
     /// Does not remove the header section from `reader`.
     /// Returns the length of the header section and the request.
-    /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit.
+    /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
+    /// or holds more than 100 headers.
     pub async fn peek(reader: &mut impl Prebufferable) -> Result<(usize, Self)> {
         while !reader.is_full() {
             reader.buffer_more().await?;
@@ -210,7 +214,8 @@ impl HttpRequest {
     /// Reads and parses the request line and header section.
     ///
     /// Removes the header section from `reader`.
-    /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit.
+    /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
+    /// or holds more than 100 headers.
     pub async fn read(reader: &mut impl Prebufferable) -> Result<Self> {
         let (len, response) = Self::peek(reader).await?;
         reader.discard(len);
@@ -601,12 +606,9 @@ impl HttpResponse {
     ///
     /// Returns the length of the header section and the response.
     pub fn parse_with_len(buf: &[u8]) -> Result<Option<(usize, Self)>> {
-        let mut headers = [httparse::EMPTY_HEADER; 64];
+        let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
         let mut res = httparse::Response::new(&mut headers);
-        match res
-            .parse(buf)
-            .std_context("Failed to parse HTTP response")?
-        {
+        match check_parsed(res.parse(buf), "Failed to parse HTTP response")? {
             httparse::Status::Partial => Ok(None),
             httparse::Status::Complete(header_len) => {
                 let code = res.code.context("Missing response status code")?;
@@ -633,15 +635,19 @@ impl HttpResponse {
     /// Reads and parses the response status line and header section.
     ///
     /// Does not remove the header section from `reader`.
-    /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit.
+    /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
+    /// or holds more than 100 headers.
     pub async fn peek(reader: &mut impl Prebufferable) -> Result<(usize, Self)> {
-        while !reader.is_full() {
-            reader.buffer_more().await?;
+        // A final head can already be buffered behind an interim one.
+        loop {
             if let Some(response) = Self::parse_with_len(reader.buffer())? {
                 return Ok(response);
             }
+            if reader.is_full() {
+                break;
+            }
+            reader.buffer_more().await?;
         }
-
         Err(io::Error::new(
             io::ErrorKind::OutOfMemory,
             "Buffer size limit reached before end of response header section",
@@ -669,4 +675,19 @@ pub enum SrcAddr {
     #[cfg(unix)]
     #[display("Unix({_0:?})")]
     Unix(std::os::unix::net::SocketAddr),
+}
+
+/// Adds `context` to an `httparse` error, with too many headers as a head over the limit.
+fn check_parsed(
+    status: Result<httparse::Status<usize>, httparse::Error>,
+    context: &'static str,
+) -> Result<httparse::Status<usize>> {
+    match status {
+        Err(httparse::Error::TooManyHeaders) => Err(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "Header section holds too many headers",
+        )
+        .into()),
+        status => status.std_context(context),
+    }
 }

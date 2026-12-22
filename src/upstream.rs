@@ -17,13 +17,13 @@ use iroh::{
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
     protocol::{AcceptError, ProtocolHandler},
 };
-use n0_error::{Result, StackResultExt, StdResultExt, bail_any};
+use n0_error::{Result, StackResultExt, StdResultExt, anyerr, bail_any, ensure_any};
 use n0_future::{
     Stream,
     stream::{self, StreamExt},
 };
 use tokio::{
-    io::{AsyncWrite, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
 };
 use tokio_util::{future::FutureExt, sync::CancellationToken, task::TaskTracker};
@@ -32,7 +32,10 @@ use tracing::{Instrument, debug, error_span, instrument, warn};
 use crate::{
     Authority, HttpResponse,
     parse::{HttpProxyRequestKind, HttpRequest},
-    util::{HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedRead, TrackedWrite, forward_bidi},
+    util::{
+        HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedRead, TrackedWrite, finish_or_reset,
+        forward_bidi,
+    },
 };
 
 mod metrics;
@@ -42,20 +45,29 @@ pub use resolver::*;
 
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Time allowed to open a TCP connection to an origin.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Time allowed for a request head, and for the response head to an upgrade request.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Supported HTTP upgrade protocols. Only these will be forwarded with upgrade support.
 const SUPPORTED_UPGRADE_PROTOCOLS: &[&str] = &["websocket"];
 
 /// Hop-by-hop headers that MUST NOT be forwarded by proxies per RFC 9110 Section 7.6.1.
-const HOP_BY_HOP_HEADERS: &[HeaderName] = &[
+///
+/// `Keep-Alive` and `Proxy-Connection` are the legacy ones RFC 9110 names.
+const HOP_BY_HOP_HEADERS: [HeaderName; 9] = [
     header::CONNECTION,
+    HeaderName::from_static("keep-alive"),
+    HeaderName::from_static("proxy-connection"),
     header::PROXY_AUTHENTICATE,
     header::PROXY_AUTHORIZATION,
     header::TE,
     header::TRAILER,
     header::TRANSFER_ENCODING,
+    header::UPGRADE,
 ];
-
-const ALLOWED_CONNECTION_HEADERS: &[HeaderName; 1] = &[header::UPGRADE];
 
 /// Proxy that receives iroh streams and forwards them to origin servers.
 ///
@@ -136,6 +148,10 @@ impl UpstreamProxy {
             // Redirects are the client's to follow, so they are passed on.
             http_client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(CONNECT_TIMEOUT)
+                // Proxy settings from the environment would send the traffic
+                // of remote endpoints, cookies included, to that proxy.
+                .no_proxy()
                 .build()
                 .anyerr()?,
             metrics: Default::default(),
@@ -211,13 +227,34 @@ impl UpstreamProxy {
         metrics: Arc<UpstreamMetrics>,
     ) -> Result<()> {
         let mut downstream_recv = Prebuffered::new(downstream_recv, HEADER_SECTION_MAX_LENGTH);
-        let (request_len, req) = HttpRequest::peek(&mut downstream_recv).await?;
+        let peeked = HttpRequest::peek(&mut downstream_recv)
+            .timeout(HEAD_TIMEOUT)
+            .await
+            .std_context("Timed out reading the request head")?;
+        let (request_len, req) = match peeked {
+            Ok(request) => request,
+            Err(err) => {
+                let is_too_large = err
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|err| err.kind() == io::ErrorKind::OutOfMemory);
+                if is_too_large {
+                    let response = HttpResponse::new(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+                    respond_and_finish(&mut downstream_send, response).await?;
+                }
+                return Err(err);
+            }
+        };
         downstream_recv.discard(request_len);
 
         debug!(?req, "handle request");
         let mut req = req
             .try_into_proxy_request()
             .context("Received origin-form request but expected proxy request")?;
+        if let Err(err) = content_length(&mut req.headers) {
+            debug!("bad request framing: {err:#}");
+            let response = HttpResponse::new(StatusCode::BAD_REQUEST);
+            return respond_and_finish(&mut downstream_send, response).await;
+        }
 
         let requested = req.kind.authority()?;
         let scheme = match &req.kind {
@@ -228,27 +265,17 @@ impl UpstreamProxy {
         // A proxy replaces `Host` with the target's authority (RFC 9112 Section 3.2.2).
         let host = HeaderValue::try_from(requested.to_uri_authority(&scheme)).anyerr()?;
         req.headers.insert(header::HOST, host);
-        let req_metrics = metrics.get_or_insert(requested.clone());
-        req_metrics.bytes_to_origin.inc_by(request_len as u64);
-
         let resolved = match auth.resolve(remote_id, &req).await {
             Ok(resolved) => {
                 metrics.requests_accepted.inc();
-                req_metrics.requests_accepted.inc();
                 debug!("request resolved, continue");
                 resolved
             }
             Err(reason) => {
                 metrics.requests_denied.inc();
-                req_metrics.requests_denied.inc();
                 debug!(?reason, "request rejected, abort");
-                HttpResponse::new(reason.status())
-                    .no_body()
-                    .write(&mut downstream_send, true)
-                    .await
-                    .ok();
-                downstream_send.finish().anyerr()?;
-                return Ok(());
+                let response = HttpResponse::new(reason.status());
+                return respond_and_finish(&mut downstream_send, response).await;
             }
         };
 
@@ -268,13 +295,11 @@ impl UpstreamProxy {
                         .ok();
                     downstream_send.finish().anyerr()?;
                     metrics.requests_failed.inc();
-                    req_metrics.requests_failed.inc();
                     bail_any!("Resolver answered {method} with {status} without a handoff");
                 }
                 write_bytes_response(&method, response, &mut downstream_send).await?;
                 downstream_send.finish().anyerr()?;
                 metrics.requests_completed.inc();
-                req_metrics.requests_completed.inc();
                 return Ok(());
             }
             Resolution::Forward(origin) => {
@@ -283,11 +308,16 @@ impl UpstreamProxy {
                 origin
             }
         };
+        // Per-target metrics are keyed by the resolved origin. A pass-through
+        // resolver such as `AcceptAll` lets remotes fill the map to its limit.
+        let req_metrics = metrics.get_or_insert(origin.authority().clone());
+        req_metrics.requests_accepted.inc();
+        req_metrics.bytes_to_origin.inc_by(request_len as u64);
 
         match req.kind {
             HttpProxyRequestKind::Tunnel { target: authority } => {
                 debug!(%authority, "tunnel request: connecting to origin");
-                match TcpStream::connect(authority.to_string()).await {
+                match connect_origin(&authority).await {
                     Err(err) => {
                         warn!("Failed to connect to origin server: {err:#}");
                         metrics.requests_failed.inc();
@@ -338,17 +368,21 @@ impl UpstreamProxy {
                 let upgrade_protocol = req
                     .headers
                     .get(http::header::UPGRADE)
-                    .and_then(|v| v.to_str().ok())
-                    .filter(|proto| {
-                        SUPPORTED_UPGRADE_PROTOCOLS
-                            .iter()
-                            .any(|p| p.eq_ignore_ascii_case(proto))
-                    });
+                    .filter(|value| {
+                        value.to_str().is_ok_and(|proto| {
+                            SUPPORTED_UPGRADE_PROTOCOLS
+                                .iter()
+                                .any(|p| p.eq_ignore_ascii_case(proto))
+                        })
+                    })
+                    .cloned();
 
                 if let Some(protocol) = upgrade_protocol {
-                    debug!(%target, %protocol, "upgrade request: connecting to origin");
+                    debug!(%target, ?protocol, "upgrade request: connecting to origin");
                     let mut headers = req.headers;
                     filter_hop_by_hop_headers(&mut headers);
+                    headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+                    headers.insert(header::UPGRADE, protocol);
                     // Request came in absolute-form over the tunnel; convert to origin-form for the origin.
                     let authority = Authority::from_absolute_uri(&target)?;
                     let origin_form_uri = absolute_target_to_origin_form(&target)?;
@@ -360,6 +394,8 @@ impl UpstreamProxy {
                     };
                     match Self::handle_upgrade_request(
                         authority,
+                        &scheme,
+                        &requested,
                         request,
                         downstream_recv,
                         downstream_send,
@@ -451,13 +487,15 @@ impl UpstreamProxy {
     /// (path + query only); `authority` is used for the TCP connection.
     async fn handle_upgrade_request(
         authority: Authority,
+        scheme: &Scheme,
+        requested: &Authority,
         request: HttpRequest,
         mut downstream_recv: Prebuffered<RecvStream>,
         mut downstream_send: SendStream,
         req_metrics: Arc<TargetMetrics>,
     ) -> Result<()> {
         // Connect to origin
-        let origin = match TcpStream::connect(authority.to_string()).await {
+        let origin = match connect_origin(&authority).await {
             Ok(stream) => stream,
             Err(err) => {
                 warn!("Failed to connect to origin for upgrade: {err:#}");
@@ -479,14 +517,46 @@ impl UpstreamProxy {
 
         // Read and forward the response from origin (expect 101 Switching Protocols)
         let mut origin_recv = Prebuffered::new(origin_recv, HEADER_SECTION_MAX_LENGTH);
-        let response = HttpResponse::read(&mut origin_recv).await?;
+        // Interim responses other than 101 precede the final one (RFC 9110 Section 15.2).
+        let final_head = async {
+            loop {
+                let response = HttpResponse::read(&mut origin_recv).await?;
+                if !response.status.is_informational()
+                    || response.status == StatusCode::SWITCHING_PROTOCOLS
+                {
+                    return Ok::<_, n0_error::AnyError>(response);
+                }
+            }
+        };
+        let mut response = final_head
+            .timeout(HEAD_TIMEOUT)
+            .await
+            .std_context("Timed out reading the upgrade response head")??;
         debug!(?response, "upgrade response from origin");
-        response.write(&mut downstream_send, true).await?;
 
         if response.status != StatusCode::SWITCHING_PROTOCOLS {
-            downstream_send.into_inner().finish().anyerr()?;
-            return Ok(());
+            // Only a body with a known length is forwarded, others become empty.
+            let length = content_length(&mut response.headers)
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+            filter_hop_by_hop_headers(&mut response.headers);
+            rewrite_redirect(&mut response.headers, &authority, scheme, requested);
+            response
+                .headers
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+            response.write(&mut downstream_send, true).await?;
+            let copied =
+                tokio::io::copy(&mut (&mut origin_recv).take(length), &mut downstream_send).await;
+            let result = match copied {
+                Ok(copied) if copied < length => {
+                    Err(anyerr!("Origin cut off the refused upgrade's body"))
+                }
+                copied => copied.map(|_| ()).anyerr(),
+            };
+            return finish_or_reset(downstream_send.into_inner(), result);
         }
+        response.write(&mut downstream_send, true).await?;
 
         // Pipe bidirectionally after successful upgrade
         let (to_origin, from_origin) = forward_bidi(
@@ -499,6 +569,14 @@ impl UpstreamProxy {
         debug!(to_origin, from_origin, "upgrade connection finished");
         Ok(())
     }
+}
+
+/// Opens a TCP connection to `authority`, failing after [`CONNECT_TIMEOUT`].
+async fn connect_origin(authority: &Authority) -> io::Result<TcpStream> {
+    TcpStream::connect(authority.to_string())
+        .timeout(CONNECT_TIMEOUT)
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
 }
 
 /// Writes an in-memory HTTP response to `method` to the downstream stream.
@@ -550,27 +628,68 @@ async fn forward_reqwest_response(
     });
     write_response(&response, &mut send).await?;
     let send = send.into_inner();
-    let mut total = 0;
     let mut body = response.bytes_stream();
-    while let Some(bytes) = body.next().await {
-        let bytes = bytes.anyerr()?;
-        total += bytes.len();
-        req_metrics.bytes_from_origin.inc_by(bytes.len() as u64);
-        send.write_chunk(bytes).await.anyerr()?;
+    let result = async {
+        let mut total = 0;
+        while let Some(bytes) = body.next().await {
+            let bytes = bytes.anyerr()?;
+            total += bytes.len();
+            req_metrics.bytes_from_origin.inc_by(bytes.len() as u64);
+            send.write_chunk(bytes).await.anyerr()?;
+        }
+        Ok(total)
     }
-    send.finish().anyerr()?;
-    Ok(total)
+    .await;
+    finish_or_reset(send, result)
 }
 
 async fn error_response_and_finish(mut send: SendStream) -> Result<(), n0_error::AnyError> {
-    HttpResponse::with_reason(StatusCode::BAD_GATEWAY, "Origin Is Unreachable")
+    let response = HttpResponse::with_reason(StatusCode::BAD_GATEWAY, "Origin Is Unreachable");
+    respond_and_finish(&mut send, response).await
+}
+
+/// Writes `response` without a body and finishes the stream.
+async fn respond_and_finish(send: &mut SendStream, response: HttpResponse) -> Result<()> {
+    response
         .no_body()
-        .write(&mut send, true)
+        .write(send, true)
         .await
-        .inspect_err(|err| warn!("Failed to write error response to downstream: {err:#}"))
+        .inspect_err(|err| warn!("Failed to write response to downstream: {err:#}"))
         .ok();
     send.finish().anyerr()?;
     Ok(())
+}
+
+/// Returns the length `Content-Length` gives, collapsed to a single value per RFC 9112 Section 6.3.
+///
+/// Fails on ambiguous framing: conflicting or invalid values, or one next to
+/// `Transfer-Encoding`.
+fn content_length(headers: &mut HeaderMap<HeaderValue>) -> Result<Option<u64>> {
+    let mut length = None;
+    for value in headers.get_all(header::CONTENT_LENGTH) {
+        let value = value.to_str().std_context("Invalid Content-Length")?;
+        for part in value.split(',').map(str::trim) {
+            ensure_any!(
+                !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()),
+                "Invalid Content-Length"
+            );
+            let part: u64 = part.parse().std_context("Invalid Content-Length")?;
+            ensure_any!(
+                length.is_none_or(|length| length == part),
+                "Conflicting Content-Length values"
+            );
+            length = Some(part);
+        }
+    }
+    let Some(length) = length else {
+        return Ok(None);
+    };
+    ensure_any!(
+        !headers.contains_key(header::TRANSFER_ENCODING),
+        "Content-Length with Transfer-Encoding"
+    );
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    Ok(Some(length))
 }
 
 async fn write_response(
@@ -596,39 +715,17 @@ async fn write_response(
     Ok(())
 }
 
-/// Removes hop-by-hop headers from a HeaderMap per RFC 9110 Section 7.6.1.
-///
-/// This removes:
-/// - Connection and headers listed in the Connection header value
-/// - Proxy-Authenticate, Proxy-Authorization
-/// - TE, Trailer, Transfer-Encoding, Upgrade
-/// - Keep-Alive
+/// Removes the hop-by-hop headers and those `Connection` lists, per RFC 9110 Section 7.6.1.
 fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
-    // First, collect any header names listed in the Connection header
-    let connection_headers = headers
+    let listed: Vec<HeaderName> = headers
         .get_all(header::CONNECTION)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|s| s.split(','))
-        .filter_map(|name| name.trim().parse::<HeaderName>().ok());
-
-    let (connection_keep, connection_remove): (Vec<_>, Vec<_>) =
-        connection_headers.partition(|h| ALLOWED_CONNECTION_HEADERS.contains(h));
-
-    // Remove the standard hop-by-hop headers
-    for name in HOP_BY_HOP_HEADERS {
+        .filter_map(|name| name.trim().parse::<HeaderName>().ok())
+        .collect();
+    for name in HOP_BY_HOP_HEADERS.iter().chain(&listed) {
         headers.remove(name);
-    }
-
-    // Remove any headers that were listed in the Connection header
-    for name in connection_remove {
-        headers.remove(&name);
-    }
-
-    if !connection_keep.is_empty() {
-        if let Ok(value) = HeaderValue::from_str(&connection_keep.join(", ")) {
-            headers.insert(header::CONNECTION, value);
-        }
     }
 }
 

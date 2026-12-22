@@ -43,7 +43,10 @@ use crate::{
     ALPN, Authority, inc_by_delta,
     parse::{HttpRequest, HttpResponse},
     traits::Prebufferable,
-    util::{HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedRead, TrackedWrite, forward_bidi},
+    util::{
+        HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedRead, TrackedWrite, finish_or_reset,
+        forward_bidi,
+    },
 };
 
 pub(crate) mod metrics;
@@ -804,9 +807,8 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     F: Fn(u64) + Unpin + Send + 'static,
 {
-    forward_hyper_body(body, &mut send).await?;
-    send.into_inner().finish().anyerr()?;
-    Ok(())
+    let result = forward_hyper_body(body, &mut send).await;
+    finish_or_reset(&mut send.into_inner(), result)
 }
 
 /// Forwards hyper body to send stream without finishing.

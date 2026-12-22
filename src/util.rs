@@ -4,7 +4,8 @@ use std::{
     task::{Context, Poll},
 };
 
-use n0_error::{Result, StackResultExt};
+use iroh::endpoint::{SendStream, VarInt};
+use n0_error::{Result, StackResultExt, StdResultExt};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tracing::trace;
 
@@ -17,7 +18,21 @@ mod prebuffered;
 ///
 /// Requests or responses with header sections exceeding this limit are rejected
 /// to prevent memory exhaustion attacks.
-pub(crate) const HEADER_SECTION_MAX_LENGTH: usize = 8192;
+pub(crate) const HEADER_SECTION_MAX_LENGTH: usize = 16 * 1024;
+
+/// Finishes `send` after `result`, or resets it so a cut-off body does not arrive as complete.
+pub(crate) fn finish_or_reset<T>(send: &mut SendStream, result: Result<T>) -> Result<T> {
+    match result {
+        Ok(value) => {
+            send.finish().anyerr()?;
+            Ok(value)
+        }
+        Err(err) => {
+            send.reset(VarInt::from_u32(0)).ok();
+            Err(err)
+        }
+    }
+}
 
 /// Bidirectionally forward data from a quinn stream and an arbitrary tokio
 /// reader/writer pair.
