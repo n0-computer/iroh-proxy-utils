@@ -3938,6 +3938,49 @@ async fn test_cut_off_request_body_never_completes() -> Result {
 
 #[tokio::test]
 #[traced_test]
+async fn test_cancelled_request_body_never_completes() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let (received_tx, received_rx) = oneshot::channel();
+    let _origin_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut received = Vec::new();
+        stream
+            .read_to_end(&mut received)
+            .timeout(Duration::from_secs(1))
+            .await
+            .ok();
+        received_tx.send(received).ok();
+    }));
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let (tx, rx) = mpsc::channel(1);
+    tx.send(bytes::Bytes::from_static(b"hello"))
+        .await
+        .anyerr()?;
+    let sent = proxy
+        .send_request(&destination, channel_upload(rx)?)
+        .timeout(Duration::from_millis(300))
+        .await;
+    assert!(sent.is_err());
+    let received = received_rx
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()?
+        .anyerr()?;
+    let received = String::from_utf8_lossy(&received);
+    assert!(received.contains("hello"), "{received}");
+    assert!(!received.ends_with("0\r\n\r\n"), "{received}");
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_send_request_forwards_bodies_without_framing() -> Result {
     use http_body_util::BodyExt;
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;

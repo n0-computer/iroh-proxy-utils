@@ -27,14 +27,18 @@ use iroh::{
 };
 use iroh_util::connection_pool::{self, ConnectionPool, ConnectionRef, PoolConnectError};
 use n0_error::{AnyError, Result, StdResultExt, anyerr, stack_error};
-use n0_future::{Stream, TryStreamExt, task::AbortOnDropHandle};
+use n0_future::{Stream, TryStreamExt};
 use pin_project::pin_project;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore},
 };
-use tokio_util::{future::FutureExt, io::ReaderStream, sync::CancellationToken};
+use tokio_util::{
+    future::FutureExt,
+    io::ReaderStream,
+    sync::{CancellationToken, DropGuard},
+};
 use tracing::{Instrument, debug, error_span, warn};
 
 pub use self::opts::{
@@ -602,15 +606,25 @@ impl DownstreamProxy {
                 });
                 bodiless_response(response)
             } else {
-                let upload = spawn(forward_hyper_body_and_finish(body, upstream_send));
-                let upload = AbortOnDropHandle::new(upload);
+                let upload = CancellationToken::new();
+                spawn(forward_hyper_body_and_finish(
+                    body,
+                    upstream_send,
+                    upload.clone(),
+                ));
+                let upload = upload.drop_guard();
                 response_to_hyper(response, &request.method, upstream_recv, upload, outcome)
             }
         } else {
             // For non-upgrade requests: Forward the body and read the response concurrently.
             // The upload ends with the response, or with this future if it is dropped first.
-            let upload = spawn(forward_hyper_body_and_finish(body, upstream_send));
-            let upload = AbortOnDropHandle::new(upload);
+            let upload = CancellationToken::new();
+            spawn(forward_hyper_body_and_finish(
+                body,
+                upstream_send,
+                upload.clone(),
+            ));
+            let upload = upload.drop_guard();
             let response = read_response(&mut upstream_recv).await?;
             debug!(
                 status = %response.status,
@@ -996,7 +1010,7 @@ impl Drop for RequestOutcome {
     }
 }
 
-/// A response body stream completing `outcome` at its last byte and aborting `upload` on drop.
+/// A response body stream completing `outcome` at its last byte and ending `upload` on drop.
 #[pin_project]
 #[derive(Debug)]
 struct TrackedStream<S> {
@@ -1004,19 +1018,14 @@ struct TrackedStream<S> {
     inner: S,
     remaining: Option<u64>,
     outcome: Option<RequestOutcome>,
-    _upload: AbortOnDropHandle<()>,
+    _upload: DropGuard,
 }
 
 impl<S> TrackedStream<S>
 where
     S: Stream<Item = Result<Bytes, io::Error>> + Send,
 {
-    fn new(
-        inner: S,
-        length: Option<u64>,
-        outcome: RequestOutcome,
-        upload: AbortOnDropHandle<()>,
-    ) -> Self {
+    fn new(inner: S, length: Option<u64>, outcome: RequestOutcome, upload: DropGuard) -> Self {
         let outcome = match length {
             Some(0) => {
                 outcome.complete();
@@ -1076,7 +1085,7 @@ fn response_to_hyper<R>(
     response: HttpResponse,
     method: &Method,
     body: R,
-    upload: AbortOnDropHandle<()>,
+    upload: DropGuard,
     outcome: RequestOutcome,
 ) -> Response<ResponseBody>
 where
@@ -1107,6 +1116,7 @@ where
 async fn forward_hyper_body_and_finish<B, F, G: Unpin>(
     body: B,
     mut send: TrackedWrite<SendStream, F, G>,
+    cancel: CancellationToken,
 ) -> Result<()>
 where
     B: Body<Data = Bytes>,
@@ -1115,12 +1125,14 @@ where
 {
     // A body pending its next frame would hold the stream after the upstream answered.
     let stopped = send.get_ref().stopped();
+    // The stream finishes when dropped, so a cut-off upload resets it.
     let result = tokio::select! {
         result = forward_hyper_body(body, &mut send) => result,
         _ = stopped => {
             debug!("upstream stopped reading the request body");
             return Ok(());
         }
+        () = cancel.cancelled() => Err(anyerr!("Request ended before its body")),
     };
     finish_or_reset(&mut send.into_inner(), result)
 }
