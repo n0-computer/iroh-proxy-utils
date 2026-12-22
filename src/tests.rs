@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use http::StatusCode;
+use http::{StatusCode, Uri};
 use hyper_util::rt::TokioExecutor;
 use iroh::{
     Endpoint, EndpointId,
@@ -32,7 +32,9 @@ use crate::{
         RequestHandler, SrcAddr,
         opts::{RequestHandlerChain, StaticForwardProxy, StaticReverseProxy},
     },
-    upstream::{AcceptAll, OriginResolver, Rejection, Resolution, UpstreamMetrics, UpstreamProxy},
+    upstream::{
+        AcceptAll, Origin, OriginResolver, Rejection, Resolution, UpstreamMetrics, UpstreamProxy,
+    },
     util::Prebuffered,
 };
 
@@ -283,10 +285,8 @@ impl OriginResolver for AllowEndpoints {
         req: &HttpProxyRequest,
     ) -> Result<Resolution, Rejection> {
         if self.0.contains(&remote_id) {
-            req.kind
-                .authority()
-                .map(Resolution::Forward)
-                .map_err(|_| Rejection::BadRequest)
+            let authority = req.kind.authority().map_err(|_| Rejection::BadRequest)?;
+            Ok(Origin::new(authority).into())
         } else {
             Err(Rejection::Forbidden)
         }
@@ -302,22 +302,40 @@ impl OriginResolver for AllowAuthorities {
         _remote_id: EndpointId,
         req: &HttpProxyRequest,
     ) -> Result<Resolution, Rejection> {
-        let target = match &req.kind {
-            HttpProxyRequestKind::Tunnel { target } => target.to_string(),
-            HttpProxyRequestKind::Absolute { target, .. } => Authority::from_absolute_uri(target)
-                .map(|a| a.to_string())
-                .unwrap_or_default(),
-        };
-        let allowed = self.0.contains(&target);
-        debug!(?allowed, ?target, list=?self.0, "AllowAuthorities::resolve");
+        let authority = req.kind.authority().map_err(|_| Rejection::BadRequest)?;
+        let allowed = self.0.contains(&authority.to_string());
+        debug!(?allowed, %authority, list=?self.0, "AllowAuthorities::resolve");
         if allowed {
-            req.kind
-                .authority()
-                .map(Resolution::Forward)
-                .map_err(|_| Rejection::BadRequest)
+            Ok(Origin::new(authority).into())
         } else {
             Err(Rejection::Forbidden)
         }
+    }
+}
+
+/// Origin resolver that sends every request to one origin.
+struct Remap(Origin);
+
+impl OriginResolver for Remap {
+    async fn resolve(
+        &self,
+        _remote_id: EndpointId,
+        _req: &HttpProxyRequest,
+    ) -> Result<Resolution, Rejection> {
+        Ok(self.0.clone().into())
+    }
+}
+
+/// Origin resolver that rejects every request as malformed.
+struct RejectAsBadRequest;
+
+impl OriginResolver for RejectAsBadRequest {
+    async fn resolve(
+        &self,
+        _remote_id: EndpointId,
+        _req: &HttpProxyRequest,
+    ) -> Result<Resolution, Rejection> {
+        Err(Rejection::BadRequest)
     }
 }
 
@@ -1903,6 +1921,137 @@ async fn test_redirects_are_passed_on() -> Result {
     Ok(())
 }
 
+/// A remapped request reaches the origin with the `Host` the resolver chose.
+#[tokio::test]
+#[traced_test]
+async fn test_remapped_requests_get_the_origin_host() -> Result {
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task = AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_host(listener)));
+    let origin = Authority::from_authority_str(&origin_addr.to_string())?;
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let site = Authority::new("site.example".to_owned(), 80);
+    let public = http::HeaderValue::from_static("public.example");
+    for (origin, expected) in [
+        (Origin::new(origin.clone()), origin_addr.to_string()),
+        (
+            Origin::new(origin.clone()).preserve_host(),
+            "site.example".to_owned(),
+        ),
+        (
+            Origin::new(origin).with_host(public),
+            "public.example".to_owned(),
+        ),
+    ] {
+        let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
+        let destination = EndpointAuthority::new(upstream_id, site.clone());
+        let request = http::Request::get("/")
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .anyerr()?;
+        let response = proxy.send_request(&destination, request).await.anyerr()?;
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .anyerr()?
+            .to_bytes();
+        assert_eq!(&body[..], expected.as_bytes());
+        router.shutdown().await.anyerr()?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_preserved_host_is_the_request_target() -> Result {
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task = AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_host(listener)));
+    let origin = Authority::from_authority_str(&origin_addr.to_string())?;
+    let (router, upstream_id, _) =
+        spawn_upstream_proxy_with_auth(Remap(Origin::new(origin).preserve_host())).await?;
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
+    let mut stream = TcpStream::connect(proxy_addr).await?;
+    stream
+        .write_all(
+            b"GET http://site.example/ HTTP/1.1\r\nHost: admin.internal\r\n\
+              Host: site.example\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+    let (status, body) = read_http_response(&mut stream).await?;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"site.example");
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_origin_at_an_address_receives_the_requested_host() -> Result {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task = AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_host(listener)));
+    let origin = Origin::from(origin_addr).preserve_host();
+    let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let site = Authority::new("site.example".to_owned(), 80);
+    let destination = EndpointAuthority::new(upstream_id, site);
+    let request = http::Request::get("/")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .anyerr()?;
+    let response = proxy.send_request(&destination, request).await.anyerr()?;
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .anyerr()?
+        .to_bytes();
+    assert_eq!(&body[..], b"site.example");
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// Redirects to the origin's authority are mapped back to the requested authority.
+#[tokio::test]
+#[traced_test]
+async fn test_redirects_to_the_origin_are_mapped_back() -> Result {
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task =
+        AbortOnDropHandle::new(tokio::spawn(origin_server::run_redirect_to_host(listener)));
+    let origin = Origin::new(Authority::from_authority_str(&origin_addr.to_string())?);
+    let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let site = Authority::new("site.example".to_owned(), 80);
+    let destination = EndpointAuthority::new(upstream_id, site);
+    for path in ["/moved", "/moved/https"] {
+        let request = http::Request::get(path)
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .anyerr()?;
+        let response = proxy.send_request(&destination, request).await.anyerr()?;
+        assert_eq!(
+            response.headers()[http::header::LOCATION],
+            "http://site.example/landed?a#b"
+        );
+    }
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// A rejection reaches the client with the status of its reason.
+#[tokio::test]
+#[traced_test]
+async fn test_rejections_answer_with_their_status() -> Result {
+    let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(RejectAsBadRequest).await?;
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let site = Authority::new("site.example".to_owned(), 80);
+    let destination = EndpointAuthority::new(upstream_id, site);
+    let request = http::Request::get("/")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .anyerr()?;
+    let response = proxy.send_request(&destination, request).await.anyerr()?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// The default port stays out of the rewritten target and `Host`.
 #[test]
 fn test_absolute_authority_omits_default_port() -> Result {
@@ -1916,6 +2065,20 @@ fn test_absolute_authority_omits_default_port() -> Result {
         assert_eq!(req.uri.to_string(), target);
         assert_eq!(req.headers[http::header::HOST], host);
     }
+    Ok(())
+}
+
+#[test]
+fn test_target_authority_keeps_the_origin_port() -> Result {
+    let mut req = HttpProxyRequest {
+        kind: HttpProxyRequestKind::Absolute {
+            target: Uri::from_static("https://allowed/path"),
+            method: http::Method::GET,
+        },
+        headers: http::HeaderMap::new(),
+    };
+    req.set_target_authority(Authority::new("10.0.0.5".to_owned(), 80))?;
+    assert_eq!(req.kind.authority()?.port, 80);
     Ok(())
 }
 
@@ -2011,6 +2174,53 @@ mod origin_server {
                 };
                 let _ = http1::Builder::new()
                     .serve_connection(io, service_fn(handler))
+                    .await;
+            });
+        }
+    }
+
+    /// Returns the request's `Host` as response body.
+    pub(super) async fn run_echo_host(listener: TcpListener) {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::task::spawn(async move {
+                let handler = |req: Request<hyper::body::Incoming>| async move {
+                    let host = req.headers()[http::header::HOST].as_bytes().to_vec();
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(host))))
+                };
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service_fn(handler))
+                    .await;
+            });
+        }
+    }
+
+    /// Redirects every request to `/landed?a#b` on the request's `Host`, by https for `.../https`.
+    pub(super) async fn run_redirect_to_host(listener: TcpListener) {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::task::spawn(async move {
+                let handler = |req: Request<hyper::body::Incoming>| async move {
+                    let host = req.headers()[http::header::HOST].to_str().unwrap();
+                    let scheme = match req.uri().path().ends_with("/https") {
+                        true => "https",
+                        false => "http",
+                    };
+                    let location = format!("{scheme}://{host}/landed?a#b");
+                    let mut res = Response::new(Empty::<Bytes>::new());
+                    *res.status_mut() = http::StatusCode::FOUND;
+                    res.headers_mut().insert(
+                        http::header::LOCATION,
+                        HeaderValue::from_str(&location).unwrap(),
+                    );
+                    Ok::<_, Infallible>(res)
+                };
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service_fn(handler))
                     .await;
             });
         }

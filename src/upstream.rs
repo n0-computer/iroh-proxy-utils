@@ -9,7 +9,9 @@ use std::{
 };
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version, header};
+use http::{
+    HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version, header, uri::Scheme,
+};
 use iroh::{
     EndpointId,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
@@ -70,7 +72,7 @@ const ALLOWED_CONNECTION_HEADERS: &[HeaderName; 1] = &[header::UPGRADE];
 /// # Resolution
 ///
 /// All requests pass through an [`OriginResolver`] before processing. Rejected
-/// requests receive a 403 Forbidden response.
+/// requests receive the status of their [`Rejection`].
 ///
 /// # Usage
 ///
@@ -217,8 +219,16 @@ impl UpstreamProxy {
             .try_into_proxy_request()
             .context("Received origin-form request but expected proxy request")?;
 
-        let id = req.kind.authority()?;
-        let req_metrics = metrics.get_or_insert(id);
+        let requested = req.kind.authority()?;
+        let scheme = match &req.kind {
+            HttpProxyRequestKind::Absolute { target, .. } => target.scheme().cloned(),
+            HttpProxyRequestKind::Tunnel { .. } => None,
+        }
+        .unwrap_or(Scheme::HTTP);
+        // A proxy replaces `Host` with the target's authority (RFC 9112 Section 3.2.2).
+        let host = HeaderValue::try_from(requested.to_uri_authority(&scheme)).anyerr()?;
+        req.headers.insert(header::HOST, host);
+        let req_metrics = metrics.get_or_insert(requested.clone());
         req_metrics.bytes_to_origin.inc_by(request_len as u64);
 
         let resolved = match auth.resolve(remote_id, &req).await {
@@ -232,7 +242,7 @@ impl UpstreamProxy {
                 metrics.requests_denied.inc();
                 req_metrics.requests_denied.inc();
                 debug!(?reason, "request rejected, abort");
-                HttpResponse::new(StatusCode::FORBIDDEN)
+                HttpResponse::new(reason.status())
                     .no_body()
                     .write(&mut downstream_send, true)
                     .await
@@ -242,7 +252,7 @@ impl UpstreamProxy {
             }
         };
 
-        match resolved {
+        let origin = match resolved {
             Resolution::Respond(response) => {
                 let method = match &req.kind {
                     HttpProxyRequestKind::Tunnel { .. } => Method::CONNECT,
@@ -267,10 +277,12 @@ impl UpstreamProxy {
                 req_metrics.requests_completed.inc();
                 return Ok(());
             }
-            Resolution::Forward(authority) => {
-                req.set_target_authority(authority)?;
+            Resolution::Forward(origin) => {
+                req.set_target_authority(origin.authority().clone())?;
+                origin.set_host(&scheme, &mut req.headers).anyerr()?;
+                origin
             }
-        }
+        };
 
         match req.kind {
             HttpProxyRequestKind::Tunnel { target: authority } => {
@@ -400,6 +412,12 @@ impl UpstreamProxy {
                         }
                     };
                     filter_hop_by_hop_headers(response.headers_mut());
+                    rewrite_redirect(
+                        response.headers_mut(),
+                        origin.authority(),
+                        &scheme,
+                        &requested,
+                    );
                     debug!(?response, "received response from origin");
                     let res = forward_reqwest_response(
                         response,
@@ -611,6 +629,47 @@ fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
         if let Ok(value) = HeaderValue::from_str(&connection_keep.join(", ")) {
             headers.insert(header::CONNECTION, value);
         }
+    }
+}
+
+/// Maps a `Location` naming `origin` back to `requested`, as nginx's `proxy_redirect default` does.
+///
+/// Both `http` and `https` URLs of the origin map to `scheme` URLs of the
+/// authority the downstream proxy asked for.
+fn rewrite_redirect(
+    headers: &mut HeaderMap<HeaderValue>,
+    origin: &Authority,
+    scheme: &Scheme,
+    requested: &Authority,
+) {
+    let Some(location) = headers
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return;
+    };
+    let (location, fragment) = match location.split_once('#') {
+        Some((location, fragment)) => (location, format!("#{fragment}")),
+        None => (location, String::new()),
+    };
+    let Ok(uri) = Uri::from_str(location) else {
+        return;
+    };
+    let is_web = uri.scheme() == Some(&Scheme::HTTP) || uri.scheme() == Some(&Scheme::HTTPS);
+    let names_origin = is_web
+        && Authority::from_absolute_uri(&uri).is_ok_and(|authority| {
+            authority.host.eq_ignore_ascii_case(&origin.host) && authority.port == origin.port
+        });
+    if !names_origin {
+        return;
+    }
+    let path = uri.path_and_query().map_or("/", |path| path.as_str());
+    let mapped = format!(
+        "{scheme}://{}{path}{fragment}",
+        requested.to_uri_authority(scheme)
+    );
+    if let Ok(mapped) = HeaderValue::try_from(mapped) {
+        headers.insert(header::LOCATION, mapped);
     }
 }
 

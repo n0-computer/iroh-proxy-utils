@@ -22,7 +22,7 @@ const X_FORWARDED_HOST: &str = "x-forwarded-host";
 #[derive(Debug, Clone, derive_more::Display, Ord, PartialOrd, Hash, Eq, PartialEq)]
 #[display("{host}:{port}")]
 pub struct Authority {
-    /// Hostname or IP literal (without brackets for IPv6).
+    /// Hostname or IP literal, with brackets for IPv6.
     pub host: String,
     /// Port number.
     pub port: u16,
@@ -38,6 +38,10 @@ impl FromStr for Authority {
 impl Authority {
     /// Creates an authority from host and port components.
     pub fn new(host: String, port: u16) -> Self {
+        let host = match host.contains(':') && !host.starts_with('[') {
+            true => format!("[{host}]"),
+            false => host,
+        };
         Self { host, port }
     }
 
@@ -98,6 +102,16 @@ impl Authority {
     /// See [`from_absolute_uri`](Self::from_absolute_uri) for details.
     pub fn from_absolute_uri_str(s: &str) -> Result<Self> {
         Self::from_absolute_uri(&Uri::from_str(s).std_context("Invalid authority string")?)
+    }
+
+    /// Returns the authority of a `scheme` URL, without the scheme's default port.
+    pub(crate) fn to_uri_authority(&self, scheme: &Scheme) -> String {
+        let is_default = (*scheme == Scheme::HTTP && self.port == 80)
+            || (*scheme == Scheme::HTTPS && self.port == 443);
+        match is_default {
+            true => self.host.clone(),
+            false => self.to_string(),
+        }
     }
 
     #[cfg(feature = "downstream")]
@@ -367,16 +381,7 @@ impl HttpRequest {
         authority: Authority,
     ) -> Result<&mut Self> {
         let mut parts = self.uri.clone().into_parts();
-        let default_port = match scheme == Scheme::HTTPS {
-            true => 443,
-            false => 80,
-        };
-        // The default port stays implicit, so `Host` names the host alone.
-        let authority = match authority.port == default_port {
-            true => authority.host,
-            false => authority.to_string(),
-        };
-        parts.authority = Some(authority.parse().anyerr()?);
+        parts.authority = Some(authority.to_uri_authority(&scheme).parse().anyerr()?);
         parts.scheme = Some(scheme);
         let uri = Uri::from_parts(parts).anyerr()?;
         self.set_target(uri).anyerr()?;
@@ -495,8 +500,8 @@ impl HttpProxyRequest {
             HttpProxyRequestKind::Tunnel { target } => *target = authority,
             HttpProxyRequestKind::Absolute { target, .. } => {
                 let mut parts = target.clone().into_parts();
-                parts.authority = Some(authority.to_string().parse().anyerr()?);
-                parts.scheme.get_or_insert(Scheme::HTTP);
+                let scheme = parts.scheme.get_or_insert(Scheme::HTTP);
+                parts.authority = Some(authority.to_uri_authority(scheme).parse().anyerr()?);
                 if parts.path_and_query.is_none() {
                     parts.path_and_query = Some(http::uri::PathAndQuery::from_static("/"));
                 }
