@@ -416,9 +416,27 @@ impl HttpRequest {
     /// Sets the scheme to HTTP and updates the `Host` header to match.
     /// Used by reverse proxies to transform origin-form requests.
     pub fn set_absolute_http_authority(&mut self, authority: Authority) -> Result<&mut Self> {
+        self.set_absolute_authority(Scheme::HTTP, authority)
+    }
+
+    /// Converts the request to absolute-form with `scheme` and `authority`, and updates `Host`.
+    pub(crate) fn set_absolute_authority(
+        &mut self,
+        scheme: Scheme,
+        authority: Authority,
+    ) -> Result<&mut Self> {
         let mut parts = self.uri.clone().into_parts();
-        parts.authority = Some(authority.to_string().parse().anyerr()?);
-        parts.scheme = Some(Scheme::HTTP);
+        let default_port = match scheme == Scheme::HTTPS {
+            true => 443,
+            false => 80,
+        };
+        // The default port stays implicit, so `Host` names the host alone.
+        let authority = match authority.port == default_port {
+            true => authority.host,
+            false => authority.to_string(),
+        };
+        parts.authority = Some(authority.parse().anyerr()?);
+        parts.scheme = Some(scheme);
         let uri = Uri::from_parts(parts).anyerr()?;
         self.set_target(uri).anyerr()?;
         Ok(self)

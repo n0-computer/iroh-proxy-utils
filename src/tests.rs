@@ -343,6 +343,24 @@ impl OriginResolver for RespondWith {
     }
 }
 
+/// Origin resolver that answers every request with its target as the body.
+struct RespondWithTarget;
+
+impl OriginResolver for RespondWithTarget {
+    async fn resolve(
+        &self,
+        _remote_id: EndpointId,
+        req: &HttpProxyRequest,
+    ) -> Result<Resolution, Rejection> {
+        let target = match &req.kind {
+            HttpProxyRequestKind::Tunnel { target } => target.to_string(),
+            HttpProxyRequestKind::Absolute { target, .. } => target.to_string(),
+        };
+        let response = http::Response::new(bytes::Bytes::from(target));
+        Ok(Resolution::Respond(response))
+    }
+}
+
 /// Writes `head` on a new stream to the upstream proxy and returns the response and its body.
 async fn send_raw_to_upstream(
     upstream_id: EndpointId,
@@ -1736,6 +1754,171 @@ async fn test_uds_http2_reverse() -> Result<()> {
     Ok(())
 }
 
+/// `send_request` forwards an origin-form request with its body to the destination.
+#[tokio::test]
+#[traced_test]
+async fn test_send_request() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    for _ in 0..2 {
+        let request = http::Request::post("/send/path")
+            .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                b"hello",
+            )))
+            .anyerr()?;
+        let response = proxy.send_request(&destination, request).await.anyerr()?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .anyerr()?
+            .to_bytes();
+        assert_eq!(&body[..], b"origin POST /send/path: hello");
+    }
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// `send_request` takes bodies whose error is a boxed error, as hyper's client does.
+#[tokio::test]
+#[traced_test]
+async fn test_send_request_with_boxed_error_body() -> Result {
+    type BoxError = Box<dyn std::error::Error + Send + Sync>;
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let body = http_body_util::BodyExt::map_err(
+        http_body_util::Full::new(bytes::Bytes::from_static(b"boxed")),
+        |never| -> BoxError { match never {} },
+    );
+    let body = http_body_util::combinators::BoxBody::new(body);
+    let request = http::Request::post("/boxed").body(body).anyerr()?;
+    let response = proxy.send_request(&destination, request).await.anyerr()?;
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .anyerr()?
+        .to_bytes();
+    assert_eq!(&body[..], b"origin POST /boxed: boxed");
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_send_request_forwards_bodies_without_framing() -> Result {
+    use http_body_util::BodyExt;
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let full = || http_body_util::Full::new(bytes::Bytes::from_static(b"hello")).boxed();
+    let streaming = || {
+        let frame = Ok(hyper::body::Frame::data(bytes::Bytes::from_static(
+            b"hello",
+        )));
+        http_body_util::StreamBody::new(n0_future::stream::iter([frame])).boxed()
+    };
+    let empty = || http_body_util::Empty::new().boxed();
+    for (method, body, expected) in [
+        (http::Method::GET, full(), "origin GET /body: hello"),
+        (http::Method::POST, streaming(), "origin POST /body: hello"),
+        (http::Method::GET, empty(), "origin GET /body: "),
+    ] {
+        let request = http::Request::builder()
+            .method(method)
+            .uri("/body")
+            .body(body)
+            .anyerr()?;
+        let response = proxy.send_request(&destination, request).await.anyerr()?;
+        let body = response.into_body().collect().await.anyerr()?.to_bytes();
+        assert_eq!(&body[..], expected.as_bytes());
+    }
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_send_request_keeps_an_https_scheme() -> Result {
+    let (upstream_router, upstream_id, _) =
+        spawn_upstream_proxy_with_auth(RespondWithTarget).await?;
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    for (port, uri, target) in [
+        (443, "https://visitor.example/a", "https://site.example/a"),
+        (
+            8443,
+            "https://visitor.example/a",
+            "https://site.example:8443/a",
+        ),
+        (443, "/a", "http://site.example:443/a"),
+        (80, "http://visitor.example/a", "http://site.example/a"),
+    ] {
+        let authority = Authority::new("site.example".to_owned(), port);
+        let destination = EndpointAuthority::new(upstream_id, authority);
+        let request = http::Request::get(uri)
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .anyerr()?;
+        let response = proxy.send_request(&destination, request).await.anyerr()?;
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .anyerr()?
+            .to_bytes();
+        assert_eq!(&body[..], target.as_bytes(), "{uri}");
+    }
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// Redirects from the origin reach the client instead of being followed upstream.
+#[tokio::test]
+#[traced_test]
+async fn test_redirects_are_passed_on() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task = AbortOnDropHandle::new(tokio::spawn(origin_server::run_redirect(listener)));
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let request = http::Request::get("/moved")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .anyerr()?;
+    let response = proxy.send_request(&destination, request).await.anyerr()?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[http::header::LOCATION], "/landed");
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// The default port stays out of the rewritten target and `Host`.
+#[test]
+fn test_absolute_authority_omits_default_port() -> Result {
+    for (port, target, host) in [
+        (80, "http://example.com/path", "example.com"),
+        (8080, "http://example.com:8080/path", "example.com:8080"),
+    ] {
+        let (parts, ()) = http::Request::get("/path").body(()).anyerr()?.into_parts();
+        let mut req = HttpRequest::from_parts(parts);
+        req.set_absolute_http_authority(Authority::new("example.com".to_owned(), port))?;
+        assert_eq!(req.uri.to_string(), target);
+        assert_eq!(req.headers[http::header::HOST], host);
+    }
+    Ok(())
+}
+
 const GET_REQUEST: &str = "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
 const HEAD_REQUEST: &str = "HEAD http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
 const CONNECT_REQUEST: &str = "CONNECT site.example:80 HTTP/1.1\r\nHost: site.example:80\r\n\r\n";
@@ -1828,6 +2011,27 @@ mod origin_server {
                 };
                 let _ = http1::Builder::new()
                     .serve_connection(io, service_fn(handler))
+                    .await;
+            });
+        }
+    }
+
+    /// Redirects every request to `/landed`.
+    pub(super) async fn run_redirect(listener: TcpListener) {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::task::spawn(async move {
+                let handler = |_req: Request<hyper::body::Incoming>| async {
+                    let mut res = Response::new(Empty::<Bytes>::new());
+                    *res.status_mut() = http::StatusCode::FOUND;
+                    res.headers_mut()
+                        .insert(http::header::LOCATION, HeaderValue::from_static("/landed"));
+                    Ok::<_, Infallible>(res)
+                };
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service_fn(handler))
                     .await;
             });
         }

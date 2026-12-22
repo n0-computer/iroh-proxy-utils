@@ -119,7 +119,11 @@ impl UpstreamProxy {
             conn_id: Default::default(),
             shutdown: CancellationToken::new(),
             tasks: TaskTracker::new(),
-            http_client: reqwest::Client::new(),
+            // Redirects are the client's to follow, so they are passed on.
+            http_client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .anyerr()?,
             metrics: Default::default(),
         })
     }
