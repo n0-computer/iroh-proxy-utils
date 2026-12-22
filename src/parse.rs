@@ -13,7 +13,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use crate::traits::Prebufferable;
 
 const X_FORWARDED_FOR: &str = "x-forwarded-for";
-const X_FORWARDED_HOST: &str = "x-forwarded-host";
+pub(crate) const X_FORWARDED_HOST: &str = "x-forwarded-host";
 
 /// Maximum number of headers in a request or response head.
 const MAX_HEADERS: usize = 100;
@@ -358,11 +358,21 @@ impl HttpRequest {
 
     /// Sets the request target URI and updates the `Host` header.
     ///
-    /// The original `Host` value is preserved in `X-Forwarded-Host`.
+    /// `X-Forwarded-Host` is replaced by the original `Host`, or else the
+    /// original URI authority as in HTTP/2, and removed if there is neither.
     pub fn set_target(&mut self, target: Uri) -> Result<&mut Self, InvalidHeaderValue> {
-        if let Some(original_host) = self.headers.remove(header::HOST) {
-            self.headers.insert(X_FORWARDED_HOST, original_host);
-        }
+        let original_host = match self.headers.remove(header::HOST) {
+            Some(host) => Some(host),
+            None => self
+                .uri
+                .authority()
+                .map(|authority| HeaderValue::from_str(authority.as_str()))
+                .transpose()?,
+        };
+        match original_host {
+            Some(host) => self.headers.insert(X_FORWARDED_HOST, host),
+            None => self.headers.remove(X_FORWARDED_HOST),
+        };
         if let Some(authority) = target.authority() {
             self.headers
                 .insert(header::HOST, HeaderValue::from_str(authority.as_str())?);
