@@ -66,6 +66,12 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 /// Time allowed to open a connection to an origin, DNS and TLS included.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Time an idle pooled connection to an origin stays open.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Most idle pooled connections kept per origin.
+const POOL_MAX_IDLE_PER_HOST: usize = 8;
+
 /// Time allowed for a request head.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -595,6 +601,8 @@ where
 {
     Client::builder(TokioExecutor::new())
         .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
         .build(connector)
 }
 
