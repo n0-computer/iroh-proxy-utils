@@ -25,7 +25,7 @@ use super::{RequestBody, TimedConnector, pooled_client, tcp_connector};
 ///
 /// # fn main() -> n0_error::Result<()> {
 /// let tls = OriginTls::platform()?.danger_accept_invalid_loopback_certs();
-/// let proxy = UpstreamProxy::new(AcceptAll)?.with_origin_tls(tls);
+/// let proxy = UpstreamProxy::new(AcceptAll).with_origin_tls(tls);
 /// # Ok(())
 /// # }
 /// ```

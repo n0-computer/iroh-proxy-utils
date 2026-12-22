@@ -228,7 +228,7 @@ async fn cmd_upstream() -> Result<()> {
     let endpoint_id = endpoint.id();
     // A demo only: `AcceptAll` lets every remote reach this host's network.
     let router = Router::builder(endpoint)
-        .accept(ALPN, UpstreamProxy::new(AcceptAll)?)
+        .accept(ALPN, UpstreamProxy::new(AcceptAll))
         .spawn();
     println!("demo upstream endpoint, open to any host: {endpoint_id}");
     tokio::signal::ctrl_c().await?;
@@ -325,7 +325,7 @@ async fn spawn_bench_server(
     let upstream_endpoint = Endpoint::bind(presets::N0).await?;
     let upstream_id = upstream_endpoint.id();
     let router = Router::builder(upstream_endpoint)
-        .accept(ALPN, UpstreamProxy::new(AcceptAll)?)
+        .accept(ALPN, UpstreamProxy::new(AcceptAll))
         .spawn();
     router.endpoint().online().await;
     println!("upstream endpoint: {upstream_id}");

@@ -77,7 +77,7 @@ async fn spawn_upstream_proxy_with_auth(
     auth: impl OriginResolver + 'static,
 ) -> Result<(Router, EndpointId, Arc<UpstreamMetrics>)> {
     let endpoint = bind_endpoint().await?;
-    let upstream_proxy = UpstreamProxy::new(auth)?;
+    let upstream_proxy = UpstreamProxy::new(auth);
     let metrics = upstream_proxy.metrics();
     let router = Router::builder(endpoint)
         .accept(ALPN, upstream_proxy)
@@ -708,7 +708,7 @@ async fn test_http_reverse_checks_the_h2_authority() -> Result {
     let _origin_task =
         AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_headers(listener)));
     let upstream =
-        UpstreamProxy::new(AcceptAll)?.with_forwarded_headers(ForwardedHeaders::PassThrough);
+        UpstreamProxy::new(AcceptAll).with_forwarded_headers(ForwardedHeaders::PassThrough);
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -1385,7 +1385,7 @@ async fn test_upstream_refuses_schemes_other_than_http() -> Result {
 async fn test_request_body_timeout_cuts_stalled_uploads_only() -> Result {
     let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
     let proxy =
-        UpstreamProxy::new(AcceptAll)?.with_request_body_timeout(Some(Duration::from_millis(300)));
+        UpstreamProxy::new(AcceptAll).with_request_body_timeout(Some(Duration::from_millis(300)));
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, proxy)
         .spawn();
@@ -1857,7 +1857,7 @@ async fn test_proxy_status_on_silent_origin() -> Result {
     let (origin_addr, _origin_task) =
         spawn_canned_origin(|_, _| String::new(), Duration::from_secs(10)).await?;
     let proxy =
-        UpstreamProxy::new(AcceptAll)?.with_response_head_timeout(Some(Duration::from_millis(100)));
+        UpstreamProxy::new(AcceptAll).with_response_head_timeout(Some(Duration::from_millis(100)));
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, proxy)
         .spawn();
@@ -1932,7 +1932,7 @@ async fn test_no_proxy_status_on_origin_response() -> Result {
 async fn test_upstream_adds_proxy_status_if_on() -> Result {
     let denied = "iroh-proxy-upstream; error=http_request_denied";
     for (is_enabled, expected) in [(true, Some(denied)), (false, None)] {
-        let proxy = UpstreamProxy::new(DenyAll)?.with_proxy_status(is_enabled);
+        let proxy = UpstreamProxy::new(DenyAll).with_proxy_status(is_enabled);
         let router = Router::builder(bind_endpoint().await?)
             .accept(ALPN, proxy)
             .spawn();
@@ -1955,7 +1955,7 @@ async fn test_upstream_keeps_the_origin_proxy_status_if_off() -> Result {
     );
     let (origin_addr, _origin_task) =
         spawn_canned_origin(|_, _| response.to_owned(), Duration::from_secs(10)).await?;
-    let proxy = UpstreamProxy::new(AcceptAll)?.with_proxy_status(false);
+    let proxy = UpstreamProxy::new(AcceptAll).with_proxy_status(false);
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, proxy)
         .spawn();
@@ -2019,7 +2019,7 @@ async fn test_upstream_raises_concurrent_streams() -> Result {
     let transport = QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(VarInt::from_u32(1))
         .build();
-    let upstream = UpstreamProxy::new(AcceptAll)?.with_max_concurrent_streams(2);
+    let upstream = UpstreamProxy::new(AcceptAll).with_max_concurrent_streams(2);
     let router = Router::builder(bind_endpoint_with_transport(transport).await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -2044,7 +2044,7 @@ async fn test_upstream_raises_concurrent_streams() -> Result {
 #[tokio::test]
 #[traced_test]
 async fn test_upstream_caps_total_streams() -> Result {
-    let upstream = UpstreamProxy::new(AcceptAll)?.with_max_total_streams(1);
+    let upstream = UpstreamProxy::new(AcceptAll).with_max_total_streams(1);
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -2103,7 +2103,7 @@ async fn connect_raw_tunnel(
 #[tokio::test]
 #[traced_test]
 async fn test_upstream_drops_responses_the_downstream_stops() -> Result {
-    let upstream = UpstreamProxy::new(AcceptAll)?.with_max_total_streams(1);
+    let upstream = UpstreamProxy::new(AcceptAll).with_max_total_streams(1);
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -2156,7 +2156,7 @@ async fn test_upstream_drops_responses_the_downstream_stops() -> Result {
 #[tokio::test]
 #[traced_test]
 async fn test_upstream_drops_requests_the_downstream_stops_before_the_head() -> Result {
-    let upstream = UpstreamProxy::new(AcceptAll)?
+    let upstream = UpstreamProxy::new(AcceptAll)
         .with_max_total_streams(1)
         .with_response_head_timeout(None);
     let router = Router::builder(bind_endpoint().await?)
@@ -2205,7 +2205,7 @@ async fn test_upstream_drops_requests_the_downstream_stops_before_the_head() -> 
 #[tokio::test]
 #[traced_test]
 async fn test_upstream_ends_tunnels_the_downstream_stops() -> Result {
-    let upstream = UpstreamProxy::new(AcceptAll)?.with_max_total_streams(1);
+    let upstream = UpstreamProxy::new(AcceptAll).with_max_total_streams(1);
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -2252,7 +2252,7 @@ async fn test_upstream_ends_tunnels_the_downstream_stops() -> Result {
 #[traced_test]
 async fn test_upstream_shutdown_drops_stuck_streams() -> Result {
     let held = Arc::new(());
-    let upstream = UpstreamProxy::new(Stall(Arc::downgrade(&held)))?;
+    let upstream = UpstreamProxy::new(Stall(Arc::downgrade(&held)));
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -2360,7 +2360,7 @@ async fn test_upstream_enforces_lowered_concurrent_streams() -> Result {
         let transport = QuicTransportConfig::builder()
             .max_concurrent_bidi_streams(VarInt::from_u32(3))
             .build();
-        let upstream = UpstreamProxy::new(AcceptAll)?.with_max_concurrent_streams(limit);
+        let upstream = UpstreamProxy::new(AcceptAll).with_max_concurrent_streams(limit);
         let router = Router::builder(bind_endpoint_with_transport(transport).await?)
             .accept(ALPN, upstream)
             .spawn();
@@ -2391,7 +2391,7 @@ async fn test_upstream_enforces_lowered_concurrent_streams() -> Result {
 #[traced_test]
 async fn test_upstream_closes_idle_tunnels() -> Result {
     let upstream =
-        UpstreamProxy::new(AcceptAll)?.with_tunnel_idle_timeout(Some(Duration::from_millis(100)));
+        UpstreamProxy::new(AcceptAll).with_tunnel_idle_timeout(Some(Duration::from_millis(100)));
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -3839,7 +3839,7 @@ async fn test_downstream_filters_hop_by_hop_headers() -> Result {
 #[traced_test]
 async fn test_handlers_set_headers_a_client_names_in_connection() -> Result {
     let upstream =
-        UpstreamProxy::new(EchoHeaders)?.with_forwarded_headers(ForwardedHeaders::PassThrough);
+        UpstreamProxy::new(EchoHeaders).with_forwarded_headers(ForwardedHeaders::PassThrough);
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -4003,7 +4003,7 @@ async fn test_response_body_timeout_cuts_silent_origins() -> Result {
             Duration::from_secs(10),
         )
         .await?;
-        let proxy = UpstreamProxy::new(AcceptAll)?.with_response_body_timeout(timeout);
+        let proxy = UpstreamProxy::new(AcceptAll).with_response_body_timeout(timeout);
         let router = Router::builder(bind_endpoint().await?)
             .accept(ALPN, proxy)
             .spawn();
@@ -4524,7 +4524,7 @@ async fn headers_at_origin(
     let origin = origin(Origin::new(Authority::from_authority_str(
         &origin_addr.to_string(),
     )?));
-    let upstream = UpstreamProxy::new(Remap(origin))?.with_forwarded_headers(policy(downstream_id));
+    let upstream = UpstreamProxy::new(Remap(origin)).with_forwarded_headers(policy(downstream_id));
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -4842,7 +4842,7 @@ mod tls {
             .anyerr()?
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let proxy = UpstreamProxy::new(Remap(Origin::new(origin).with_tls()))?
+        let proxy = UpstreamProxy::new(Remap(Origin::new(origin).with_tls()))
             .with_origin_tls(OriginTls::from(Arc::new(config)));
         let (status, body) = get_through_upstream(proxy).await?;
         assert_eq!(status, StatusCode::OK);
@@ -4861,7 +4861,7 @@ mod tls {
             .anyerr()?
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let proxy = UpstreamProxy::new(RemapByScheme(origin))?
+        let proxy = UpstreamProxy::new(RemapByScheme(origin))
             .with_origin_tls(OriginTls::from(Arc::new(config)));
         let router = Router::builder(bind_endpoint().await?)
             .accept(ALPN, proxy)
@@ -4899,7 +4899,7 @@ mod tls {
     #[traced_test]
     async fn test_tls_origin_needs_origin_tls() -> Result {
         let (origin, _, _origin_task) = spawn_tls_origin().await?;
-        let proxy = UpstreamProxy::new(Remap(Origin::new(origin).with_tls()))?;
+        let proxy = UpstreamProxy::new(Remap(Origin::new(origin).with_tls()));
         let (status, _) = get_through_upstream(proxy).await?;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         Ok(())
@@ -4909,7 +4909,7 @@ mod tls {
     #[traced_test]
     async fn test_plain_origin_stays_plain_with_origin_tls() -> Result {
         let (origin_addr, _origin_task) = spawn_origin_server("plain").await?;
-        let proxy = UpstreamProxy::new(Remap(Origin::from(origin_addr)))?
+        let proxy = UpstreamProxy::new(Remap(Origin::from(origin_addr)))
             .with_origin_tls(OriginTls::platform()?);
         let (status, body) = get_through_upstream(proxy).await?;
         assert_eq!(status, StatusCode::OK);
@@ -4930,7 +4930,7 @@ mod tls {
             ),
         ] {
             let origin = Origin::new(origin.clone()).with_tls();
-            let proxy = UpstreamProxy::new(Remap(origin))?.with_origin_tls(tls);
+            let proxy = UpstreamProxy::new(Remap(origin)).with_origin_tls(tls);
             let (status, _) = get_through_upstream(proxy).await?;
             assert_eq!(status, expected);
         }
@@ -4956,7 +4956,7 @@ mod tls {
             ),
             (Origin::new(tls_origin), None, "proxy_configuration_error"),
         ] {
-            let proxy = UpstreamProxy::new(Remap(origin.with_tls()))?;
+            let proxy = UpstreamProxy::new(Remap(origin.with_tls()));
             let proxy = match tls {
                 Some(tls) => proxy.with_origin_tls(tls),
                 None => proxy,

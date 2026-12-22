@@ -139,7 +139,7 @@ const DEFAULT_MAX_TOTAL_STREAMS: usize = 512;
 /// Implements [`ProtocolHandler`] for use with iroh's [`Router`](iroh::protocol::Router):
 ///
 /// ```ignore
-/// let proxy = UpstreamProxy::new(AcceptAll)?;
+/// let proxy = UpstreamProxy::new(AcceptAll);
 /// let router = Router::builder(endpoint)
 ///     .accept(ALPN, proxy)
 ///     .spawn();
@@ -199,9 +199,9 @@ impl ProtocolHandler for UpstreamProxy {
 
 impl UpstreamProxy {
     /// Creates a new upstream proxy with the provided resolver.
-    pub fn new(auth: impl OriginResolver + 'static) -> Result<Self> {
-        Ok(Self {
-            auth: DynOriginResolver::new_arc(auth),
+    pub fn new(resolver: impl OriginResolver + 'static) -> Self {
+        Self {
+            auth: DynOriginResolver::new_arc(resolver),
             conn_id: Default::default(),
             shutdown: CancellationToken::new(),
             abort: CancellationToken::new(),
@@ -220,7 +220,7 @@ impl UpstreamProxy {
             is_proxy_status_enabled: true,
             max_concurrent_streams: None,
             streams: Arc::new(Semaphore::new(DEFAULT_MAX_TOTAL_STREAMS)),
-        })
+        }
     }
 
     /// Sets how long an origin may take for the response head after the request, 60 s by default.
