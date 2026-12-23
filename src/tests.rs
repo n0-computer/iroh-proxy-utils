@@ -4222,10 +4222,18 @@ async fn test_cancelled_request_body_never_completes() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let listener = TcpListener::bind("localhost:0").await?;
     let origin_addr = listener.local_addr()?;
+    let (hello_tx, hello_rx) = oneshot::channel();
     let (received_tx, received_rx) = oneshot::channel();
     let _origin_task = AbortOnDropHandle::new(tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut received = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !received.windows(5).any(|window| window == b"hello") {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "{}", String::from_utf8_lossy(&received));
+            received.extend_from_slice(&buf[..n]);
+        }
+        hello_tx.send(()).ok();
         stream
             .read_to_end(&mut received)
             .timeout(Duration::from_secs(1))
@@ -4239,11 +4247,12 @@ async fn test_cancelled_request_body_never_completes() -> Result {
     tx.send(bytes::Bytes::from_static(b"hello"))
         .await
         .anyerr()?;
-    let sent = proxy
-        .send_request(&destination, channel_upload(rx)?)
-        .timeout(Duration::from_millis(300))
-        .await;
-    assert!(sent.is_err());
+    let sent = proxy.send_request(&destination, channel_upload(rx)?);
+    let is_cancelled = tokio::select! {
+        _ = sent => false,
+        _ = hello_rx => true,
+    };
+    assert!(is_cancelled);
     let received = received_rx
         .timeout(Duration::from_secs(5))
         .await
