@@ -597,14 +597,13 @@ impl UpstreamProxy {
             }
             HttpProxyRequestKind::Absolute { method, target } => {
                 let refusal = match (scheme == Scheme::HTTPS, origin.scheme() == Scheme::HTTPS) {
-                    (true, false) => Some("Origin Without TLS"),
-                    (_, true) if !http_client.has_tls() => Some("Origin TLS Not Enabled"),
+                    (true, false) => Some("Origin without TLS"),
+                    (_, true) if !http_client.has_tls() => Some("Origin TLS not enabled"),
                     _ => None,
                 };
                 if let Some(reason) = refusal {
-                    let response = HttpResponse::with_reason(StatusCode::BAD_GATEWAY, reason);
                     let error = ProxyErrorType::ProxyConfigurationError;
-                    respond_and_finish(downstream_send, response, error, is_proxy_status_enabled)
+                    error_response_and_finish(downstream_send, error, is_proxy_status_enabled)
                         .await?;
                     return Err(anyerr!(
                         "{reason} for {}://{}",
@@ -907,10 +906,8 @@ async fn forward_response(
         }
         Ok(false) => {}
         Err(_) => {
-            let response =
-                HttpResponse::with_reason(StatusCode::BAD_GATEWAY, "Bad Transfer-Encoding");
             let error = ProxyErrorType::HttpProtocolError;
-            respond_and_finish(send, response, error, is_proxy_status_enabled).await?;
+            error_response_and_finish(send, error, is_proxy_status_enabled).await?;
             return Err(anyerr!("Origin sent a transfer coding other than chunked"));
         }
     }
@@ -924,9 +921,8 @@ async fn forward_response(
                 .eq_ignore_ascii_case(protocol.as_bytes())
         }) && switched.next().is_none();
         if !is_requested {
-            let response = HttpResponse::with_reason(StatusCode::BAD_GATEWAY, "Bad Upgrade");
             let error = ProxyErrorType::HttpProtocolError;
-            respond_and_finish(send, response, error, is_proxy_status_enabled).await?;
+            error_response_and_finish(send, error, is_proxy_status_enabled).await?;
             return Err(anyerr!(
                 "Origin switched to another protocol than requested"
             ));

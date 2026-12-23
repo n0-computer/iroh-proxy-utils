@@ -1522,6 +1522,7 @@ async fn test_upstream_refuses_https_targets() -> Result {
     ] {
         let (response, _) = send_raw_to_upstream(upstream_id, head).await?;
         assert_eq!(response.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(response.reason(), "Bad Gateway");
         router.shutdown().await.anyerr()?;
     }
     Ok(())
@@ -1558,6 +1559,7 @@ async fn test_upstream_checks_origin_transfer_codings() -> Result {
         let head = format!("GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n");
         let (response, body) = send_raw_to_upstream(upstream_id, &head).await?;
         assert_eq!(response.status, expected, "{framing}");
+        assert_eq!(response.reason(), expected.canonical_reason().unwrap());
         if expected == StatusCode::OK {
             assert!(!response.headers.contains_key(http::header::CONTENT_LENGTH));
             assert_eq!(body, b"hello");
