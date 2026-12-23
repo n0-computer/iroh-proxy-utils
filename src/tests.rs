@@ -2362,6 +2362,36 @@ async fn test_upstream_shutdown_drops_stuck_streams() -> Result {
 
 #[tokio::test]
 #[traced_test]
+async fn test_upstream_drops_resolvers_of_closed_connections() -> Result {
+    let held = Arc::new(());
+    let upstream = UpstreamProxy::new(Stall(Arc::downgrade(&held)));
+    let router = spawn_router(upstream).await?;
+    let endpoint = bind_endpoint().await?;
+    let connection = endpoint
+        .connect(router.endpoint().id(), ALPN)
+        .await
+        .anyerr()?;
+    let (mut send, _recv) = connection.open_bi().await.anyerr()?;
+    send.write_all(b"GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n")
+        .await
+        .anyerr()?;
+    let held_by = |count| {
+        let held = &held;
+        async move {
+            while Arc::strong_count(held) != count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    held_by(2).timeout(Duration::from_secs(5)).await.anyerr()?;
+    connection.close(0u32.into(), b"done");
+    held_by(1).timeout(Duration::from_secs(5)).await.anyerr()?;
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_upstream_shutdown_resets_cut_off_streams() -> Result {
     let (router, upstream_id) = spawn_upstream_proxy().await?;
     let (early_addr, _early_task) = spawn_canned_origin(
@@ -5585,12 +5615,8 @@ mod metrics {
             .anyerr()?;
         send.finish().anyerr()?;
         drop(recv);
-        let accepted = async {
-            while metrics.accepted_requests() == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        accepted.timeout(Duration::from_secs(5)).await.anyerr()?;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(metrics.accepted_requests(), 0);
         wait_for_no_active(&metrics).await?;
         router.shutdown().await.anyerr()?;
 

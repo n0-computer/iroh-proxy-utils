@@ -483,7 +483,15 @@ impl UpstreamProxy {
         forwarded_headers
             .apply(remote_id, &mut req.headers)
             .anyerr()?;
-        let resolved = match auth.resolve(remote_id, &req).await {
+        // A slow resolver would hold the stream after the downstream stops
+        // reading. The proxy goes on with a finished resolution.
+        let stopped = downstream.send.stopped();
+        let resolved = tokio::select! {
+            biased;
+            resolved = auth.resolve(remote_id, &req) => resolved,
+            _ = stopped => bail_any!("downstream stopped reading before the resolution"),
+        };
+        let resolved = match resolved {
             Ok(resolved) => {
                 debug!("request resolved, continue");
                 resolved
