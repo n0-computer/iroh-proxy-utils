@@ -8,7 +8,7 @@ use std::{
 use clap::Parser;
 use iroh::{Endpoint, EndpointId, endpoint::presets, protocol::Router};
 use iroh_proxy_utils::{
-    ALPN, Authority, Deny, HttpRequest, IROH_DESTINATION_HEADER,
+    ALPN, Authority, Deny, HttpRequest,
     downstream::{
         ClientAddr, DownstreamProxy, EndpointAuthority, EndpointResolver, HttpProxyOpts, ProxyMode,
         StaticForwardProxy, StaticReverseProxy,
@@ -18,6 +18,9 @@ use iroh_proxy_utils::{
 use n0_error::{Result, StdResultExt};
 use tokio::net::TcpListener;
 use tracing::{Instrument, debug, error_span, info, info_span, warn};
+
+/// The header naming the upstream endpoint a forward proxy request goes to.
+const IROH_DESTINATION_HEADER: &str = "Iroh-Destination";
 
 #[derive(Parser, Clone)]
 struct BenchOpts {

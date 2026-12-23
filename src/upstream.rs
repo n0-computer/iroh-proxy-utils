@@ -46,11 +46,11 @@ use tower_service::Service;
 use tracing::{Instrument, debug, error_span, instrument, warn};
 
 use crate::{
-    Authority, HttpResponse,
+    Authority,
     parse::{
-        HttpProxyRequestKind, HttpRequest, answer_max_forwards, filter_hop_by_hop_headers,
-        filter_hop_by_hop_request_headers, is_chunked, list_items, lists_upgrade,
-        response_has_content, set_upgrade, strip_userinfo, upgrade_protocol,
+        HttpProxyRequestKind, HttpRequest, HttpResponse, answer_max_forwards,
+        filter_hop_by_hop_headers, filter_hop_by_hop_request_headers, is_chunked, list_items,
+        lists_upgrade, response_has_content, set_upgrade, strip_userinfo, upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
     util::{
@@ -67,7 +67,8 @@ mod tls;
 pub use forwarded::ForwardedHeaders;
 use metrics::{ByteCounters, RequestOutcome};
 pub use metrics::{OriginMetrics, OriginMetricsMap, UpstreamMetrics};
-pub use resolver::*;
+use resolver::DynOriginResolver;
+pub use resolver::{AcceptAll, DenyAll, Origin, OriginResolver, Resolution};
 #[cfg(feature = "origin-tls")]
 pub use tls::OriginTls;
 

@@ -5,13 +5,13 @@ use std::{
 
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 use bytes::Bytes;
-#[cfg(any(feature = "downstream", feature = "upstream"))]
-use http::Response;
 use http::{
-    HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version,
+    HeaderMap, HeaderName, HeaderValue, Method, Version,
     header::{self, AsHeaderName, InvalidHeaderValue},
     uri::{Scheme, Uri},
 };
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+use http::{Response, StatusCode};
 use n0_error::{Result, StackResultExt, StdResultExt, anyerr, ensure_any};
 use tokio::io;
 #[cfg(any(feature = "downstream", feature = "upstream"))]
@@ -545,14 +545,16 @@ impl HttpProxyRequest {
 ///
 /// Contains the status-line and header section of an HTTP response (RFC 9110 Section 6).
 /// The message body is handled separately via streaming.
-#[derive(derive_more::Debug)]
-pub struct HttpResponse {
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+#[derive(Debug)]
+pub(crate) struct HttpResponse {
     /// HTTP status code (e.g., 200, 404, 502).
-    pub status: StatusCode,
+    pub(crate) status: StatusCode,
     /// Reason phrase from the status line, if present.
-    pub reason: Option<String>,
+    #[cfg(feature = "upstream")]
+    pub(crate) reason: Option<String>,
     /// Header fields from the response.
-    pub headers: HeaderMap<http::HeaderValue>,
+    pub(crate) headers: HeaderMap,
 }
 
 #[cfg(feature = "upstream")]
@@ -586,11 +588,9 @@ impl HttpResponse {
         writer.write_all(self.status_line().as_bytes()).await?;
         write_header_section(writer, &self.headers).await
     }
-}
 
-impl HttpResponse {
     /// Returns the reason phrase, falling back to the canonical phrase for the status code.
-    pub fn reason(&self) -> &str {
+    pub(crate) fn reason(&self) -> &str {
         self.reason
             .as_deref()
             .or(self.status.canonical_reason())
@@ -598,17 +598,15 @@ impl HttpResponse {
     }
 
     /// Formats an HTTP/1.1 status line (e.g., `HTTP/1.1 200 OK\r\n`).
-    pub fn status_line(&self) -> String {
+    fn status_line(&self) -> String {
         format!("HTTP/1.1 {} {}\r\n", self.status.as_u16(), self.reason())
     }
+}
 
-    /// Parses a response from a buffer, returning `None` if incomplete.
-    pub fn parse(buf: &[u8]) -> Result<Option<Self>> {
-        Ok(Self::parse_with_len(buf)?.map(|(_len, res)| res))
-    }
-
+#[cfg(feature = "downstream")]
+impl HttpResponse {
     /// Parses a response and the length of its head from a buffer, returning `None` if incomplete.
-    pub fn parse_with_len(buf: &[u8]) -> Result<Option<(usize, Self)>> {
+    fn parse_with_len(buf: &[u8]) -> Result<Option<(usize, Self)>> {
         let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
         let mut res = httparse::Response::new(&mut headers);
         match check_parsed(res.parse(buf), "failed to parse HTTP response")? {
@@ -617,16 +615,13 @@ impl HttpResponse {
                 let code = res.code.context("missing response status code")?;
                 let status =
                     StatusCode::from_u16(code).std_context("invalid response status code")?;
-                let reason = res.reason.map(ToOwned::to_owned);
-                let headers = to_header_map(res.headers);
-                Ok(Some((
-                    header_len,
-                    HttpResponse {
-                        status,
-                        reason,
-                        headers,
-                    },
-                )))
+                let response = HttpResponse {
+                    status,
+                    #[cfg(feature = "upstream")]
+                    reason: res.reason.map(ToOwned::to_owned),
+                    headers: to_header_map(res.headers),
+                };
+                Ok(Some((header_len, response)))
             }
         }
     }
@@ -640,7 +635,6 @@ impl HttpResponse {
     ///
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
     /// or holds more than 100 headers.
-    #[cfg(feature = "downstream")]
     pub(crate) async fn peek(
         reader: &mut Prebuffered<impl AsyncRead + Unpin>,
     ) -> Result<(usize, Self)> {
@@ -656,7 +650,6 @@ impl HttpResponse {
     ///
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
     /// or holds more than 100 headers.
-    #[cfg(feature = "downstream")]
     pub(crate) async fn read(reader: &mut Prebuffered<impl AsyncRead + Unpin>) -> Result<Self> {
         let (len, response) = Self::peek(reader).await?;
         reader.discard(len);

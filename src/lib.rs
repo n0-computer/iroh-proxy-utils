@@ -62,16 +62,8 @@ mod util;
 
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub use error::Deny;
-pub use parse::{
-    Authority, HttpProxyRequest, HttpProxyRequestKind, HttpRequest, HttpRequestKind, HttpResponse,
-};
-pub use proxy_status::{DOWNSTREAM_PROXY_NAME, UPSTREAM_PROXY_NAME};
-
-/// HTTP header for routing requests to specific iroh endpoints.
-///
-/// When using dynamic routing, downstream proxies can read this header to
-/// determine which upstream endpoint should handle the request.
-pub const IROH_DESTINATION_HEADER: &str = "Iroh-Destination";
+pub use parse::{Authority, HttpProxyRequest, HttpProxyRequestKind, HttpRequest, HttpRequestKind};
+pub use proxy_status::{DOWNSTREAM_PROXY_NAME, PROXY_STATUS, UPSTREAM_PROXY_NAME};
 
 /// ALPN protocol identifier for iroh HTTP proxy connections.
 ///

@@ -30,19 +30,21 @@ use tokio_util::time::FutureExt;
 use tracing::debug;
 
 use crate::{
-    ALPN, Authority, Deny, HttpProxyRequest, HttpProxyRequestKind, HttpRequest, HttpResponse,
-    IROH_DESTINATION_HEADER,
+    ALPN, Authority, Deny, HttpProxyRequest, HttpProxyRequestKind, HttpRequest,
     downstream::{
         ClientAddr, DownstreamMetrics, DownstreamProxy, EndpointAuthority, EndpointResolver,
         HttpProxyOpts, ProxyMode,
         opts::{EndpointResolverChain, StaticForwardProxy, StaticReverseProxy},
     },
+    parse::HttpResponse,
     upstream::{
         AcceptAll, DenyAll, ForwardedHeaders, Origin, OriginMetricsMap, OriginResolver, Resolution,
         UpstreamMetrics, UpstreamProxy,
     },
     util::Prebuffered,
 };
+
+const IROH_DESTINATION_HEADER: &str = "Iroh-Destination";
 
 // -- Test helpers --
 
