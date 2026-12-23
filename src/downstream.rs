@@ -57,7 +57,7 @@ use crate::{
     proxy_status::{PROXY_STATUS, ProxyErrorType},
     util::{
         HEADER_SECTION_MAX_LENGTH, Prebuffered, StoppableRead, TrackedIo, finish_or_reset,
-        forward_bidi,
+        forward_bidi, reset_on_error,
     },
 };
 
@@ -305,9 +305,10 @@ impl DownstreamProxy {
                     TrackedIo::new(tcp_recv, inc_by_delta!(metrics, bytes_to_upstream));
                 let mut tcp_send =
                     TrackedIo::new(tcp_send, inc_by_delta!(metrics, bytes_from_upstream));
-                forward_bidi(&mut tcp_recv, &mut tcp_send, &mut conn.recv, &mut conn.send)
-                    .await
-                    .map_err(ProxyError::io)?;
+                let forwarded =
+                    forward_bidi(&mut tcp_recv, &mut tcp_send, &mut conn.recv, &mut conn.send)
+                        .await;
+                reset_on_error(&mut conn.send, forwarded).map_err(ProxyError::io)?;
                 outcome.complete();
                 Ok(())
             }
@@ -1127,7 +1128,7 @@ where
 async fn forward_hyper_upgrade(
     upgrade_fut: OnUpgrade,
     mut upstream_recv: impl AsyncRead + Send + Unpin,
-    mut upstream_send: impl AsyncWrite + Send + Unpin,
+    mut upstream_send: TrackedIo<SendStream, impl Fn(u64) + Send + Unpin, impl Send + Unpin>,
     upstream_stopped: impl Future + Send,
 ) -> Result<()> {
     let upgraded = upgrade_fut.await.std_context("HTTP/1 upgrade failed")?;
@@ -1136,13 +1137,14 @@ async fn forward_hyper_upgrade(
     let (client_read, mut client_write) = tokio::io::split(upgraded);
     // A quiet client would hold the tunnel after the upstream stops reading.
     let mut client_read = StoppableRead::new(client_read, upstream_stopped);
-    forward_bidi(
+    let forwarded = forward_bidi(
         &mut client_read,
         &mut client_write,
         &mut upstream_recv,
         &mut upstream_send,
     )
-    .await?;
+    .await;
+    reset_on_error(&mut upstream_send.into_inner(), forwarded)?;
     Ok(())
 }
 

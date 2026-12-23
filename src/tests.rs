@@ -2241,6 +2241,39 @@ async fn test_upstream_closes_idle_tunnels() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_resets_tunnels_the_origin_cuts_off() -> Result {
+    let router = spawn_router(UpstreamProxy::new(AcceptAll)).await?;
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4];
+        stream.read_exact(&mut buf).await.unwrap();
+        stream.set_zero_linger().unwrap();
+    }));
+    let endpoint = bind_endpoint().await?;
+    let connection = endpoint
+        .connect(router.endpoint().id(), ALPN)
+        .await
+        .anyerr()?;
+
+    let (mut send, mut recv) = connect_raw_tunnel(&connection, origin_addr).await?;
+    send.write_all(b"ping").await.anyerr()?;
+    let mut reply = Vec::new();
+    let read = recv
+        .read_to_end(&mut reply)
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()?;
+    assert!(read.is_err());
+
+    drop(connection);
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// Spawns a listener for `mode` whose clients have `timeout` for a request head.
 async fn spawn_downstream_proxy_with_header_read_timeout(
     mode: ProxyMode,

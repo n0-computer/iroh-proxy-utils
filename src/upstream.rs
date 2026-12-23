@@ -55,7 +55,7 @@ use crate::{
     proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
     util::{
         HEADER_SECTION_MAX_LENGTH, Prebuffered, StoppableRead, TrackedIo, finish_or_reset,
-        forward_bidi,
+        forward_bidi, reset_on_error,
     },
 };
 
@@ -567,7 +567,7 @@ impl UpstreamProxy {
                         let mut downstream_recv = TrackedIo::new(&mut downstream_recv, |d| {
                             req_metrics.bytes_to_origin.inc_by(d);
                         });
-                        let mut downstream_send = TrackedIo::new(downstream.send, |d| {
+                        let mut downstream_send = TrackedIo::new(&mut *downstream.send, |d| {
                             req_metrics.bytes_from_origin.inc_by(d);
                         });
 
@@ -579,7 +579,7 @@ impl UpstreamProxy {
                             &mut origin_send,
                         )
                         .await;
-                        let (to_origin, from_origin) = res?;
+                        let (to_origin, from_origin) = reset_on_error(downstream.send, res)?;
                         debug!(to_origin, from_origin, "finish");
                         outcome.complete();
                         Ok(())
@@ -919,14 +919,15 @@ async fn forward_response(
         let mut recv = TrackedIo::new(recv, |d| {
             req_metrics.bytes_to_origin.inc_by(d);
         });
-        let (to_origin, from_origin) = forward_bidi_until_idle(
+        let forwarded = forward_bidi_until_idle(
             idle_timeout,
             &mut recv,
             &mut tracked,
             &mut origin_recv,
             &mut origin_send,
         )
-        .await?;
+        .await;
+        let (to_origin, from_origin) = reset_on_error(send, forwarded)?;
         debug!(to_origin, from_origin, "upgrade connection finished");
         return Ok(());
     }
