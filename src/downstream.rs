@@ -204,7 +204,8 @@ impl DownstreamProxy {
     pub async fn open_tunnel(&self, destination: &EndpointAuthority) -> Result<Tunnel, ProxyError> {
         let (conn, mut send, recv) = self.connect(destination.endpoint_id).await?;
         send.write_all(destination.authority.to_connect_request().as_bytes())
-            .await?;
+            .await
+            .map_err(|err| ProxyError::io(anyerr!(err)))?;
         let mut recv = Prebuffered::new(recv, HEADER_SECTION_MAX_LENGTH);
         let response = read_response(&mut recv).await?;
         debug!(status=%response.status, "response from upstream");
@@ -1036,12 +1037,6 @@ impl From<Deny> for ProxyError {
 impl From<io::Error> for ProxyError {
     fn from(value: io::Error) -> Self {
         Self::io(value)
-    }
-}
-
-impl From<iroh::endpoint::WriteError> for ProxyError {
-    fn from(value: iroh::endpoint::WriteError) -> Self {
-        Self::io(anyerr!(value))
     }
 }
 
