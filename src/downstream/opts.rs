@@ -9,13 +9,12 @@ use n0_error::Result;
 
 use crate::{
     Deny,
-    downstream::{EndpointAuthority, ProxyError, ResponseBody, SrcAddr, infallible_to_io},
+    downstream::{
+        EndpointAuthority, ProxyError, ResponseBody, SrcAddr, VIA_PSEUDONYM, infallible_to_io,
+    },
     parse::{HttpRequest, parse_port},
     proxy_status::{DOWNSTREAM_PROXY_NAME, PROXY_STATUS, ProxyErrorType},
 };
-
-/// The pseudonym of the downstream proxy in `Via`.
-const VIA_PSEUDONYM: &str = "iroh-proxy";
 
 /// Configuration for the upstream connection pool.
 ///

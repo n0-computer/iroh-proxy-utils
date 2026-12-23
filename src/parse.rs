@@ -3,6 +3,10 @@ use std::{
     str::FromStr,
 };
 
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+use bytes::Bytes;
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+use http::Response;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version,
     header::{self, AsHeaderName, InvalidHeaderValue},
@@ -832,6 +836,54 @@ pub(crate) fn is_chunked(headers: &HeaderMap) -> Result<bool, StatusCode> {
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn response_has_content(method: &Method, status: StatusCode) -> bool {
     method != Method::HEAD && !matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+}
+
+/// Decrements `Max-Forwards` of a TRACE or OPTIONS, and returns the answer at 0.
+///
+/// RFC 9110 Section 7.6.2 asks this of every intermediary. A TRACE gets its
+/// head back as `message/http`, without credentials.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn answer_max_forwards(
+    method: &Method,
+    target: &Uri,
+    version: Version,
+    headers: &mut HeaderMap,
+) -> Option<Response<Bytes>> {
+    if method != Method::TRACE && method != Method::OPTIONS {
+        return None;
+    }
+    let max_forwards: u64 = headers
+        .get(header::MAX_FORWARDS)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()?;
+    if let Some(max_forwards) = max_forwards.checked_sub(1) {
+        headers.insert(header::MAX_FORWARDS, HeaderValue::from(max_forwards));
+        return None;
+    }
+    let mut response = Response::new(Bytes::new());
+    if method == Method::TRACE {
+        let credentials = [
+            header::AUTHORIZATION,
+            header::COOKIE,
+            header::PROXY_AUTHORIZATION,
+        ];
+        let mut echo = format!("{method} {target} {version:?}\r\n").into_bytes();
+        for (name, value) in headers
+            .iter()
+            .filter(|(name, _)| !credentials.contains(name))
+        {
+            echo.extend([name.as_str().as_bytes(), b": ", value.as_bytes(), b"\r\n"].concat());
+        }
+        echo.extend_from_slice(b"\r\n");
+        let content_type = HeaderValue::from_static("message/http");
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, content_type);
+        *response.body_mut() = Bytes::from(echo);
+    }
+    Some(response)
 }
 
 /// Sets `Connection: upgrade` and `Upgrade: protocol` in `headers`.

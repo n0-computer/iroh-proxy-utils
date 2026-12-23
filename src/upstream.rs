@@ -12,7 +12,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header, uri::Scheme};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, Version, header, uri::Scheme};
 use http_body_util::{BodyExt, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
     Request, Response,
@@ -48,7 +48,7 @@ use tracing::{Instrument, debug, error_span, instrument, warn};
 use crate::{
     Authority, HttpResponse,
     parse::{
-        HttpProxyRequestKind, HttpRequest, filter_hop_by_hop_headers,
+        HttpProxyRequestKind, HttpRequest, answer_max_forwards, filter_hop_by_hop_headers,
         filter_hop_by_hop_request_headers, is_chunked, list_items, lists_upgrade,
         response_has_content, set_upgrade, strip_userinfo, upgrade_protocol,
     },
@@ -497,7 +497,7 @@ impl UpstreamProxy {
             resolved = auth.resolve(remote_id, &req) => resolved,
             _ = stopped => bail_any!("downstream stopped reading before the resolution"),
         };
-        let resolved = match resolved {
+        let mut resolved = match resolved {
             Ok(resolved) => {
                 debug!("request resolved, continue");
                 resolved
@@ -510,6 +510,14 @@ impl UpstreamProxy {
                 return downstream.refuse(status, error).await;
             }
         };
+
+        if let HttpProxyRequestKind::Absolute { method, target } = &req.kind
+            && matches!(resolved, Resolution::Forward(_))
+            && let Some(answer) =
+                answer_max_forwards(method, target, Version::HTTP_11, &mut req.headers)
+        {
+            resolved = Resolution::Respond(answer);
+        }
 
         // Any return before `complete` counts the request as failed.
         let mut outcome = RequestOutcome::accept(metrics);

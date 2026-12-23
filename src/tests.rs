@@ -578,8 +578,51 @@ async fn test_http_forward_absolute_form() -> Result {
         .await
         .anyerr()?;
     assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["via"], "HTTP/1.1 iroh-proxy");
     let text = res.text().await.anyerr()?;
     assert_eq!(text, "origin GET /test/path");
+
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_proxies_answer_trace_and_options_at_max_forwards_zero() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let _origin_task =
+        AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_headers(listener)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
+    let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
+    let client = proxied_client(proxy_addr)?;
+    let url = format!("http://{origin_addr}/");
+    let send = |method, max_forwards: &'static str| {
+        client
+            .request(method, &url)
+            .header("max-forwards", max_forwards)
+            .header("authorization", "secret")
+            .send()
+    };
+
+    let res = send(http::Method::OPTIONS, "0").await.anyerr()?;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(!res.headers().contains_key("via"));
+    assert_eq!(res.text().await.anyerr()?, "");
+    let res = send(http::Method::OPTIONS, "1").await.anyerr()?;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["via"], "HTTP/1.1 iroh-proxy");
+    assert_eq!(res.text().await.anyerr()?, "");
+    let res = send(http::Method::OPTIONS, "5").await.anyerr()?;
+    assert!(res.text().await.anyerr()?.contains("max-forwards: 3\n"));
+
+    let res = send(http::Method::TRACE, "0").await.anyerr()?;
+    assert_eq!(res.headers()["content-type"], "message/http");
+    let echo = res.text().await.anyerr()?;
+    assert!(echo.starts_with(&format!("TRACE {url} HTTP/1.1\r\n")));
+    assert!(echo.contains("max-forwards: 0\r\n"));
+    assert!(!echo.contains("secret"));
 
     upstream_router.shutdown().await.anyerr()?;
     Ok(())
@@ -628,6 +671,7 @@ async fn test_http_reverse_simple() -> Result {
         .await
         .anyerr()?;
     assert_eq!(res.status(), StatusCode::OK);
+    assert!(!res.headers().contains_key("via"));
     let text = res.text().await.anyerr()?;
     assert_eq!(text, "origin GET /reverse/path");
 

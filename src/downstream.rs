@@ -13,7 +13,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header, uri::Scheme};
-use http_body_util::{BodyExt, Empty, StreamBody, combinators::BoxBody};
+use http_body_util::{BodyExt, Empty, Full, StreamBody, combinators::BoxBody};
 use hyper::{
     Request, Response,
     body::{Body, Frame, Incoming},
@@ -50,9 +50,10 @@ pub use self::opts::{
 use crate::{
     ALPN, Authority, Deny, inc_by_delta,
     parse::{
-        HttpRequest, HttpResponse, X_FORWARDED_HOST, filter_hop_by_hop_headers,
-        filter_hop_by_hop_request_headers, is_chunked, is_supported_upgrade, list_items,
-        response_has_content, set_upgrade, strip_userinfo, upgrade_protocol,
+        HttpRequest, HttpRequestKind, HttpResponse, X_FORWARDED_HOST, answer_max_forwards,
+        filter_hop_by_hop_headers, filter_hop_by_hop_request_headers, is_chunked,
+        is_supported_upgrade, list_items, response_has_content, set_upgrade, strip_userinfo,
+        upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType},
     util::{
@@ -70,6 +71,9 @@ const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } el
 
 /// The GUID a WebSocket key is hashed with, per RFC 6455 Section 1.3.
 const WEBSOCKET_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// The pseudonym of the downstream proxy in `Via`.
+const VIA_PSEUDONYM: &str = "iroh-proxy";
 
 /// Time a client has to pick a protocol and send a request head, hyper's default.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -466,6 +470,11 @@ impl DownstreamProxy {
         let (mut request, body, upgrade, flags) = split_request(request).inspect_err(|_| {
             self.metrics.requests_denied.inc();
         })?;
+        // A forward proxy names itself in the responses it forwards (RFC 9110 Section 7.6.3).
+        let is_forward = matches!(
+            request.classify(),
+            Ok(HttpRequestKind::Tunnel | HttpRequestKind::Http1Absolute)
+        );
         let destination = opts
             .request_handler
             .handle_request(src_addr, &mut request)
@@ -475,12 +484,21 @@ impl DownstreamProxy {
             })?;
         // A client sends `Proxy-Authorization` for this proxy, so it stays here.
         request.headers.remove(header::PROXY_AUTHORIZATION);
+        let (method, uri) = (&request.method, &request.uri);
+        if let Some(answer) =
+            answer_max_forwards(method, uri, request.version, &mut request.headers)
+        {
+            return Ok(answer.map(|body| Full::new(body).map_err(infallible_to_io).boxed()));
+        }
 
         let mut response = self
             .forward_request(destination, request, body, upgrade, flags, lease)
             .await?;
         if !opts.is_proxy_status_enabled {
             response.headers_mut().remove(PROXY_STATUS);
+        }
+        if is_forward && let Ok(via) = HeaderValue::try_from(format!("HTTP/1.1 {VIA_PSEUDONYM}")) {
+            response.headers_mut().append(header::VIA, via);
         }
         Ok(response)
     }
