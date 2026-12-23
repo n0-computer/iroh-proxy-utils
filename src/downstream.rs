@@ -44,7 +44,7 @@ use tokio_util::{
 use tracing::{Instrument, debug, error_span, warn};
 
 pub use self::opts::{
-    EndpointResolver, EndpointResolverChain, ErrorResponder, HttpProxyOpts, PoolOpts, ProxyMode,
+    EndpointResolver, EndpointResolverChain, ErrorResponder, HttpProxyOpts, ProxyMode,
     StaticForwardProxy, StaticReverseProxy,
 };
 use crate::{
@@ -77,6 +77,12 @@ const VIA_PSEUDONYM: &str = "iroh-proxy";
 /// Time a client has to pick a protocol and send a request head, hyper's default.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Default time allowed to connect to an upstream proxy.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default time an idle connection to an upstream proxy stays open.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Proxy that accepts TCP connections and forwards them over iroh.
 ///
 /// The downstream proxy is the client-facing component that receives incoming
@@ -95,7 +101,9 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Multiple requests to the same endpoint share a single QUIC connection.
 #[derive(Clone, Debug)]
 pub struct DownstreamProxy {
+    endpoint: Endpoint,
     pool: ConnectionPool,
+    pool_options: connection_pool::Options,
     metrics: Arc<DownstreamMetrics>,
     is_host_forwarded: bool,
     header_read_timeout: Duration,
@@ -103,46 +111,43 @@ pub struct DownstreamProxy {
 }
 
 impl DownstreamProxy {
-    /// Creates a downstream proxy with the given endpoint and pool options.
-    pub fn new(endpoint: Endpoint, pool_opts: PoolOpts) -> Self {
+    /// Creates a downstream proxy connecting to upstream proxies from `endpoint`.
+    pub fn new(endpoint: Endpoint) -> Self {
         let metrics = Arc::new(DownstreamMetrics::default());
-        let opts: connection_pool::Options = pool_opts.into();
-
-        // Track connection open/close metrics.
-        let pool_opts = opts.with_on_connected({
-            let metrics = metrics.clone();
-            // This conn clone is *not* protected by a pool guard, so by awaiting its close method
-            // we don't keep the connection alive post-idle.
-            move |_endpoint, unguarded_conn| {
-                let metrics = metrics.clone();
-                async move {
-                    metrics.iroh_connections_opened.inc();
-                    let metrics = metrics.clone();
-                    tokio::spawn(async move {
-                        let reason = unguarded_conn.closed().await;
-                        match reason {
-                            ConnectionError::LocallyClosed => {
-                                metrics.iroh_connections_closed_idle.inc();
-                            }
-                            // It's always us that closes connections gracefully.
-                            _ => {
-                                metrics.iroh_connections_closed_error.inc();
-                            }
-                        }
-                    });
-                    Ok(())
-                }
-            }
-        });
-
-        let pool = ConnectionPool::new(endpoint, ALPN, pool_opts);
+        let pool_options = connection_pool::Options {
+            connect_timeout: CONNECT_TIMEOUT,
+            idle_timeout: IDLE_TIMEOUT,
+            ..Default::default()
+        };
+        let pool = build_pool(&endpoint, pool_options.clone(), &metrics);
         Self {
+            endpoint,
             pool,
+            pool_options,
             metrics,
             is_host_forwarded: true,
             header_read_timeout: HEADER_READ_TIMEOUT,
             connections: None,
         }
+    }
+
+    /// Sets how long connecting to an upstream proxy may take, 10 s by default.
+    ///
+    /// `None` waits as long as the endpoint does.
+    pub fn with_connect_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.pool_options.connect_timeout = timeout.unwrap_or(Duration::MAX);
+        self.pool = build_pool(&self.endpoint, self.pool_options.clone(), &self.metrics);
+        self
+    }
+
+    /// Sets how long a connection to an upstream proxy may stay idle, 5 s by default.
+    ///
+    /// The connection closes once no request has used it for this long.
+    /// `None` keeps idle connections open.
+    pub fn with_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.pool_options.idle_timeout = timeout.unwrap_or(Duration::MAX);
+        self.pool = build_pool(&self.endpoint, self.pool_options.clone(), &self.metrics);
+        self
     }
 
     #[cfg(all(test, feature = "upstream"))]
@@ -656,6 +661,41 @@ impl DownstreamProxy {
 
         Ok(response)
     }
+}
+
+/// Returns a pool of connections from `endpoint` to upstream proxies, counted in `metrics`.
+fn build_pool(
+    endpoint: &Endpoint,
+    options: connection_pool::Options,
+    metrics: &Arc<DownstreamMetrics>,
+) -> ConnectionPool {
+    // Track connection open/close metrics.
+    let options = options.with_on_connected({
+        let metrics = metrics.clone();
+        // This conn clone is *not* protected by a pool guard, so by awaiting its close method
+        // we don't keep the connection alive post-idle.
+        move |_endpoint, unguarded_conn| {
+            let metrics = metrics.clone();
+            async move {
+                metrics.iroh_connections_opened.inc();
+                let metrics = metrics.clone();
+                tokio::spawn(async move {
+                    let reason = unguarded_conn.closed().await;
+                    match reason {
+                        ConnectionError::LocallyClosed => {
+                            metrics.iroh_connections_closed_idle.inc();
+                        }
+                        // It's always us that closes connections gracefully.
+                        _ => {
+                            metrics.iroh_connections_closed_error.inc();
+                        }
+                    }
+                });
+                Ok(())
+            }
+        }
+    });
+    ConnectionPool::new(endpoint.clone(), ALPN, options)
 }
 
 /// Splits `request` into the parts sent upstream, with HTTP/2 extended CONNECT as an upgrade.

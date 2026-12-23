@@ -240,7 +240,7 @@ async fn cmd_upstream() -> Result<()> {
 
 async fn cmd_reverse_proxy(port: u16, upstream: EndpointId, origin: String) -> Result<()> {
     let endpoint = Endpoint::bind(presets::N0).await?;
-    let proxy = DownstreamProxy::new(endpoint, Default::default());
+    let proxy = DownstreamProxy::new(endpoint);
     let listener = TcpListener::bind(format!("127.0.0.1:{port}")).await?;
     let addr = listener.local_addr()?;
     let authority = Authority::from_authority_str(&origin)?;
@@ -281,7 +281,7 @@ impl EndpointResolver for HeaderResolver {
 
 async fn cmd_forward_proxy(port: u16) -> Result<()> {
     let endpoint = Endpoint::bind(presets::N0).await?;
-    let proxy = DownstreamProxy::new(endpoint, Default::default());
+    let proxy = DownstreamProxy::new(endpoint);
     let listener = TcpListener::bind(format!("127.0.0.1:{port}")).await?;
     let addr = listener.local_addr()?;
     let mode = ProxyMode::Http(HttpProxyOpts::new(HeaderResolver));
@@ -332,7 +332,7 @@ async fn spawn_bench_server(
 
     // 3. Forward proxy with ForwardProxyMode::Static
     let forward_endpoint = Endpoint::bind(presets::N0).await?;
-    let forward_proxy = DownstreamProxy::new(forward_endpoint.clone(), Default::default());
+    let forward_proxy = DownstreamProxy::new(forward_endpoint.clone());
     let forward_listener = TcpListener::bind(format!("127.0.0.1:{forward_port}")).await?;
     let forward_addr = forward_listener.local_addr()?;
     let forward_mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
@@ -347,7 +347,7 @@ async fn spawn_bench_server(
     println!("forward proxy listening on {forward_addr}");
 
     // 4. Reverse proxy with ReverseProxyMode::Static
-    let reverse_proxy = DownstreamProxy::new(forward_endpoint, Default::default());
+    let reverse_proxy = DownstreamProxy::new(forward_endpoint);
     let reverse_listener = TcpListener::bind(format!("127.0.0.1:{reverse_port}")).await?;
     let reverse_addr = reverse_listener.local_addr()?;
     let authority = Authority::from_authority_str(&origin_addr.to_string())?;

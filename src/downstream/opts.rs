@@ -1,10 +1,9 @@
-use std::{net::IpAddr, str::FromStr, sync::Arc, time::Duration};
+use std::{net::IpAddr, str::FromStr, sync::Arc};
 
 use dynosaur::dynosaur;
 use http::{HeaderValue, Method, StatusCode, Uri, header, uri::Authority};
 use http_body_util::BodyExt;
 use iroh::EndpointId;
-use iroh_util::connection_pool;
 use n0_error::Result;
 
 use crate::{
@@ -15,37 +14,6 @@ use crate::{
     parse::{HttpRequest, parse_port},
     proxy_status::{DOWNSTREAM_PROXY_NAME, PROXY_STATUS, ProxyErrorType},
 };
-
-/// Configuration for the upstream connection pool.
-///
-/// Controls timeouts for establishing new connections and keeping idle
-/// connections alive.
-#[derive(Debug, Clone)]
-pub struct PoolOpts {
-    /// Maximum time to wait when establishing a new connection.
-    pub connect_timeout: Duration,
-    /// How long to keep idle connections open before closing them.
-    pub idle_timeout: Duration,
-}
-
-impl Default for PoolOpts {
-    fn default() -> Self {
-        Self {
-            connect_timeout: Duration::from_secs(10),
-            idle_timeout: Duration::from_secs(5),
-        }
-    }
-}
-
-impl From<PoolOpts> for connection_pool::Options {
-    fn from(opts: PoolOpts) -> Self {
-        connection_pool::Options {
-            connect_timeout: opts.connect_timeout,
-            idle_timeout: opts.idle_timeout,
-            ..Default::default()
-        }
-    }
-}
 
 /// Operating mode for the downstream proxy.
 #[derive(derive_more::Debug, Clone)]
