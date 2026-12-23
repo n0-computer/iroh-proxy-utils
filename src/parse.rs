@@ -1,7 +1,10 @@
-use std::{net::SocketAddr, str::FromStr};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    str::FromStr,
+};
 
 use http::{
-    HeaderMap, HeaderValue, Method, StatusCode, Version,
+    HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version,
     header::{self, AsHeaderName, InvalidHeaderValue},
     uri::{Scheme, Uri},
 };
@@ -12,23 +15,42 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::traits::Prebufferable;
 
-const X_FORWARDED_FOR: &str = "x-forwarded-for";
-pub(crate) const X_FORWARDED_HOST: &str = "x-forwarded-host";
+pub(crate) const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+pub(crate) const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
 
 /// Maximum number of headers in a request or response head.
 const MAX_HEADERS: usize = 100;
+
+/// The upgrade protocols both proxies forward.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+const SUPPORTED_UPGRADE_PROTOCOLS: [&str; 1] = ["websocket"];
+
+/// Hop-by-hop headers that MUST NOT be forwarded by proxies per RFC 9110 Section 7.6.1.
+///
+/// `Keep-Alive` and `Proxy-Connection` are the legacy ones RFC 9110 names.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+const HOP_BY_HOP_HEADERS: [HeaderName; 9] = [
+    header::CONNECTION,
+    HeaderName::from_static("keep-alive"),
+    HeaderName::from_static("proxy-connection"),
+    header::PROXY_AUTHENTICATE,
+    header::PROXY_AUTHORIZATION,
+    header::TE,
+    header::TRAILER,
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+];
 
 /// Host and port extracted from HTTP request targets (RFC 9110 Section 7.2).
 ///
 /// Represents the authority component of a URI, containing the host (domain name
 /// or IP address) and port number. Used for routing proxy requests to origin servers.
+/// The host is a DNS name, an IPv4 literal or a bracketed IPv6 literal.
 #[derive(Debug, Clone, derive_more::Display, Ord, PartialOrd, Hash, Eq, PartialEq)]
 #[display("{host}:{port}")]
 pub struct Authority {
-    /// Hostname or IP literal, with brackets for IPv6.
-    pub host: String,
-    /// Port number.
-    pub port: u16,
+    host: String,
+    port: u16,
 }
 
 impl FromStr for Authority {
@@ -38,14 +60,56 @@ impl FromStr for Authority {
     }
 }
 
+impl From<SocketAddr> for Authority {
+    fn from(addr: SocketAddr) -> Self {
+        let host = match addr.ip() {
+            IpAddr::V4(ip) => ip.to_string(),
+            IpAddr::V6(ip) => format!("[{ip}]"),
+        };
+        Self {
+            host,
+            port: addr.port(),
+        }
+    }
+}
+
 impl Authority {
     /// Creates an authority from host and port components.
-    pub fn new(host: String, port: u16) -> Self {
-        let host = match host.contains(':') && !host.starts_with('[') {
-            true => format!("[{host}]"),
-            false => host,
+    ///
+    /// An IPv6 literal may come without brackets.
+    ///
+    /// # Errors
+    ///
+    /// If `host` is no DNS name, IPv4 literal or IPv6 literal.
+    pub fn new(host: String, port: u16) -> Result<Self> {
+        let bracketed = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'));
+        let host = match bracketed {
+            Some(ip) => {
+                let ip: Ipv6Addr = ip.parse().std_context("Invalid IPv6 literal")?;
+                format!("[{ip}]")
+            }
+            None if host.contains(':') => {
+                let ip: Ipv6Addr = host.parse().std_context("Invalid host")?;
+                format!("[{ip}]")
+            }
+            None => {
+                ensure_any!(is_dns_name(&host), "Invalid host");
+                host
+            }
         };
-        Self { host, port }
+        Ok(Self { host, port })
+    }
+
+    /// Returns the host, with brackets for an IPv6 literal.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Returns the port.
+    pub fn port(&self) -> u16 {
+        self.port
     }
 
     /// Parses an authority-form request target (RFC 9112 Section 3.2.3).
@@ -54,17 +118,13 @@ impl Authority {
     ///
     /// # Errors
     ///
-    /// Returns an error if the URI contains a scheme, path, or lacks a port.
+    /// Returns an error if the URI contains a scheme, path, or lacks a valid port.
     pub fn from_authority_uri(uri: &Uri) -> Result<Self> {
         ensure_any!(uri.scheme().is_none(), "Expected URI without scheme");
         ensure_any!(uri.path_and_query().is_none(), "Expected URI without path");
         let authority = uri.authority().context("Expected URI with authority")?;
-        let host = authority.host();
-        let port = authority.port_u16().context("Expected URI with port")?;
-        Ok(Self {
-            host: host.to_string(),
-            port,
-        })
+        let port = parse_port(authority)?.context("Expected URI with port")?;
+        Self::new(authority.host().to_owned(), port)
     }
 
     /// Parses an absolute-form request target (RFC 9112 Section 3.2.2).
@@ -74,12 +134,11 @@ impl Authority {
     ///
     /// # Errors
     ///
-    /// Returns an error if the URI lacks an authority or has an unsupported scheme
-    /// without an explicit port.
+    /// Returns an error if the URI lacks an authority, has an invalid port, or
+    /// has an unsupported scheme without an explicit port.
     pub fn from_absolute_uri(uri: &Uri) -> Result<Self> {
         let authority = uri.authority().context("Expected URI with authority")?;
-        let host = authority.host();
-        let port = match authority.port_u16() {
+        let port = match parse_port(authority)? {
             Some(port) => port,
             None => match uri.scheme() {
                 Some(scheme) if *scheme == Scheme::HTTP => 80,
@@ -87,10 +146,7 @@ impl Authority {
                 _ => Err(anyerr!("Expected URI with port or http(s) scheme"))?,
             },
         };
-        Ok(Self {
-            host: host.to_string(),
-            port,
-        })
+        Self::new(authority.host().to_owned(), port)
     }
 
     /// Parses an authority-form string (`host:port`).
@@ -119,9 +175,7 @@ impl Authority {
 
     #[cfg(feature = "downstream")]
     pub(crate) fn to_connect_request(&self) -> String {
-        let host = &self.host;
-        let port = &self.port;
-        format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n")
+        format!("CONNECT {self} HTTP/1.1\r\nHost: {self}\r\n\r\n")
     }
 }
 
@@ -129,7 +183,7 @@ impl Authority {
 ///
 /// Contains the request-line and header section of an HTTP message (RFC 9110 Section 6).
 /// The message body is handled separately via streaming.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HttpRequest {
     /// HTTP version (e.g., HTTP/1.1, HTTP/2).
     pub version: Version,
@@ -196,11 +250,15 @@ impl HttpRequest {
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
     /// or holds more than 100 headers.
     pub async fn peek(reader: &mut impl Prebufferable) -> Result<(usize, Self)> {
-        while !reader.is_full() {
-            reader.buffer_more().await?;
+        // A pipelined request can already be buffered.
+        loop {
             if let Some(request) = Self::parse_with_len(reader.buffer())? {
                 return Ok(request);
             }
+            if reader.is_full() {
+                break;
+            }
+            reader.buffer_more().await?;
         }
         Err(io::Error::new(
             io::ErrorKind::OutOfMemory,
@@ -245,7 +303,7 @@ impl HttpRequest {
                     return Err(anyerr!("Missing absolute-form request target"));
                 }
                 HttpProxyRequestKind::Absolute {
-                    target: self.uri.clone(),
+                    target: self.uri,
                     method: self.method,
                 }
             }
@@ -286,7 +344,6 @@ impl HttpRequest {
                 ensure_any!(
                     uri.scheme().is_none()
                         && uri.path_and_query().is_none()
-                        && uri.authority().is_some()
                         && uri.authority().and_then(|a| a.port_u16()).is_some(),
                     "Invalid request-target form for CONNECT request"
                 );
@@ -309,26 +366,38 @@ impl HttpRequest {
         }
     }
 
-    /// Appends an `X-Forwarded-For` header with the client address.
+    /// Appends an `X-Forwarded-For` header with the client's IP address, without the port.
     ///
     /// Per the de facto standard, this identifies the originating client IP
     /// for requests forwarded through proxies.
-    pub fn set_forwarded_for(&mut self, src_addr: SocketAddr) -> &mut Self {
-        self.headers.append(
-            X_FORWARDED_FOR,
-            HeaderValue::from_str(&src_addr.to_string()).expect("valid header value"),
-        );
-        self
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidHeaderValue`] if the address text is not a valid header value.
+    pub fn set_forwarded_for(
+        &mut self,
+        src_addr: SocketAddr,
+    ) -> Result<&mut Self, InvalidHeaderValue> {
+        let value = HeaderValue::try_from(src_addr.ip().to_string())?;
+        self.headers.append(X_FORWARDED_FOR, value);
+        Ok(self)
     }
 
     /// Appends an `X-Forwarded-For` header with the client address if the source is a TCP address.
     ///
     /// Does nothing if `src_addr` is [`SrcAddr::Unix`].
-    pub fn set_forwarded_for_if_tcp(&mut self, src_addr: SrcAddr) -> &mut Self {
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::set_forwarded_for`] does.
+    pub fn set_forwarded_for_if_tcp(
+        &mut self,
+        src_addr: SrcAddr,
+    ) -> Result<&mut Self, InvalidHeaderValue> {
         match src_addr {
             SrcAddr::Tcp(addr) => self.set_forwarded_for(addr),
             #[cfg(unix)]
-            SrcAddr::Unix(_) => self,
+            SrcAddr::Unix(_) => Ok(self),
         }
     }
 
@@ -360,16 +429,18 @@ impl HttpRequest {
     /// Sets the request target URI and updates the `Host` header.
     ///
     /// Sets `X-Forwarded-Host` to the original `Host`, or to the original URI
-    /// authority if there is no `Host`, as in HTTP/2. Removes `X-Forwarded-Host`
-    /// if there is neither.
+    /// authority if there is no `Host`. For HTTP/2 the URI authority comes
+    /// first. Removes `X-Forwarded-Host` if there is neither.
     pub fn set_target(&mut self, target: Uri) -> Result<&mut Self, InvalidHeaderValue> {
-        let original_host = match self.headers.remove(header::HOST) {
-            Some(host) => Some(host),
-            None => self
-                .uri
-                .authority()
-                .map(|authority| HeaderValue::from_str(authority.as_str()))
-                .transpose()?,
+        let host = self.headers.remove(header::HOST);
+        let authority = self
+            .uri
+            .authority()
+            .map(|authority| HeaderValue::from_str(authority.as_str()))
+            .transpose()?;
+        let original_host = match self.version >= Version::HTTP_2 {
+            true => authority.or(host),
+            false => host.or(authority),
         };
         match original_host {
             Some(host) => self.headers.insert(X_FORWARDED_HOST, host),
@@ -480,7 +551,7 @@ impl HttpProxyRequestKind {
         match self {
             HttpProxyRequestKind::Tunnel { target } => Ok(target.clone()),
             HttpProxyRequestKind::Absolute { target, .. } => {
-                let target = Authority::from_absolute_uri(&target)?;
+                let target = Authority::from_absolute_uri(target)?;
                 Ok(target)
             }
         }
@@ -566,10 +637,8 @@ impl HttpResponse {
     }
 
     pub(crate) fn no_body(mut self) -> Self {
-        self.headers.insert(
-            http::header::CONTENT_LENGTH,
-            HeaderValue::from_str("0").unwrap(),
-        );
+        self.headers
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
         self
     }
 
@@ -679,11 +748,55 @@ pub enum SrcAddr {
     Unix(std::os::unix::net::SocketAddr),
 }
 
+/// Returns whether `host` is a DNS name or an IPv4 literal, with an optional final dot.
+fn is_dns_name(host: &str) -> bool {
+    let name = host.strip_suffix('.').unwrap_or(host);
+    let is_label = |label: &str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    let is_number = |label: &str| match label.strip_prefix("0x").or(label.strip_prefix("0X")) {
+        Some(hex) => hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => label.bytes().all(|b| b.is_ascii_digit()),
+    };
+    // Resolvers read a numeric last label as IPv4, as in `127.1` or `0x7f000001`.
+    let ends_in_number = name.rsplit('.').next().is_some_and(is_number);
+    name.len() <= 253
+        && name.split('.').all(is_label)
+        && (!ends_in_number || name.parse::<Ipv4Addr>().is_ok())
+}
+
+/// Returns `authority` without its userinfo.
+pub(crate) fn strip_userinfo(authority: &http::uri::Authority) -> &str {
+    let authority = authority.as_str();
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_userinfo, host_and_port)| host_and_port)
+}
+
+/// Parses the port of `authority`, or returns `None` if it is absent or empty.
+pub(crate) fn parse_port(authority: &http::uri::Authority) -> Result<Option<u16>> {
+    // `port_u16` also gives `None` for an invalid port, and that would pass as the default.
+    let rest = strip_userinfo(authority)
+        .strip_prefix(authority.host())
+        .context("Invalid authority")?;
+    let port = match rest {
+        "" | ":" => return Ok(None),
+        rest => rest.strip_prefix(':').context("Invalid authority")?,
+    };
+    ensure_any!(port.bytes().all(|b| b.is_ascii_digit()), "Invalid port");
+    let port = port.parse().std_context("Invalid port")?;
+    Ok(Some(port))
+}
+
 /// Returns the header map of parsed `headers`, without those that are not valid fields.
 fn to_header_map(headers: &[httparse::Header]) -> HeaderMap {
     HeaderMap::from_iter(headers.iter().flat_map(|h| {
         let value = HeaderValue::from_bytes(h.value).ok()?;
-        let name = http::HeaderName::from_bytes(h.name.as_bytes()).ok()?;
+        let name = HeaderName::from_bytes(h.name.as_bytes()).ok()?;
         Some((name, value))
     }))
 }
@@ -701,6 +814,133 @@ async fn write_header_section(
         writer.write_all(b"\r\n").await?;
     }
     writer.write_all(b"\r\n").await
+}
+
+/// Returns the items of the comma-separated lists in the `name` fields of `headers`.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn list_items(headers: &HeaderMap, name: HeaderName) -> impl Iterator<Item = &str> {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+}
+
+/// Returns whether both proxies forward upgrades to `protocol`.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn is_supported_upgrade(protocol: &str) -> bool {
+    SUPPORTED_UPGRADE_PROTOCOLS
+        .iter()
+        .any(|supported| supported.eq_ignore_ascii_case(protocol))
+}
+
+/// Returns the protocol a request with `headers` upgrades to, if both proxies forward it.
+///
+/// That takes `Connection: upgrade`, a single supported `Upgrade` and no body.
+/// Any other upgrade is an ordinary request.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn upgrade_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
+    let lists_upgrade = list_items(headers, header::CONNECTION)
+        .any(|option| option.eq_ignore_ascii_case("upgrade"));
+    // An upgrade's body goes out after the response, and an origin may answer only after it.
+    let has_body = headers.contains_key(header::TRANSFER_ENCODING)
+        || headers
+            .get_all(header::CONTENT_LENGTH)
+            .iter()
+            .any(|value| value.as_bytes() != b"0");
+    let mut protocols = headers.get_all(header::UPGRADE).iter();
+    let protocol = protocols.next().filter(|_| protocols.next().is_none())?;
+    let is_supported = protocol.to_str().is_ok_and(is_supported_upgrade);
+    (lists_upgrade && !has_body && is_supported).then(|| protocol.clone())
+}
+
+/// Returns whether `headers` mark a chunked body, the only transfer coding the proxies forward.
+///
+/// # Errors
+///
+/// Returns 501 Not Implemented for a coding before `chunked`, and 400 Bad
+/// Request for any other list than a single `chunked` (RFC 9112 Section 6).
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn is_chunked(headers: &HeaderMap) -> Result<bool, StatusCode> {
+    if !headers.contains_key(header::TRANSFER_ENCODING) {
+        return Ok(false);
+    }
+    let mut codings = Vec::new();
+    for value in headers.get_all(header::TRANSFER_ENCODING) {
+        let value = value.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+        codings.extend(
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty()),
+        );
+    }
+    let is_chunked = |coding: &&str| coding.eq_ignore_ascii_case("chunked");
+    match codings.as_slice() {
+        [coding] if is_chunked(coding) => Ok(true),
+        [rest @ .., last] if is_chunked(last) && !rest.iter().any(is_chunked) => {
+            Err(StatusCode::NOT_IMPLEMENTED)
+        }
+        _ => Err(StatusCode::BAD_REQUEST),
+    }
+}
+
+/// Returns whether a `status` response to `method` has content.
+///
+/// Responses to HEAD, 204 No Content and 304 Not Modified have none.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn response_has_content(method: &Method, status: StatusCode) -> bool {
+    method != Method::HEAD && !matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+}
+
+/// Sets `Connection: upgrade` and `Upgrade: protocol` in `headers`.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn set_upgrade(headers: &mut HeaderMap, protocol: HeaderValue) {
+    headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    headers.insert(header::UPGRADE, protocol);
+}
+
+/// Removes the hop-by-hop headers and those `Connection` lists, per RFC 9110 Section 7.6.1.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
+    let listed: Vec<HeaderName> = list_items(headers, header::CONNECTION)
+        .filter_map(|name| name.parse().ok())
+        .collect();
+    for name in HOP_BY_HOP_HEADERS.iter().chain(&listed) {
+        headers.remove(name);
+    }
+}
+
+/// Removes the hop-by-hop headers except `Proxy-Authorization`, and `Upgrade` unless `is_upgrade`.
+///
+/// A proxy calls this on a request it receives, before it sets its own headers.
+/// A chunked body keeps a single `chunked`, since between the proxies it marks
+/// a body ending at FIN.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn filter_hop_by_hop_request_headers(headers: &mut HeaderMap, is_upgrade: bool) {
+    // Transfer-Encoding overrides Content-Length, and the body ends at FIN upstream.
+    let is_chunked = headers.contains_key(header::TRANSFER_ENCODING);
+    if is_chunked {
+        headers.remove(header::CONTENT_LENGTH);
+    }
+    let protocol = headers.get(header::UPGRADE).cloned().filter(|_| is_upgrade);
+    let proxy_authorization = headers.remove(header::PROXY_AUTHORIZATION);
+    filter_hop_by_hop_headers(headers);
+    if let Some(proxy_authorization) = proxy_authorization {
+        headers.insert(header::PROXY_AUTHORIZATION, proxy_authorization);
+    }
+    // hyper drops the body of a GET without a framing header.
+    if is_chunked {
+        headers.insert(
+            header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+    }
+    if let Some(protocol) = protocol {
+        set_upgrade(headers, protocol);
+    }
 }
 
 /// Adds `context` to an `httparse` error, and maps too many headers to `OutOfMemory`.

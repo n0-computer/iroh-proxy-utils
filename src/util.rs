@@ -64,15 +64,15 @@ pub(crate) async fn forward_bidi(
     Ok((r1, r2))
 }
 
-/// Tracks bytes read and reports them via `inc`.
-pub(crate) struct TrackedRead<R, F, G = ()> {
-    inner: R,
+/// An I/O wrapper reporting the bytes read from or written to `inner` via `inc`.
+pub(crate) struct TrackedIo<T, F, G = ()> {
+    inner: T,
     inc: F,
     _guard: Option<G>,
 }
 
-impl<R: AsyncRead + Unpin, F: Fn(u64) + Unpin> TrackedRead<R, F> {
-    pub(crate) fn new(inner: R, inc: F) -> Self {
+impl<T: Unpin, F: Fn(u64) + Unpin> TrackedIo<T, F> {
+    pub(crate) fn new(inner: T, inc: F) -> Self {
         Self {
             inner,
             inc,
@@ -81,14 +81,20 @@ impl<R: AsyncRead + Unpin, F: Fn(u64) + Unpin> TrackedRead<R, F> {
     }
 }
 
-impl<R: AsyncRead + Unpin, F: Fn(u64) + Unpin, G: Unpin> TrackedRead<R, F, G> {
-    // pub(crate) fn into_parts(self) -> (R, F) {
-    //     (self.inner, self.inc)
-    // }
+impl<T: Unpin, F: Fn(u64) + Unpin, G: Unpin> TrackedIo<T, F, G> {
+    #[cfg(feature = "downstream")]
+    pub(crate) fn get_ref(&self) -> &T {
+        &self.inner
+    }
 
     #[cfg(feature = "downstream")]
-    pub(crate) fn with_guard<GG>(self, guard: GG) -> TrackedRead<R, F, GG> {
-        TrackedRead {
+    pub(crate) fn into_inner(self) -> T {
+        self.inner
+    }
+
+    #[cfg(feature = "downstream")]
+    pub(crate) fn with_guard<GG>(self, guard: GG) -> TrackedIo<T, F, GG> {
+        TrackedIo {
             inner: self.inner,
             inc: self.inc,
             _guard: Some(guard),
@@ -97,7 +103,7 @@ impl<R: AsyncRead + Unpin, F: Fn(u64) + Unpin, G: Unpin> TrackedRead<R, F, G> {
 }
 
 impl<R: AsyncRead + Unpin + Send, F: Fn(u64) + Unpin + Send, G: Unpin + Send> Prebufferable
-    for TrackedRead<Prebuffered<R>, F, G>
+    for TrackedIo<Prebuffered<R>, F, G>
 {
     fn is_full(&self) -> bool {
         self.inner.is_full()
@@ -112,17 +118,13 @@ impl<R: AsyncRead + Unpin + Send, F: Fn(u64) + Unpin + Send, G: Unpin + Send> Pr
     }
 
     async fn buffer_more(&mut self) -> tokio::io::Result<usize> {
-        match self.inner.buffer_more().await {
-            Ok(n) => {
-                (self.inc)(n as u64);
-                Ok(n)
-            }
-            Err(err) => Err(err),
-        }
+        let n = self.inner.buffer_more().await?;
+        (self.inc)(n as u64);
+        Ok(n)
     }
 }
 
-impl<R: AsyncRead + Unpin, F: Fn(u64) + Unpin, G: Unpin> AsyncRead for TrackedRead<R, F, G> {
+impl<R: AsyncRead + Unpin, F: Fn(u64) + Unpin, G: Unpin> AsyncRead for TrackedIo<R, F, G> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -142,39 +144,43 @@ impl<R: AsyncRead + Unpin, F: Fn(u64) + Unpin, G: Unpin> AsyncRead for TrackedRe
     }
 }
 
-/// Tracks bytes written and reports them via `inc`.
-pub(crate) struct TrackedWrite<W, F, G = ()> {
-    inner: W,
-    inc: F,
-    _guard: Option<G>,
+/// A reader ending early once `stop` resolves.
+#[cfg(feature = "upstream")]
+pub(crate) struct StoppableRead<R, F> {
+    inner: R,
+    stop: Option<Pin<Box<F>>>,
 }
 
-impl<W: AsyncWrite + Unpin, F: Fn(u64) + Unpin> TrackedWrite<W, F> {
-    pub(crate) fn new(inner: W, inc: F) -> Self {
+#[cfg(feature = "upstream")]
+impl<R: AsyncRead + Unpin, F: Future> StoppableRead<R, F> {
+    pub(crate) fn new(inner: R, stop: F) -> Self {
         Self {
             inner,
-            inc,
-            _guard: None,
-        }
-    }
-}
-impl<W: AsyncWrite + Unpin, F: Fn(u64) + Unpin, G: Unpin> TrackedWrite<W, F, G> {
-    #[cfg(feature = "downstream")]
-    pub(crate) fn into_inner(self) -> W {
-        self.inner
-    }
-
-    #[cfg(feature = "downstream")]
-    pub(crate) fn with_guard<GG>(self, guard: GG) -> TrackedWrite<W, F, GG> {
-        TrackedWrite {
-            inner: self.inner,
-            inc: self.inc,
-            _guard: Some(guard),
+            stop: Some(Box::pin(stop)),
         }
     }
 }
 
-impl<W: AsyncWrite + Unpin, F: Fn(u64) + Unpin, G: Unpin> AsyncWrite for TrackedWrite<W, F, G> {
+#[cfg(feature = "upstream")]
+impl<R: AsyncRead + Unpin, F: Future> AsyncRead for StoppableRead<R, F> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let Some(stop) = &mut this.stop else {
+            return Poll::Ready(Ok(()));
+        };
+        if stop.as_mut().poll(cx).is_ready() {
+            this.stop = None;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<W: AsyncWrite + Unpin, F: Fn(u64) + Unpin, G: Unpin> AsyncWrite for TrackedIo<W, F, G> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -182,10 +188,10 @@ impl<W: AsyncWrite + Unpin, F: Fn(u64) + Unpin, G: Unpin> AsyncWrite for Tracked
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let result = Pin::new(&mut this.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(n)) = result {
-            if n > 0 {
-                (this.inc)(n as u64);
-            }
+        if let Poll::Ready(Ok(n)) = result
+            && n > 0
+        {
+            (this.inc)(n as u64);
         }
         result
     }

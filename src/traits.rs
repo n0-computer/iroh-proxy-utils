@@ -9,7 +9,7 @@ pub trait Prebufferable: Send + Unpin {
     /// Returns the unconsumed buffered bytes.
     fn buffer(&self) -> &[u8];
 
-    /// Discards `n` bytes from the front of the buffer.
+    /// Discards up to `n` bytes from the front of the buffer.
     fn discard(&mut self, n: usize);
 
     /// Buffers more data from the inner reader.

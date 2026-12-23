@@ -1,17 +1,24 @@
-use std::{sync::Arc, time::Duration};
+use std::{net::IpAddr, str::FromStr, sync::Arc, time::Duration};
 
 use dynosaur::dynosaur;
-use http::{HeaderValue, Method, StatusCode, header::InvalidHeaderValue};
+use http::{
+    HeaderValue, Method, StatusCode, Uri,
+    header::{self, InvalidHeaderValue},
+    uri::Authority,
+};
 use http_body_util::BodyExt;
 use iroh::EndpointId;
 use iroh_util::connection_pool;
 use n0_error::{AnyError, Result};
 
 use crate::{
-    downstream::{EndpointAuthority, ProxyError, ResponseBody, SrcAddr},
-    parse::HttpRequest,
+    downstream::{EndpointAuthority, ProxyError, ResponseBody, SrcAddr, infallible_to_io},
+    parse::{HttpRequest, parse_port},
     proxy_status::{DOWNSTREAM_PROXY_NAME, PROXY_STATUS},
 };
+
+/// The pseudonym of the downstream proxy in `Via`.
+const VIA_PSEUDONYM: &str = "iroh-proxy";
 
 /// Configuration for the upstream connection pool.
 ///
@@ -133,14 +140,13 @@ pub trait ErrorResponder: Send + Sync {
 
 pub(crate) struct DefaultResponseWriter;
 impl ErrorResponder for DefaultResponseWriter {
-    async fn error_response<'a>(&'a self, status: StatusCode) -> hyper::Response<ResponseBody> {
-        let body = http_body_util::Empty::new().map_err(|_| unreachable!("infallible"));
-        let mut res = hyper::Response::builder().status(status);
-        res.headers_mut().unwrap().insert(
-            http::header::CONTENT_LENGTH,
-            HeaderValue::from_str("0").unwrap(),
-        );
-        res.body(body.boxed()).unwrap()
+    async fn error_response(&self, status: StatusCode) -> hyper::Response<ResponseBody> {
+        let body = http_body_util::Empty::new().map_err(infallible_to_io);
+        let mut res = hyper::Response::new(body.boxed());
+        *res.status_mut() = status;
+        res.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        res
     }
 }
 
@@ -154,7 +160,11 @@ pub trait RequestHandler: Send + Sync {
     /// Determines the upstream endpoint for this request.
     ///
     /// May modify `req` to add proxy headers or transform the request.
-    /// Return [`Deny`] to reject the request with an error response.
+    /// Return [`Deny`] to reject the request with an error response, or
+    /// [`Deny::no_match`] for a request this handler does not route, so a
+    /// [`RequestHandlerChain`] tries its next handler. `req` arrives without
+    /// hop-by-hop headers, except `Proxy-Authorization` and those kept for an
+    /// upgrade or a chunked body.
     fn handle_request(
         &self,
         src_addr: SrcAddr,
@@ -164,7 +174,8 @@ pub trait RequestHandler: Send + Sync {
 
 /// Forward proxy handler that routes all requests to a fixed endpoint.
 ///
-/// Validates that requests use proper forward-proxy form:
+/// Validates that requests use proper forward-proxy form, and answers any other
+/// with [`Deny::no_match`]:
 /// - CONNECT requests must use authority-form (`host:port`)
 /// - Other requests must use absolute-form (`http://host/path`)
 ///
@@ -182,17 +193,15 @@ impl RequestHandler for StaticForwardProxy {
                 || req.uri.scheme().is_some()
                 || req.uri.path_and_query().is_some()
             {
-                return Err(Deny::bad_request(
-                    "invalid request target for CONNECT request",
-                ));
+                return Err(Deny::no_match("invalid request target for CONNECT request"));
             }
         } else {
             if req.uri.authority().is_none() || req.uri.scheme().is_none() {
-                return Err(Deny::bad_request("missing absolute-form request target"));
+                return Err(Deny::no_match("missing absolute-form request target"));
             }
         }
-        req.set_forwarded_for_if_tcp(src_addr)
-            .set_via("iroh-proxy")?;
+        req.set_forwarded_for_if_tcp(src_addr)?
+            .set_via(VIA_PSEUDONYM)?;
         Ok(self.0)
     }
 }
@@ -202,6 +211,12 @@ impl RequestHandler for StaticForwardProxy {
 /// Validates that requests use origin-form (`/path`) and rejects:
 /// - CONNECT requests (not supported in reverse proxy mode)
 /// - Absolute-form requests in HTTP/1.x (forward proxy requests)
+/// - A request without a single valid `Host`, with 400, or for HTTP/2 a `Host`
+///   other than the authority
+/// - A `Host` with a DNS name other than `localhost`, with 421, against DNS rebinding
+/// - An `Origin` of another site, with 403, against cross-site requests
+///
+/// The first two get [`Deny::no_match`], so a chain tries its next handler.
 ///
 /// Transforms requests to absolute-form for forwarding to the upstream proxy,
 /// and adds `X-Forwarded-For` and `Via` headers.
@@ -214,29 +229,109 @@ impl RequestHandler for StaticReverseProxy {
         req: &mut HttpRequest,
     ) -> Result<EndpointId, Deny> {
         if req.method == Method::CONNECT {
-            return Err(Deny::new(
-                StatusCode::BAD_REQUEST,
-                "CONNECT requests are not supported",
-            ));
+            return Err(Deny::no_match("CONNECT requests are not supported"));
         }
         if req.version < http::Version::HTTP_2 && req.uri.scheme().is_some() {
-            return Err(Deny::new(
-                StatusCode::BAD_REQUEST,
+            return Err(Deny::no_match(
                 "Absolute-form request targets are not supported",
             ));
         }
-        req.set_forwarded_for_if_tcp(src_addr)
-            .set_via("iroh-proxy")?
+        check_local_request(req)?;
+        req.set_forwarded_for_if_tcp(src_addr)?
+            .set_via(VIA_PSEUDONYM)?
             .set_absolute_http_authority(self.0.authority.clone())
             .map_err(|err| Deny::new(StatusCode::INTERNAL_SERVER_ERROR, err))?;
         Ok(self.0.endpoint_id)
     }
 }
 
+/// Refuses a request a web page sent through DNS rebinding or from another site.
+fn check_local_request(req: &HttpRequest) -> Result<(), Deny> {
+    let authority = local_request_authority(req)?;
+    // A rebinding page sends its own DNS name, while IP literals need no lookup.
+    if !is_local_name(authority.host()) && parse_ip(authority.host()).is_none() {
+        return Err(Deny::new(
+            StatusCode::MISDIRECTED_REQUEST,
+            "Host is not a local name",
+        ));
+    }
+    for origin in req.headers.get_all(header::ORIGIN) {
+        let origin = origin
+            .to_str()
+            .ok()
+            .and_then(|origin| Uri::from_str(origin).ok())
+            .and_then(|origin| origin.authority().cloned());
+        let is_allowed = origin.is_some_and(|origin| {
+            is_local_name(origin.host())
+                || parse_ip(origin.host()).is_some_and(|ip| ip.is_loopback())
+                || origin.as_str().eq_ignore_ascii_case(authority.as_str())
+        });
+        if !is_allowed {
+            return Err(Deny::new(StatusCode::FORBIDDEN, "Origin is another site"));
+        }
+    }
+    Ok(())
+}
+
+/// Returns the authority `req` names.
+///
+/// Fails without a single valid `Host` before HTTP/2, as RFC 9112 Section 3.2
+/// asks, and on an HTTP/2 `Host` naming another authority.
+fn local_request_authority(req: &HttpRequest) -> Result<Authority, Deny> {
+    let mut hosts = req.headers.get_all(header::HOST).iter();
+    let host = hosts.next();
+    if hosts.next().is_some() {
+        return Err(Deny::bad_request("More than one Host"));
+    }
+    let host = host
+        .map(|host| {
+            let host = host.to_str().ok().and_then(|host| host.parse().ok());
+            host.ok_or_else(|| Deny::bad_request("Invalid Host"))
+        })
+        .transpose()?;
+    let authority = match req.version >= http::Version::HTTP_2 {
+        true => req.uri.authority().cloned(),
+        false => None,
+    };
+    let authority = match (authority, host) {
+        (Some(authority), Some(host))
+            if !host.as_str().eq_ignore_ascii_case(authority.as_str()) =>
+        {
+            return Err(Deny::bad_request("Host differs from the authority"));
+        }
+        (Some(authority), _) | (None, Some(authority)) => authority,
+        (None, None) => return Err(Deny::bad_request("Missing Host")),
+    };
+    let is_valid = !authority.host().is_empty()
+        && !authority.as_str().contains('@')
+        && parse_port(&authority).is_ok();
+    match is_valid {
+        true => Ok(authority),
+        false => Err(Deny::bad_request("Invalid Host")),
+    }
+}
+
+/// Returns whether `host` is `localhost` or a name below it, per RFC 6761.
+fn is_local_name(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".localhost")
+}
+
+/// Parses an IP literal, with or without the brackets of an IPv6 host.
+fn parse_ip(host: &str) -> Option<IpAddr> {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    host.parse().ok()
+}
+
 /// Chains multiple request handlers, trying each in order.
 ///
-/// Returns the first successful result, or the last error if all handlers fail.
-/// Useful for supporting both forward and reverse proxy modes simultaneously.
+/// Returns the first successful result. A handler passes a request on to the
+/// next one only with [`Deny::no_match`], and the next one gets the request
+/// as the chain got it. Any other [`Deny`] ends the chain. Useful for
+/// supporting both forward and reverse proxy modes simultaneously.
 ///
 /// # Example
 ///
@@ -262,16 +357,29 @@ impl RequestHandler for RequestHandlerChain {
         src_addr: SrcAddr,
         req: &mut HttpRequest,
     ) -> Result<EndpointId, Deny> {
-        let mut last_err = None;
-        for handler in self.0.iter() {
+        let mut last_miss = None;
+        let mut handlers = self.0.iter().peekable();
+        while let Some(handler) = handlers.next() {
+            // A missing handler may have changed the request.
+            let original = handlers.peek().is_some().then(|| req.clone());
             match handler.handle_request(src_addr.clone(), req).await {
                 Ok(destination) => return Ok(destination),
-                Err(err) => {
-                    last_err = Some(err);
+                Err(deny) if deny.is_no_match() => {
+                    if let Some(original) = original {
+                        *req = original;
+                    }
+                    last_miss = Some(deny);
                 }
+                Err(deny) => return Err(deny),
             }
         }
-        Err(last_err.expect("err is set"))
+        let err = last_miss.unwrap_or_else(|| {
+            Deny::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The handler chain is empty",
+            )
+        });
+        Err(err)
     }
 }
 
@@ -284,6 +392,7 @@ pub struct Deny {
     pub reason: AnyError,
     /// HTTP status code to return to the client.
     pub code: StatusCode,
+    is_no_match: bool,
 }
 
 impl From<AnyError> for Deny {
@@ -303,7 +412,23 @@ impl Deny {
         Self {
             code,
             reason: reason.into(),
+            is_no_match: false,
         }
+    }
+
+    /// Creates a 400 Bad Request denial of a request the handler does not route.
+    ///
+    /// A [`RequestHandlerChain`] tries its next handler after this denial alone.
+    pub fn no_match(reason: impl Into<AnyError>) -> Self {
+        Self {
+            is_no_match: true,
+            ..Self::bad_request(reason)
+        }
+    }
+
+    /// Returns whether this denial is a [`no_match`](Self::no_match).
+    pub fn is_no_match(&self) -> bool {
+        self.is_no_match
     }
 }
 
