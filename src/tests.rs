@@ -4294,7 +4294,7 @@ async fn test_remapped_requests_get_the_origin_host() -> Result {
         let accepted = origin_metrics
             .origin(&target)
             .map(|m| m.requests_accepted.get());
-        assert_eq!(accepted, Some(1));
+        assert_eq!(accepted, Some(u64::from(cfg!(feature = "metrics"))));
         router.shutdown().await.anyerr()?;
     }
     Ok(())
@@ -4835,6 +4835,26 @@ async fn test_accept_all_forwards_to_the_target() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_counters_count_only_with_the_metrics_feature() -> Result {
+    let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
+    let (router, upstream_id, upstream_metrics, _) =
+        spawn_upstream_proxy_with_auth(AcceptAll).await?;
+    let mode = reverse_mode(upstream_id, origin_addr);
+    let (proxy_addr, _, downstream_metrics, _proxy_task) =
+        spawn_downstream_proxy_with_metrics(mode).await?;
+    let res = reqwest::get(format!("http://{proxy_addr}/"))
+        .await
+        .anyerr()?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let expected = u64::from(cfg!(feature = "metrics"));
+    assert_eq!(downstream_metrics.requests_accepted.get(), expected);
+    assert_eq!(upstream_metrics.requests_accepted.get(), expected);
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 #[cfg(feature = "origin-tls")]
 mod tls {
     use rustls::{
@@ -5357,6 +5377,7 @@ mod origin_server {
     }
 }
 
+#[cfg(feature = "metrics")]
 mod metrics {
     use bytes::Bytes;
 

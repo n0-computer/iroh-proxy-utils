@@ -61,8 +61,9 @@
 //! - `downstream` (default): [`DownstreamProxy`].
 //! - `upstream` (default): [`UpstreamProxy`], with `hyper`'s client for origin requests.
 //! - `origin-tls`: [`OriginTls`], for TLS to origins. Implies `upstream`.
-//! - `metrics` (default): counting in the proxies' metrics. The counters stay
-//!   at zero without it.
+//! - `metrics` (default): counting in the proxies' metrics and in iroh's.
+//!   Without it, the counters stay at zero unless another crate in the build
+//!   enables `iroh-metrics/metrics`, as iroh's default features do.
 // The first definition wins, so a link falls back to the feature list with its feature off.
 //!
 #![cfg_attr(
