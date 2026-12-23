@@ -4581,6 +4581,24 @@ fn test_absolute_authority_omits_default_port() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+async fn test_request_head_keeps_the_target_byte_for_byte() -> Result {
+    for (target, written) in [
+        ("http://example.com/a/%2e%2e/b/../c/{x}?q='x", None),
+        ("http://example.com/path?", None),
+        ("/path?", None),
+        ("example.com:443", None),
+        ("http://example.com", Some("http://example.com/")),
+    ] {
+        let (parts, ()) = http::Request::get(target).body(()).anyerr()?.into_parts();
+        let mut head = Vec::new();
+        HttpRequest::from_parts(parts).write(&mut head).await?;
+        let written = written.unwrap_or(target);
+        assert_eq!(head, format!("GET {written} HTTP/1.1\r\n\r\n").as_bytes());
+    }
+    Ok(())
+}
+
 #[test]
 fn test_forwarded_for_omits_the_port() -> Result {
     for (src_addr, value) in [

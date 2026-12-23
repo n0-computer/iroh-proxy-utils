@@ -176,6 +176,14 @@ impl Authority {
         }
     }
 
+    /// Returns `uri` with `scheme` and this authority, without the scheme's default port.
+    fn to_absolute_uri(&self, scheme: Scheme, uri: &Uri) -> Result<Uri> {
+        let mut parts = uri.clone().into_parts();
+        parts.authority = Some(self.to_uri_authority(&scheme).parse().anyerr()?);
+        parts.scheme = Some(scheme);
+        Uri::from_parts(parts).anyerr()
+    }
+
     #[cfg(feature = "downstream")]
     pub(crate) fn to_connect_request(&self) -> String {
         format!("CONNECT {self} HTTP/1.1\r\nHost: {self}\r\n\r\n")
@@ -459,10 +467,7 @@ impl HttpRequest {
         scheme: Scheme,
         authority: Authority,
     ) -> Result<&mut Self> {
-        let mut parts = self.uri.clone().into_parts();
-        parts.authority = Some(authority.to_uri_authority(&scheme).parse().anyerr()?);
-        parts.scheme = Some(scheme);
-        let uri = Uri::from_parts(parts).anyerr()?;
+        let uri = authority.to_absolute_uri(scheme, &self.uri)?;
         self.set_target(uri).anyerr()?;
         Ok(self)
     }
@@ -472,28 +477,9 @@ impl HttpRequest {
         &self,
         writer: &mut (impl AsyncWrite + Send + Unpin),
     ) -> io::Result<()> {
-        let Self {
-            method,
-            uri,
-            headers,
-            ..
-        } = self;
-        writer.write_all(method.as_str().as_bytes()).await?;
-        writer.write_all(b" ").await?;
-        if let Some(s) = uri.scheme() {
-            writer.write_all(s.as_str().as_bytes()).await?;
-            writer.write_all(b"://").await?;
-        }
-        if let Some(s) = uri.authority() {
-            writer.write_all(s.as_str().as_bytes()).await?;
-        }
-        writer.write_all(uri.path().as_bytes()).await?;
-        if let Some(s) = uri.query() {
-            writer.write_all(b"?").await?;
-            writer.write_all(s.as_bytes()).await?;
-        }
-        writer.write_all(b" HTTP/1.1\r\n").await?;
-        write_header_section(writer, headers).await
+        let request_line = format!("{} {} HTTP/1.1\r\n", self.method, self.uri);
+        writer.write_all(request_line.as_bytes()).await?;
+        write_header_section(writer, &self.headers).await
     }
 }
 
@@ -577,13 +563,7 @@ impl HttpProxyRequest {
         match &mut self.kind {
             HttpProxyRequestKind::Tunnel { target } => *target = authority,
             HttpProxyRequestKind::Absolute { target, .. } => {
-                let mut parts = target.clone().into_parts();
-                parts.authority = Some(authority.to_uri_authority(&scheme).parse().anyerr()?);
-                parts.scheme = Some(scheme);
-                if parts.path_and_query.is_none() {
-                    parts.path_and_query = Some(http::uri::PathAndQuery::from_static("/"));
-                }
-                *target = Uri::from_parts(parts).anyerr()?;
+                *target = authority.to_absolute_uri(scheme, target)?;
             }
         }
         Ok(())
