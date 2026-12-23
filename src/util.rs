@@ -1,11 +1,13 @@
 use std::{
+    borrow::BorrowMut,
     io,
+    ops::Deref,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use iroh::endpoint::{SendStream, VarInt};
-use n0_error::{Result, StackResultExt, StdResultExt};
+use n0_error::{Result, StackResultExt};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tracing::trace;
 
@@ -19,33 +21,66 @@ mod prebuffered;
 /// to prevent memory exhaustion attacks.
 pub(crate) const HEADER_SECTION_MAX_LENGTH: usize = 16 * 1024;
 
-/// Finishes `send` after `result`, or resets it so a cut-off body does not arrive as complete.
-pub(crate) fn finish_or_reset<T>(send: &mut SendStream, result: Result<T>) -> Result<T> {
-    match result {
-        Ok(value) => {
-            send.finish().anyerr()?;
-            Ok(value)
-        }
-        Err(err) => {
-            send.reset(VarInt::from_u32(0)).ok();
-            Err(err)
+/// A send stream reset on drop unless shut down, so a cut-off stream does not arrive as complete.
+#[derive(Debug)]
+pub(crate) struct SendGuard<S: BorrowMut<SendStream> = SendStream> {
+    send: S,
+    is_finished: bool,
+}
+
+impl<S: BorrowMut<SendStream>> SendGuard<S> {
+    pub(crate) fn new(send: S) -> Self {
+        Self {
+            send,
+            is_finished: false,
         }
     }
 }
 
-/// Resets `send` if `result` is an error, so a cut-off tunnel does not arrive as complete.
-pub(crate) fn reset_on_error<T>(send: &mut SendStream, result: Result<T>) -> Result<T> {
-    if result.is_err() {
-        send.reset(VarInt::from_u32(0)).ok();
+impl<S: BorrowMut<SendStream>> Deref for SendGuard<S> {
+    type Target = SendStream;
+
+    fn deref(&self) -> &SendStream {
+        self.send.borrow()
     }
-    result
+}
+
+impl<S: BorrowMut<SendStream> + Unpin> AsyncWrite for SendGuard<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        AsyncWrite::poll_write(Pin::new(self.get_mut().send.borrow_mut()), cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self.get_mut().send.borrow_mut()).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let result = ready!(Pin::new(this.send.borrow_mut()).poll_shutdown(cx));
+        if result.is_ok() {
+            this.is_finished = true;
+        }
+        Poll::Ready(result)
+    }
+}
+
+impl<S: BorrowMut<SendStream>> Drop for SendGuard<S> {
+    fn drop(&mut self) {
+        if !self.is_finished {
+            self.send.borrow_mut().reset(VarInt::from_u32(0)).ok();
+        }
+    }
 }
 
 /// Copies data in both directions between a downstream and an upstream reader and writer.
 ///
 /// Shuts down each writer once its direction ends, and returns the bytes
-/// copied down-to-up and up-to-down. An error ends both directions without a
-/// shutdown, so callers can reset the streams.
+/// copied down-to-up and up-to-down. An error also ends the other direction.
+/// A [`SendGuard`] writer then resets only an unfinished direction.
 pub(crate) async fn forward_bidi(
     downstream_recv: &mut (impl AsyncRead + Send + Unpin),
     downstream_send: &mut (impl AsyncWrite + Send + Unpin),
@@ -94,11 +129,6 @@ impl<T: Unpin, F: Fn(u64) + Unpin, G: Unpin> TrackedIo<T, F, G> {
     #[cfg(feature = "downstream")]
     pub(crate) fn get_ref(&self) -> &T {
         &self.inner
-    }
-
-    #[cfg(feature = "downstream")]
-    pub(crate) fn into_inner(self) -> T {
-        self.inner
     }
 
     #[cfg(feature = "downstream")]

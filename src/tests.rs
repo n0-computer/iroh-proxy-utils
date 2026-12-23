@@ -41,12 +41,10 @@ use crate::{
         AcceptAll, DenyAll, ForwardedHeaders, Origin, OriginMetricsMap, OriginResolver, Resolution,
         UpstreamMetrics, UpstreamProxy,
     },
-    util::Prebuffered,
+    util::{Prebuffered, SendGuard, forward_bidi},
 };
 
 const IROH_DESTINATION_HEADER: &str = "Iroh-Destination";
-
-// -- Test helpers --
 
 async fn bind_endpoint() -> Result<Endpoint, BindError> {
     bind_endpoint_with_transport(QuicTransportConfig::default()).await
@@ -297,8 +295,6 @@ fn websocket_request(uri: &str, host: SocketAddr) -> Result<http::Request<Empty<
         .anyerr()
 }
 
-// -- Test resolvers --
-
 /// Extracts the endpoint id from Iroh-Destination header.
 struct HeaderResolver;
 
@@ -398,6 +394,19 @@ impl OriginResolver for Remap {
         _req: &HttpProxyRequest,
     ) -> Result<Resolution, Deny> {
         Ok(self.0.clone().into())
+    }
+}
+
+struct AcceptLater(Duration);
+
+impl OriginResolver for AcceptLater {
+    async fn resolve(
+        &self,
+        remote_id: EndpointId,
+        req: &HttpProxyRequest,
+    ) -> Result<Resolution, Deny> {
+        tokio::time::sleep(self.0).await;
+        AcceptAll.resolve(remote_id, req).await
     }
 }
 
@@ -541,8 +550,6 @@ impl EndpointResolver for RouteTo {
     }
 }
 
-// -- Tests --
-
 /// TCP mode: downstream proxy tunnels raw TCP to a fixed upstream destination.
 #[tokio::test]
 #[traced_test]
@@ -589,6 +596,30 @@ async fn test_http_forward_absolute_form() -> Result {
     let text = res.text().await.anyerr()?;
     assert_eq!(text, "origin GET /test/path");
 
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_trace_echoes_the_request_as_the_client_sent_it() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
+    let (proxy_addr, _, _proxy_task) =
+        spawn_downstream_proxy(reverse_mode(upstream_id, origin_addr)).await?;
+    let mut stream = TcpStream::connect(proxy_addr).await?;
+    stream
+        .write_all(
+            b"TRACE /path HTTP/1.1\r\nHost: localhost\r\nMax-Forwards: 0\r\n\
+              Connection: close\r\n\r\n",
+        )
+        .await?;
+    let (status, body) = read_http_response(&mut stream).await?;
+    assert_eq!(status, 200);
+    let echo = String::from_utf8_lossy(&body);
+    assert!(echo.starts_with("TRACE /path HTTP/1.1\r\n"), "{echo}");
+    assert!(!echo.contains(&origin_addr.to_string()), "{echo}");
+    assert!(!echo.contains("x-forwarded-host"), "{echo}");
     upstream_router.shutdown().await.anyerr()?;
     Ok(())
 }
@@ -967,7 +998,6 @@ async fn test_http_forward_absolute_dynamic() -> Result {
 }
 
 /// HTTP reverse proxy with dynamic subdomain-based routing.
-/// Note: Uses manual TCP to control Host header precisely (reqwest may override it).
 #[tokio::test]
 #[traced_test]
 async fn test_http_reverse_dynamic() -> Result {
@@ -1103,8 +1133,6 @@ async fn test_upstream_auth_authority() -> Result {
     upstream_router.shutdown().await.anyerr()?;
     Ok(())
 }
-
-// -- Edge case tests --
 
 #[tokio::test]
 #[traced_test]
@@ -2327,6 +2355,93 @@ async fn test_upstream_enforces_lowered_streams_per_connection() -> Result {
 
 #[tokio::test]
 #[traced_test]
+async fn test_dropped_tunnels_reset_and_shut_down_tunnels_finish() -> Result {
+    let router = spawn_router(UpstreamProxy::new(AcceptAll)).await?;
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let (ends_tx, mut ends) = mpsc::channel(1);
+    let _origin_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut upload = Vec::new();
+            let ended = stream.read_to_end(&mut upload).await;
+            ends_tx.send((ended.is_ok(), upload)).await.ok();
+        }
+    }));
+    let destination = EndpointAuthority::new(router.endpoint().id(), Authority::from(origin_addr));
+    let proxy = DownstreamProxy::new(bind_endpoint().await?);
+
+    let mut tunnel = proxy.open_tunnel(&destination).await?;
+    tunnel.write_all(b"partial").await?;
+    drop(tunnel);
+    let ended = ends.recv().timeout(Duration::from_secs(5)).await.anyerr()?;
+    assert!(ended.is_some_and(|(is_clean, _)| !is_clean));
+
+    let mut tunnel = proxy.open_tunnel(&destination).await?;
+    tunnel.write_all(b"complete").await?;
+    tunnel.shutdown().await?;
+    let ended = ends.recv().timeout(Duration::from_secs(5)).await.anyerr()?;
+    assert_eq!(ended, Some((true, b"complete".to_vec())));
+
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct StreamSink(mpsc::Sender<RecvStream>);
+
+impl iroh::protocol::ProtocolHandler for StreamSink {
+    async fn accept(&self, connection: Connection) -> Result<(), iroh::protocol::AcceptError> {
+        while let Ok((_send, recv)) = connection.accept_bi().await {
+            self.0.send(recv).await.ok();
+        }
+        Ok(())
+    }
+}
+
+struct FailingRead;
+
+impl AsyncRead for FailingRead {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+    }
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_copy_errors_never_reset_a_shut_down_direction() -> Result {
+    let (streams_tx, mut streams) = mpsc::channel(1);
+    let router = Router::builder(bind_endpoint().await?)
+        .accept(ALPN, StreamSink(streams_tx))
+        .spawn();
+    let endpoint = bind_endpoint().await?;
+    let connection = endpoint
+        .connect(router.endpoint().id(), ALPN)
+        .await
+        .anyerr()?;
+    let (send, _recv) = connection.open_bi().await.anyerr()?;
+    let mut send = SendGuard::new(send);
+    let mut sink = tokio::io::sink();
+    let forwarded = forward_bidi(&mut &b"hello"[..], &mut sink, &mut FailingRead, &mut send).await;
+    assert!(forwarded.is_err());
+    drop(send);
+    let mut recv = streams
+        .recv()
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()?
+        .anyerr()?;
+    let received = recv.read_to_end(1024).await.anyerr()?;
+    assert_eq!(received, b"hello");
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_upstream_closes_idle_tunnels() -> Result {
     let upstream =
         UpstreamProxy::new(AcceptAll).with_tunnel_idle_timeout(Some(Duration::from_millis(100)));
@@ -2570,6 +2685,51 @@ async fn test_stopped_listener_ends_its_upgraded_connections() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_stopped_listener_resets_its_tunnels() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let (events_tx, mut events) = mpsc::channel(1);
+    let _origin_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 7];
+            stream.read_exact(&mut buf).await.ok();
+            events_tx.send("received").await.ok();
+            let ended = stream.read_to_end(&mut Vec::new()).await;
+            let event = if ended.is_ok() { "finished" } else { "reset" };
+            events_tx.send(event).await.ok();
+        }
+    }));
+    let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
+    let forward = StaticForwardProxy::new(upstream_id);
+    for (mode, is_http) in [
+        (ProxyMode::Http(HttpProxyOpts::new(forward)), true),
+        (ProxyMode::Tcp(destination), false),
+    ] {
+        let proxy = DownstreamProxy::new(bind_endpoint().await?);
+        let (proxy_addr, proxy_task) = spawn_listener(proxy, mode).await?;
+        let mut stream = open_tunnel(proxy_addr, origin_addr, is_http).await?;
+        stream.write_all(b"partial").await?;
+        let event = events
+            .recv()
+            .timeout(Duration::from_secs(5))
+            .await
+            .anyerr()?;
+        assert_eq!(event, Some("received"));
+        drop(proxy_task);
+        let event = events
+            .recv()
+            .timeout(Duration::from_secs(5))
+            .await
+            .anyerr()?;
+        assert_eq!(event, Some("reset"), "is_http: {is_http}");
+    }
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 async fn open_tunnel(
     proxy_addr: SocketAddr,
     target: SocketAddr,
@@ -2746,7 +2906,7 @@ async fn test_large_request_body() -> Result {
 /// Both forward and reverse modes enabled - routes correctly based on request form.
 #[tokio::test]
 #[traced_test]
-async fn test_forward_and_reverse_combined() -> Result {
+async fn test_resolver_chains_route_forward_and_reverse_requests() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (forward_origin_addr, _forward_origin_task) = spawn_origin_server("forward").await?;
     let (reverse_origin_addr, _reverse_origin_task) = spawn_origin_server("reverse").await?;
@@ -2791,13 +2951,6 @@ async fn test_forward_and_reverse_combined() -> Result {
     Ok(())
 }
 
-/// Tests HTTP/2 CONNECT requests over a single connection.
-///
-/// Note: This test uses absolute-form requests (GET) instead of CONNECT because hyper's
-/// HTTP/2 client doesn't support CONNECT with non-empty body directly. The CONNECT method
-/// in HTTP/2 requires the extended CONNECT protocol (RFC 8441) for streaming body data.
-/// The HTTP/1.1 CONNECT tests (test_http_forward_connect, test_upstream_auth_authority)
-/// verify CONNECT functionality.
 #[tokio::test]
 #[traced_test]
 async fn h2_multiple_connect_requests_single_connection() -> Result<()> {
@@ -2893,8 +3046,6 @@ async fn h2_reqwest_forward() -> Result<()> {
     upstream_router.shutdown().await.anyerr()?;
     Ok(())
 }
-
-// -- WebSocket tests --
 
 /// A simple executor for fastwebsockets that spawns tasks on tokio.
 struct SpawnExecutor;
@@ -3421,8 +3572,6 @@ async fn test_websocket_h2_reverse() -> Result {
     Ok(())
 }
 
-// -- Bug exposure tests --
-
 /// BUG: Hop-by-hop headers are forwarded to upstream when they shouldn't be.
 /// Per RFC 9110 Section 7.6.1, headers like Connection, Proxy-Authorization,
 /// Transfer-Encoding should NOT be forwarded.
@@ -3542,8 +3691,6 @@ async fn test_response_hop_by_hop_headers_filtered() -> Result {
     upstream_router.shutdown().await.anyerr()?;
     Ok(())
 }
-
-// -- UDS tests --
 
 /// Spawns a downstream proxy listening on a Unix Domain Socket.
 #[cfg(unix)]
@@ -4071,10 +4218,18 @@ async fn test_cancelled_request_body_never_completes() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let listener = TcpListener::bind("localhost:0").await?;
     let origin_addr = listener.local_addr()?;
+    let (hello_tx, hello_rx) = oneshot::channel();
     let (received_tx, received_rx) = oneshot::channel();
     let _origin_task = AbortOnDropHandle::new(tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut received = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !received.windows(5).any(|window| window == b"hello") {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "{}", String::from_utf8_lossy(&received));
+            received.extend_from_slice(&buf[..n]);
+        }
+        hello_tx.send(()).ok();
         stream
             .read_to_end(&mut received)
             .timeout(Duration::from_secs(1))
@@ -4088,11 +4243,12 @@ async fn test_cancelled_request_body_never_completes() -> Result {
     tx.send(bytes::Bytes::from_static(b"hello"))
         .await
         .anyerr()?;
-    let sent = proxy
-        .send_request(&destination, channel_upload(rx)?)
-        .timeout(Duration::from_millis(300))
-        .await;
-    assert!(sent.is_err());
+    let sent = proxy.send_request(&destination, channel_upload(rx)?);
+    let is_cancelled = tokio::select! {
+        _ = sent => false,
+        _ = hello_rx => true,
+    };
+    assert!(is_cancelled);
     let received = received_rx
         .timeout(Duration::from_secs(5))
         .await
@@ -4146,6 +4302,41 @@ async fn test_send_request_times_out_after_the_request() -> Result {
         .await?;
     upload.await.anyerr()?;
     assert_eq!(response.status(), StatusCode::OK);
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_response_head_timeout_spares_tunnels() -> Result {
+    let upstream = UpstreamProxy::new(AcceptLater(Duration::from_millis(400)));
+    let router = spawn_router(upstream).await?;
+    let (echo_addr, _echo_task) = spawn_echo_server().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
+    let proxy = DownstreamProxy::new(bind_endpoint().await?)
+        .with_response_head_timeout(Some(Duration::from_millis(100)));
+    let forward = StaticForwardProxy::new(router.endpoint().id());
+    let mode = ProxyMode::Http(HttpProxyOpts::new(forward));
+    let listener = TcpListener::bind("localhost:0").await?;
+    let proxy_addr = listener.local_addr()?;
+    let _proxy_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        proxy.forward_tcp_listener(listener, mode).await
+    }));
+
+    let mut tunnel = create_http_connect_tunnel(proxy_addr, echo_addr, None).await?;
+    tunnel.write_all(b"ping").await?;
+    let mut buf = [0u8; 4];
+    tunnel.read_exact(&mut buf).await?;
+    assert_eq!(&buf, b"ping");
+    drop(tunnel);
+
+    let client = proxied_client(proxy_addr)?;
+    let res = client
+        .get(format!("http://{origin_addr}/"))
+        .send()
+        .await
+        .anyerr()?;
+    assert_eq!(res.status(), StatusCode::GATEWAY_TIMEOUT);
     router.shutdown().await.anyerr()?;
     Ok(())
 }
@@ -4294,7 +4485,7 @@ async fn test_remapped_requests_get_the_origin_host() -> Result {
         let accepted = origin_metrics
             .origin(&target)
             .map(|m| m.requests_accepted.get());
-        assert_eq!(accepted, Some(1));
+        assert_eq!(accepted, Some(u64::from(cfg!(feature = "metrics"))));
         router.shutdown().await.anyerr()?;
     }
     Ok(())
@@ -4835,6 +5026,45 @@ async fn test_accept_all_forwards_to_the_target() -> Result {
     Ok(())
 }
 
+#[test]
+fn test_downstream_proxy_builds_its_pool_on_first_use() -> Result {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let endpoint = runtime.block_on(bind_endpoint())?;
+    let proxy = DownstreamProxy::new(endpoint)
+        .with_connect_timeout(Some(Duration::from_secs(5)))
+        .with_idle_timeout(Some(Duration::from_secs(5)));
+    runtime.block_on(async move {
+        let (router, upstream_id) = spawn_upstream_proxy().await?;
+        let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
+        let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
+        let request = http::Request::get("/").body(Empty::new()).anyerr()?;
+        let response = proxy.send_request(&destination, request).await.anyerr()?;
+        assert_eq!(response.status(), StatusCode::OK);
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    })
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_counters_count_only_with_the_metrics_feature() -> Result {
+    let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
+    let (router, upstream_id, upstream_metrics, _) =
+        spawn_upstream_proxy_with_auth(AcceptAll).await?;
+    let mode = reverse_mode(upstream_id, origin_addr);
+    let (proxy_addr, _, downstream_metrics, _proxy_task) =
+        spawn_downstream_proxy_with_metrics(mode).await?;
+    let res = reqwest::get(format!("http://{proxy_addr}/"))
+        .await
+        .anyerr()?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let expected = u64::from(cfg!(feature = "metrics"));
+    assert_eq!(downstream_metrics.requests_accepted.get(), expected);
+    assert_eq!(upstream_metrics.requests_accepted.get(), expected);
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 #[cfg(feature = "origin-tls")]
 mod tls {
     use rustls::{
@@ -5357,6 +5587,7 @@ mod origin_server {
     }
 }
 
+#[cfg(feature = "metrics")]
 mod metrics {
     use bytes::Bytes;
 

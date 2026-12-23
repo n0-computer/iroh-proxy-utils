@@ -61,8 +61,9 @@
 //! - `downstream` (default): [`DownstreamProxy`].
 //! - `upstream` (default): [`UpstreamProxy`], with `hyper`'s client for origin requests.
 //! - `origin-tls`: [`OriginTls`], for TLS to origins. Implies `upstream`.
-//! - `metrics` (default): counting in the proxies' metrics. The counters stay
-//!   at zero without it.
+//! - `metrics` (default): counting in the proxies' metrics and in iroh's.
+//!   Without it, the counters stay at zero unless another crate in the build
+//!   enables `iroh-metrics/metrics`, as iroh's default features do.
 // The first definition wins, so a link falls back to the feature list with its feature off.
 //!
 #![cfg_attr(
@@ -84,6 +85,7 @@ pub mod downstream;
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 mod error;
 mod parse;
+mod protocol;
 mod proxy_status;
 /// Upstream proxying from iroh streams to TCP origins.
 #[cfg(feature = "upstream")]
@@ -94,13 +96,8 @@ mod util;
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub use error::Deny;
 pub use parse::{Authority, HttpProxyRequest, HttpProxyRequestKind, HttpRequest, HttpRequestKind};
+pub use protocol::ALPN;
 pub use proxy_status::{DOWNSTREAM_PROXY_NAME, PROXY_STATUS, UPSTREAM_PROXY_NAME};
-
-/// ALPN protocol identifier for iroh HTTP proxy connections.
-///
-/// Both downstream and upstream proxies must use this ALPN to establish
-/// compatible QUIC connections.
-pub const ALPN: &[u8] = b"iroh-http-proxy/1";
 
 #[cfg(all(test, feature = "downstream", feature = "upstream"))]
 mod tests;

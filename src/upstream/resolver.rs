@@ -99,17 +99,6 @@ pub struct Origin {
     has_relative_redirects: bool,
 }
 
-/// The `Host` an origin receives.
-#[derive(Debug, Clone)]
-enum HostRewrite {
-    /// The origin's own authority.
-    Origin,
-    /// The authority of the request target.
-    Preserve,
-    /// A fixed value.
-    Literal(HeaderValue),
-}
-
 impl Origin {
     /// Creates the origin at `authority`, with its own authority as `Host`.
     ///
@@ -304,6 +293,17 @@ impl From<SocketAddr> for Origin {
     fn from(addr: SocketAddr) -> Self {
         Self::new(Authority::from(addr))
     }
+}
+
+/// The `Host` an origin receives.
+#[derive(Debug, Clone)]
+enum HostRewrite {
+    /// The origin's own authority.
+    Origin,
+    /// The authority of the request target.
+    Preserve,
+    /// A fixed value.
+    Literal(HeaderValue),
 }
 
 #[dynosaur(pub(crate) DynOriginResolver = dyn(box) OriginResolver)]

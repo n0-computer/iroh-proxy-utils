@@ -5,7 +5,7 @@ use std::{
     net::SocketAddr,
     num::NonZeroUsize,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -56,8 +56,7 @@ use crate::{
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType},
     util::{
-        HEADER_SECTION_MAX_LENGTH, Prebuffered, StoppableRead, TrackedIo, finish_or_reset,
-        forward_bidi, reset_on_error,
+        HEADER_SECTION_MAX_LENGTH, Prebuffered, SendGuard, StoppableRead, TrackedIo, forward_bidi,
     },
 };
 
@@ -81,7 +80,7 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default time an idle connection to an upstream proxy stays open.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Proxy that accepts TCP connections and forwards them over iroh.
 ///
@@ -108,7 +107,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone, Debug)]
 pub struct DownstreamProxy {
     endpoint: Endpoint,
-    pool: ConnectionPool,
+    // The pool is built on first use, so the builder methods spawn no task.
+    pool: Arc<OnceLock<ConnectionPool>>,
     pool_options: connection_pool::Options,
     metrics: Arc<DownstreamMetrics>,
     is_host_forwarded: bool,
@@ -120,18 +120,16 @@ pub struct DownstreamProxy {
 impl DownstreamProxy {
     /// Creates a downstream proxy connecting to upstream proxies from `endpoint`.
     pub fn new(endpoint: Endpoint) -> Self {
-        let metrics = Arc::new(DownstreamMetrics::default());
         let pool_options = connection_pool::Options {
             connect_timeout: CONNECT_TIMEOUT,
             idle_timeout: IDLE_TIMEOUT,
             ..Default::default()
         };
-        let pool = build_pool(&endpoint, pool_options.clone(), &metrics);
         Self {
             endpoint,
-            pool,
+            pool: Arc::default(),
             pool_options,
-            metrics,
+            metrics: Arc::default(),
             is_host_forwarded: true,
             header_read_timeout: HEADER_READ_TIMEOUT,
             response_head_timeout: None,
@@ -144,17 +142,17 @@ impl DownstreamProxy {
     /// `None` waits as long as the endpoint does.
     pub fn with_connect_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.pool_options.connect_timeout = timeout.unwrap_or(Duration::MAX);
-        self.pool = build_pool(&self.endpoint, self.pool_options.clone(), &self.metrics);
+        self.pool = Arc::default();
         self
     }
 
-    /// Sets how long a connection to an upstream proxy may stay idle, 5 s by default.
+    /// Sets how long a connection to an upstream proxy may stay idle, 30 s by default.
     ///
     /// The connection closes once no request has used it for this long.
     /// `None` keeps idle connections open.
     pub fn with_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.pool_options.idle_timeout = timeout.unwrap_or(Duration::MAX);
-        self.pool = build_pool(&self.endpoint, self.pool_options.clone(), &self.metrics);
+        self.pool = Arc::default();
         self
     }
 
@@ -219,6 +217,7 @@ impl DownstreamProxy {
                 anyerr!("upstream gateway returned error response"),
             ))
         } else {
+            let send = SendGuard::new(send);
             Ok(Tunnel { send, recv, conn })
         }
     }
@@ -332,8 +331,9 @@ impl DownstreamProxy {
                 let mut tcp_send =
                     TrackedIo::new(tcp_send, inc_by_delta!(metrics, bytes_from_upstream));
                 let (recv, send) = (&mut tunnel.recv, &mut tunnel.send);
-                let forwarded = forward_bidi(&mut tcp_recv, &mut tcp_send, recv, send).await;
-                reset_on_error(&mut tunnel.send, forwarded).map_err(ProxyError::io)?;
+                forward_bidi(&mut tcp_recv, &mut tcp_send, recv, send)
+                    .await
+                    .map_err(ProxyError::io)?;
                 outcome.complete();
                 Ok(())
             }
@@ -380,7 +380,10 @@ impl DownstreamProxy {
         &self,
         destination: EndpointId,
     ) -> Result<(ConnectionRef, SendStream, RecvStream), ProxyError> {
-        let conn = self.pool.get_or_connect(destination).await.map_err(|err| {
+        let pool = self
+            .pool
+            .get_or_init(|| build_pool(&self.endpoint, self.pool_options.clone(), &self.metrics));
+        let conn = pool.get_or_connect(destination).await.map_err(|err| {
             let error_type = match err {
                 PoolConnectError::Timeout { .. } => ProxyErrorType::ConnectionTimeout,
                 PoolConnectError::TooManyConnections { .. } => {
@@ -498,6 +501,9 @@ impl DownstreamProxy {
             request.classify(),
             Ok(HttpRequestKind::Tunnel | HttpRequestKind::Absolute)
         );
+        // A TRACE echoes the request as the client sent it, before the resolver rewrites it.
+        let (method, uri) = (&request.method, &request.uri);
+        let answer = answer_max_forwards(method, uri, request.version, &mut request.headers);
         let destination = opts
             .endpoint_resolver
             .resolve(client_addr, &mut request)
@@ -505,16 +511,13 @@ impl DownstreamProxy {
             .inspect_err(|_| {
                 self.metrics.requests_denied.inc();
             })?;
+        if let Some(answer) = answer {
+            return Ok(answer.map(|body| Full::new(body).map_err(infallible_to_io).boxed()));
+        }
         // A client sends `Proxy-Authorization` for this proxy, so it stays here.
         request.headers.remove(header::PROXY_AUTHORIZATION);
         if !self.is_host_forwarded {
             request.headers.remove(X_FORWARDED_HOST);
-        }
-        let (method, uri) = (&request.method, &request.uri);
-        if let Some(answer) =
-            answer_max_forwards(method, uri, request.version, &mut request.headers)
-        {
-            return Ok(answer.map(|body| Full::new(body).map_err(infallible_to_io).boxed()));
         }
 
         let mut response = self
@@ -586,8 +589,8 @@ impl DownstreamProxy {
     /// Writes `request` to a new stream to `destination` and reads the response.
     ///
     /// Counts the request as accepted, and any return before the response
-    /// ends as failed. An upgrade holds `lease` until it ends, and ends when
-    /// the lease's listener stops.
+    /// ends as failed. An upgrade holds `lease` until it ends, and is reset
+    /// when the lease's listener stops.
     async fn forward_request<B>(
         &self,
         destination: EndpointId,
@@ -635,6 +638,7 @@ impl DownstreamProxy {
 
         // We want to track bytes written to/from upstream. And we store the `conn_guard` into the streams.
         // Once both streams are dropped, the request is fully done, and we can drop the conn ref safely.
+        let send = SendGuard::new(send);
         let mut upstream_send = TrackedIo::new(send, inc_by_delta!(metrics, bytes_to_upstream))
             .with_guard(conn_guard.clone());
         let upstream_recv = TrackedIo::new(recv, inc_by_delta!(metrics, bytes_from_upstream))
@@ -648,8 +652,13 @@ impl DownstreamProxy {
         let response = if let Some(upgrade_fut) = upgrade {
             // For upgrade requests: First read the response to see if the upgrade was accepted.
             // Only then forward the request body as upgrade stream.
-            let response = self.read_response_head(&mut upstream_recv, std::future::ready(()));
-            let mut response = response.await?;
+            let mut response = match is_connect && !is_h2_extended_connect {
+                true => read_response(&mut upstream_recv).await?,
+                false => {
+                    let sent = std::future::ready(());
+                    self.read_response_head(&mut upstream_recv, sent).await?
+                }
+            };
             debug!(status = %response.status, "read connect response");
 
             let is_ok = match is_h2_extended_connect {
@@ -678,7 +687,7 @@ impl DownstreamProxy {
                     let forward =
                         forward_hyper_upgrade(upgrade_fut, upstream_recv, upstream_send, stopped);
                     let Some(result) = cancel.run_until_cancelled(forward).await else {
-                        debug!("listener stopped, closing the upgraded connection");
+                        debug!("listener stopped, resetting the upgraded connection");
                         return Ok(());
                     };
                     result?;
@@ -947,9 +956,11 @@ pub enum ClientAddr {
 ///
 /// [`DownstreamProxy::open_tunnel`] opens it. Reads and writes carry the
 /// tunnel's bytes, and a shutdown ends the direction toward the origin.
+/// A drop before a shutdown resets the tunnel, so a cut-off upload does not
+/// arrive as complete.
 #[derive(Debug)]
 pub struct Tunnel {
-    send: SendStream,
+    send: SendGuard,
     recv: Prebuffered<RecvStream>,
     /// The pooled connection, kept open while the tunnel lives.
     conn: ConnectionRef,
@@ -1224,7 +1235,7 @@ where
 /// The returned receiver resolves once the upload ends.
 fn spawn_upload<B, F, G>(
     body: B,
-    mut send: TrackedIo<SendStream, F, G>,
+    mut send: TrackedIo<SendGuard, F, G>,
 ) -> (DropGuard, oneshot::Receiver<()>)
 where
     B: Body<Data = Bytes> + Send + 'static,
@@ -1239,7 +1250,6 @@ where
         let _uploaded_tx = uploaded_tx;
         // A body pending its next frame would hold the stream after the upstream answered.
         let stopped = send.get_ref().stopped();
-        // The stream finishes when dropped, so a cut-off upload resets it.
         let result = tokio::select! {
             result = forward_hyper_body(body, &mut send) => result,
             _ = stopped => {
@@ -1248,7 +1258,9 @@ where
             }
             () = cancelled => Err(anyerr!("request ended before its body")),
         };
-        finish_or_reset(&mut send.into_inner(), result)
+        // A cut-off upload returns here, and dropping `send` resets the stream.
+        result?;
+        send.shutdown().await.anyerr()
     });
     (cancel.drop_guard(), uploaded)
 }
@@ -1278,7 +1290,7 @@ where
 async fn forward_hyper_upgrade(
     upgrade_fut: OnUpgrade,
     mut upstream_recv: impl AsyncRead + Send + Unpin,
-    mut upstream_send: TrackedIo<SendStream, impl Fn(u64) + Send + Unpin, impl Send + Unpin>,
+    mut upstream_send: TrackedIo<SendGuard, impl Fn(u64) + Send + Unpin, impl Send + Unpin>,
     upstream_stopped: impl Future + Send,
 ) -> Result<()> {
     let upgraded = upgrade_fut.await.std_context("HTTP/1 upgrade failed")?;
@@ -1294,7 +1306,7 @@ async fn forward_hyper_upgrade(
         &mut upstream_send,
     )
     .await;
-    reset_on_error(&mut upstream_send.into_inner(), forwarded)?;
+    forwarded?;
     Ok(())
 }
 
