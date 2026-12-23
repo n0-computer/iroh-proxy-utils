@@ -15,7 +15,7 @@ Work in progress. API subject to change.
 
 This crate provides two main components for building HTTP proxies that bridge TCP and HTTP over iroh:
 
-* The **DownstreamProxy** accepts TCP connections and forwards them over iroh. Supports both forward proxy mode (client specifies destination via absolute-form requests or HTTP `CONNECT`) and reverse proxy mode (destination extracted from origin-form requests). For all modes, the upstream proxy's iroh endpoint id is either set statically in the proxy configuration, or extracted from the HTTP request. Destination extraction is provided via a trait that must be implemented by user code.
+* The **DownstreamProxy** accepts TCP connections and forwards them over iroh. Supports both forward proxy mode (client specifies destination via absolute-form requests or HTTP `CONNECT`) and reverse proxy mode (destination extracted from origin-form requests). For all modes, an `EndpointResolver` picks the upstream proxy's iroh endpoint id, either a static one from the proxy configuration or one taken from the HTTP request.
 
 * The **UpstreamProxy** implements an iroh `ProtocolHandler` that accepts proxied streams from iroh connections, resolves them with a pluggable `OriginResolver`, and forwards to TCP origins or answers directly. Handles both CONNECT tunneling and absolute-form HTTP requests.
 

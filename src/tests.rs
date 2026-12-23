@@ -33,9 +33,9 @@ use crate::{
     ALPN, Authority, Deny, HttpProxyRequest, HttpProxyRequestKind, HttpRequest, HttpResponse,
     IROH_DESTINATION_HEADER,
     downstream::{
-        DownstreamMetrics, DownstreamProxy, EndpointAuthority, HttpProxyOpts, ProxyMode,
-        RequestHandler, SrcAddr,
-        opts::{RequestHandlerChain, StaticForwardProxy, StaticReverseProxy},
+        DownstreamMetrics, DownstreamProxy, EndpointAuthority, EndpointResolver, HttpProxyOpts,
+        ProxyMode, SrcAddr,
+        opts::{EndpointResolverChain, StaticForwardProxy, StaticReverseProxy},
     },
     upstream::{
         AcceptAll, DenyAll, ForwardedHeaders, Origin, OriginResolver, Resolution, UpstreamMetrics,
@@ -82,7 +82,7 @@ async fn spawn_upstream_proxy() -> Result<(Router, EndpointId)> {
     Ok((router, id))
 }
 
-/// Spawns an upstream iroh proxy with a custom auth handler.
+/// Spawns an upstream iroh proxy with a custom origin resolver.
 async fn spawn_upstream_proxy_with_auth(
     auth: impl OriginResolver + 'static,
 ) -> Result<(Router, EndpointId, Arc<UpstreamMetrics>)> {
@@ -294,12 +294,8 @@ fn websocket_request(uri: &str, host: SocketAddr) -> Result<http::Request<Empty<
 /// Extracts the endpoint id from Iroh-Destination header.
 struct HeaderResolver;
 
-impl RequestHandler for HeaderResolver {
-    async fn handle_request(
-        &self,
-        src_addr: SrcAddr,
-        req: &mut HttpRequest,
-    ) -> Result<EndpointId, Deny> {
+impl EndpointResolver for HeaderResolver {
+    async fn resolve(&self, src_addr: SrcAddr, req: &mut HttpRequest) -> Result<EndpointId, Deny> {
         let header = req
             .headers
             .get(IROH_DESTINATION_HEADER)
@@ -319,12 +315,8 @@ struct SubdomainRouter {
     routes: HashMap<String, EndpointAuthority>,
 }
 
-impl RequestHandler for SubdomainRouter {
-    async fn handle_request(
-        &self,
-        _src_addr: SrcAddr,
-        req: &mut HttpRequest,
-    ) -> Result<EndpointId, Deny> {
+impl EndpointResolver for SubdomainRouter {
+    async fn resolve(&self, _src_addr: SrcAddr, req: &mut HttpRequest) -> Result<EndpointId, Deny> {
         let host = req
             .host()
             .ok_or_else(|| Deny::bad_request("missing host header"))?;
@@ -343,7 +335,7 @@ impl RequestHandler for SubdomainRouter {
     }
 }
 
-/// Auth handler that allows only specific endpoint IDs.
+/// Origin resolver that allows only specific endpoint IDs.
 struct AllowEndpoints(Vec<EndpointId>);
 
 impl OriginResolver for AllowEndpoints {
@@ -361,7 +353,7 @@ impl OriginResolver for AllowEndpoints {
     }
 }
 
-/// Auth handler that allows only specific target authorities.
+/// Origin resolver that allows only specific target authorities.
 struct AllowAuthorities(Vec<String>);
 
 impl OriginResolver for AllowAuthorities {
@@ -505,30 +497,22 @@ impl OriginResolver for RespondWithTarget {
     }
 }
 
-/// Request handler that adds `x-missed` and passes every request on.
+/// Endpoint resolver that adds `x-missed` and passes every request on.
 struct TagAndMiss;
 
-impl RequestHandler for TagAndMiss {
-    async fn handle_request(
-        &self,
-        _src_addr: SrcAddr,
-        req: &mut HttpRequest,
-    ) -> Result<EndpointId, Deny> {
+impl EndpointResolver for TagAndMiss {
+    async fn resolve(&self, _src_addr: SrcAddr, req: &mut HttpRequest) -> Result<EndpointId, Deny> {
         req.headers
             .insert("x-missed", http::HeaderValue::from_static("1"));
         Err(Deny::no_match("never routes"))
     }
 }
 
-/// Request handler that routes every request to its destination.
+/// Endpoint resolver that routes every request to its destination.
 struct RouteTo(EndpointAuthority);
 
-impl RequestHandler for RouteTo {
-    async fn handle_request(
-        &self,
-        _src_addr: SrcAddr,
-        req: &mut HttpRequest,
-    ) -> Result<EndpointId, Deny> {
+impl EndpointResolver for RouteTo {
+    async fn resolve(&self, _src_addr: SrcAddr, req: &mut HttpRequest) -> Result<EndpointId, Deny> {
         req.set_absolute_http_authority(self.0.authority.clone())?;
         Ok(self.0.endpoint_id)
     }
@@ -764,11 +748,11 @@ async fn test_http_reverse_accepts_allowed_hosts() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
     let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
-    let handler = StaticReverseProxy::new(destination.clone());
-    let mode = ProxyMode::Http(HttpProxyOpts::new(handler));
+    let resolver = StaticReverseProxy::new(destination.clone());
+    let mode = ProxyMode::Http(HttpProxyOpts::new(resolver));
     let (default_addr, _, _default_task) = spawn_downstream_proxy(mode).await?;
-    let handler = StaticReverseProxy::new(destination).with_allowed_hosts(["NAS.local", "proxy"]);
-    let mode = ProxyMode::Http(HttpProxyOpts::new(handler));
+    let resolver = StaticReverseProxy::new(destination).with_allowed_hosts(["NAS.local", "proxy"]);
+    let mode = ProxyMode::Http(HttpProxyOpts::new(resolver));
     let (allowed_addr, _, _allowed_task) = spawn_downstream_proxy(mode).await?;
 
     let cases = [
@@ -1101,19 +1085,19 @@ async fn test_upstream_auth_authority() -> Result {
 
 #[tokio::test]
 #[traced_test]
-async fn test_handler_chain_stops_at_a_denial() -> Result {
+async fn test_resolver_chain_stops_at_a_denial() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let listener = TcpListener::bind("localhost:0").await?;
     let origin_addr = listener.local_addr()?;
     let _origin_task =
         AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_headers(listener)));
     let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
-    let handler = RequestHandlerChain::default()
+    let resolver = EndpointResolverChain::default()
         .push(TagAndMiss)
         .push(StaticReverseProxy::new(destination.clone()))
         .push(RouteTo(destination));
     let (proxy_addr, _, _proxy_task) =
-        spawn_downstream_proxy(ProxyMode::Http(HttpProxyOpts::new(handler))).await?;
+        spawn_downstream_proxy(ProxyMode::Http(HttpProxyOpts::new(resolver))).await?;
     for (origin, expected) in [("Origin: http://attacker.example\r\n", 403), ("", 200)] {
         let mut stream = TcpStream::connect(proxy_addr).await?;
         let request = format!("GET / HTTP/1.1\r\nHost: localhost\r\n{origin}\r\n");
@@ -1873,7 +1857,7 @@ async fn test_downstream_answers_with_a_status_and_proxy_status() -> Result {
     let subdomains = HttpProxyOpts::new(SubdomainRouter { routes });
     let quiet_subdomains = subdomains.clone().with_proxy_status(false);
     let by_header = HttpProxyOpts::new(HeaderResolver);
-    let empty_chain = HttpProxyOpts::new(RequestHandlerChain::default());
+    let empty_chain = HttpProxyOpts::new(EndpointResolverChain::default());
     let unknown_id = iroh::SecretKey::generate().public();
     let unknown = HttpProxyOpts::new(StaticForwardProxy::new(unknown_id));
     let absolute = format!("GET http://{origin_addr}/path HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n");
@@ -2756,15 +2740,15 @@ async fn test_forward_and_reverse_combined() -> Result {
     let reverse_destination =
         EndpointAuthority::new(upstream_id, Authority::from(reverse_origin_addr));
     let chains = [
-        RequestHandlerChain::default()
+        EndpointResolverChain::default()
             .push(StaticForwardProxy::new(upstream_id))
             .push(StaticReverseProxy::new(reverse_destination.clone())),
-        RequestHandlerChain::default()
+        EndpointResolverChain::default()
             .push(StaticReverseProxy::new(reverse_destination))
             .push(StaticForwardProxy::new(upstream_id)),
     ];
-    for handler in chains {
-        let mode = ProxyMode::Http(HttpProxyOpts::new(handler));
+    for resolver in chains {
+        let mode = ProxyMode::Http(HttpProxyOpts::new(resolver));
         let (proxy_addr, _, proxy_task) = spawn_downstream_proxy(mode).await?;
 
         // Absolute-form request should go to forward origin
@@ -3837,13 +3821,13 @@ async fn test_downstream_filters_hop_by_hop_headers() -> Result {
 
 #[tokio::test]
 #[traced_test]
-async fn test_handlers_set_headers_a_client_names_in_connection() -> Result {
+async fn test_resolvers_set_headers_a_client_names_in_connection() -> Result {
     let upstream =
         UpstreamProxy::new(EchoHeaders).with_forwarded_headers(ForwardedHeaders::PassThrough);
     let router = spawn_router(upstream).await?;
     let upstream_id = router.endpoint().id();
     let site = EndpointAuthority::new(upstream_id, Authority::new("site".to_owned(), 80)?);
-    for (handler, request, expected) in [
+    for (resolver, request, expected) in [
         (
             HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)),
             "GET http://site/ HTTP/1.1\r\nHost: site\r\nConnection: via, x-forwarded-for\r\n\r\n",
@@ -3856,7 +3840,8 @@ async fn test_handlers_set_headers_a_client_names_in_connection() -> Result {
             &b"host,via,x-forwarded-for,x-forwarded-host"[..],
         ),
     ] {
-        let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(ProxyMode::Http(handler)).await?;
+        let (proxy_addr, _, _proxy_task) =
+            spawn_downstream_proxy(ProxyMode::Http(resolver)).await?;
         let mut stream = TcpStream::connect(proxy_addr).await?;
         stream.write_all(request.as_bytes()).await?;
         let (_status, body) = read_http_response(&mut stream).await?;
@@ -5302,8 +5287,8 @@ mod metrics {
 
     struct RejectAll;
 
-    impl RequestHandler for RejectAll {
-        async fn handle_request(
+    impl EndpointResolver for RejectAll {
+        async fn resolve(
             &self,
             _src_addr: SrcAddr,
             _req: &mut HttpRequest,

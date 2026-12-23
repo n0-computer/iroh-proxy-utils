@@ -68,18 +68,18 @@ pub enum ProxyMode {
 /// Specifies how requests are routed and how errors are reported to clients.
 #[derive(derive_more::Debug, Clone)]
 pub struct HttpProxyOpts {
-    #[debug("DynRequestHandler")]
-    pub(crate) request_handler: Arc<DynRequestHandler<'static>>,
+    #[debug("DynEndpointResolver")]
+    pub(crate) endpoint_resolver: Arc<DynEndpointResolver<'static>>,
     #[debug("{:?}", error_responder.as_ref().map(|_| "DynErrorResponder"))]
     error_responder: Option<Arc<DynErrorResponder<'static>>>,
     pub(crate) is_proxy_status_enabled: bool,
 }
 
 impl HttpProxyOpts {
-    /// Creates HTTP proxy options with the given request handler.
-    pub fn new(request_handler: impl RequestHandler + 'static) -> Self {
+    /// Creates HTTP proxy options with the given endpoint resolver.
+    pub fn new(resolver: impl EndpointResolver + 'static) -> Self {
         Self {
-            request_handler: DynRequestHandler::new_arc(request_handler),
+            endpoint_resolver: DynEndpointResolver::new_arc(resolver),
             error_responder: None,
             is_proxy_status_enabled: true,
         }
@@ -155,29 +155,29 @@ impl ErrorResponder for DefaultErrorResponder {
     }
 }
 
-#[dynosaur(DynRequestHandler = dyn(box) RequestHandler)]
-/// Routes HTTP requests to upstream iroh endpoints.
+#[dynosaur(DynEndpointResolver = dyn(box) EndpointResolver)]
+/// Picks the upstream iroh endpoint for each HTTP request.
 ///
-/// Implement this trait to control how requests are routed. The handler
+/// Implement this trait to control how requests are routed. The resolver
 /// receives the client address and request, and may modify the request
 /// (e.g., adding headers) before returning the destination endpoint.
-pub trait RequestHandler: Send + Sync {
-    /// Determines the upstream endpoint for this request.
+pub trait EndpointResolver: Send + Sync {
+    /// Resolves the upstream endpoint for `req`.
     ///
     /// May modify `req` to add proxy headers or transform the request.
-    /// Return [`Deny`] to reject the request with an error response, or
-    /// [`Deny::no_match`] for a request this handler does not route, so a
-    /// [`RequestHandlerChain`] tries its next handler. `req` arrives without
+    /// Return [`Deny`] to deny the request with an error response, or
+    /// [`Deny::no_match`] for a request this resolver does not route, so an
+    /// [`EndpointResolverChain`] tries its next resolver. `req` arrives without
     /// hop-by-hop headers, except `Proxy-Authorization` and those kept for an
     /// upgrade or a chunked body.
-    fn handle_request(
-        &self,
+    fn resolve<'a>(
+        &'a self,
         src_addr: SrcAddr,
-        req: &mut HttpRequest,
-    ) -> impl Future<Output = Result<EndpointId, Deny>> + Send;
+        req: &'a mut HttpRequest,
+    ) -> impl Future<Output = Result<EndpointId, Deny>> + Send + 'a;
 }
 
-/// Forward proxy handler that routes all requests to a fixed endpoint.
+/// Forward proxy resolver that routes all requests to a fixed endpoint.
 ///
 /// Validates that requests use proper forward-proxy form, and answers any other
 /// with [`Deny::no_match`]:
@@ -190,18 +190,14 @@ pub struct StaticForwardProxy {
 }
 
 impl StaticForwardProxy {
-    /// Creates a handler routing every request to the upstream at `endpoint_id`.
+    /// Creates a resolver routing every request to the upstream at `endpoint_id`.
     pub fn new(endpoint_id: EndpointId) -> Self {
         Self { endpoint_id }
     }
 }
 
-impl RequestHandler for StaticForwardProxy {
-    async fn handle_request(
-        &self,
-        src_addr: SrcAddr,
-        req: &mut HttpRequest,
-    ) -> Result<EndpointId, Deny> {
+impl EndpointResolver for StaticForwardProxy {
+    async fn resolve(&self, src_addr: SrcAddr, req: &mut HttpRequest) -> Result<EndpointId, Deny> {
         if req.method == Method::CONNECT {
             if req.uri.authority().is_none()
                 || req.uri.scheme().is_some()
@@ -220,7 +216,7 @@ impl RequestHandler for StaticForwardProxy {
     }
 }
 
-/// Reverse proxy handler that routes all requests to a fixed backend.
+/// Reverse proxy resolver that routes all requests to a fixed backend.
 ///
 /// Validates that requests use origin-form (`/path`) and rejects:
 /// - CONNECT requests (not supported in reverse proxy mode)
@@ -231,7 +227,7 @@ impl RequestHandler for StaticForwardProxy {
 ///   [allowed host](Self::with_allowed_hosts), with 421, against DNS rebinding
 /// - An `Origin` of another site, with 403, against cross-site requests
 ///
-/// The first two get [`Deny::no_match`], so a chain tries its next handler.
+/// The first two get [`Deny::no_match`], so a chain tries its next resolver.
 ///
 /// `Origin: null` counts as another site. Sandboxed pages send it, and so do
 /// form posts from pages with `Referrer-Policy: no-referrer`.
@@ -248,7 +244,7 @@ pub struct StaticReverseProxy {
 }
 
 impl StaticReverseProxy {
-    /// Creates a handler routing every request to `destination`.
+    /// Creates a resolver routing every request to `destination`.
     pub fn new(destination: EndpointAuthority) -> Self {
         Self {
             destination,
@@ -272,12 +268,8 @@ impl StaticReverseProxy {
     }
 }
 
-impl RequestHandler for StaticReverseProxy {
-    async fn handle_request(
-        &self,
-        src_addr: SrcAddr,
-        req: &mut HttpRequest,
-    ) -> Result<EndpointId, Deny> {
+impl EndpointResolver for StaticReverseProxy {
+    async fn resolve(&self, src_addr: SrcAddr, req: &mut HttpRequest) -> Result<EndpointId, Deny> {
         if req.method == Method::CONNECT {
             return Err(Deny::no_match("CONNECT requests are not supported"));
         }
@@ -394,9 +386,9 @@ fn parse_ip(host: &str) -> Option<IpAddr> {
     host.parse().ok()
 }
 
-/// Chains multiple request handlers, trying each in order.
+/// Chains multiple endpoint resolvers, trying each in order.
 ///
-/// Returns the first successful result. A handler passes a request on to the
+/// Returns the first successful result. A resolver passes a request on to the
 /// next one only with [`Deny::no_match`], and the next one gets the request
 /// as the chain got it. Any other [`Deny`] ends the chain. Useful for
 /// supporting both forward and reverse proxy modes simultaneously.
@@ -404,33 +396,29 @@ fn parse_ip(host: &str) -> Option<IpAddr> {
 /// # Example
 ///
 /// ```ignore
-/// let handler = RequestHandlerChain::default()
+/// let resolver = EndpointResolverChain::default()
 ///     .push(StaticForwardProxy::new(upstream_id))
 ///     .push(StaticReverseProxy::new(destination));
 /// ```
 #[derive(Default)]
-pub struct RequestHandlerChain(Vec<Box<DynRequestHandler<'static>>>);
+pub struct EndpointResolverChain(Vec<Box<DynEndpointResolver<'static>>>);
 
-impl RequestHandlerChain {
-    /// Appends a handler to the chain.
-    pub fn push(mut self, handler: impl RequestHandler + 'static) -> Self {
-        self.0.push(DynRequestHandler::new_box(handler));
+impl EndpointResolverChain {
+    /// Appends a resolver to the chain.
+    pub fn push(mut self, resolver: impl EndpointResolver + 'static) -> Self {
+        self.0.push(DynEndpointResolver::new_box(resolver));
         self
     }
 }
 
-impl RequestHandler for RequestHandlerChain {
-    async fn handle_request(
-        &self,
-        src_addr: SrcAddr,
-        req: &mut HttpRequest,
-    ) -> Result<EndpointId, Deny> {
+impl EndpointResolver for EndpointResolverChain {
+    async fn resolve(&self, src_addr: SrcAddr, req: &mut HttpRequest) -> Result<EndpointId, Deny> {
         let mut last_miss = None;
-        let mut handlers = self.0.iter().peekable();
-        while let Some(handler) = handlers.next() {
-            // A missing handler may have changed the request.
-            let original = handlers.peek().is_some().then(|| req.clone());
-            match handler.handle_request(src_addr.clone(), req).await {
+        let mut resolvers = self.0.iter().peekable();
+        while let Some(resolver) = resolvers.next() {
+            // A missing resolver may have changed the request.
+            let original = resolvers.peek().is_some().then(|| req.clone());
+            match resolver.resolve(src_addr.clone(), req).await {
                 Ok(destination) => return Ok(destination),
                 Err(deny) if deny.is_no_match() => {
                     if let Some(original) = original {
@@ -444,7 +432,7 @@ impl RequestHandler for RequestHandlerChain {
         let err = last_miss.unwrap_or_else(|| {
             Deny::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "the handler chain is empty",
+                "the resolver chain is empty",
             )
         });
         Err(err)

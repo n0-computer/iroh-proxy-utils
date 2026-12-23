@@ -24,7 +24,7 @@ pub struct DownstreamMetrics {
     /// HTTP/2 extended CONNECT requests (RFC 8441), i.e. WebSocket over HTTP/2.
     pub requests_accepted_h2_extended_connect: Counter,
 
-    /// Requests rejected by the `RequestHandler` before opening an upstream tunnel.
+    /// Requests denied by the `EndpointResolver` before opening an upstream tunnel.
     pub requests_denied: Counter,
     /// Requests that successfully finished and were proxied upstream.
     pub requests_completed: Counter,

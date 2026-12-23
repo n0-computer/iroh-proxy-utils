@@ -10,7 +10,7 @@ use iroh::{Endpoint, EndpointId, endpoint::presets, protocol::Router};
 use iroh_proxy_utils::{
     ALPN, Authority, Deny, HttpRequest, IROH_DESTINATION_HEADER,
     downstream::{
-        DownstreamProxy, EndpointAuthority, HttpProxyOpts, ProxyMode, RequestHandler, SrcAddr,
+        DownstreamProxy, EndpointAuthority, EndpointResolver, HttpProxyOpts, ProxyMode, SrcAddr,
         StaticForwardProxy, StaticReverseProxy,
     },
     upstream::{AcceptAll, UpstreamProxy},
@@ -259,12 +259,8 @@ async fn cmd_reverse_proxy(port: u16, upstream: EndpointId, origin: String) -> R
 
 struct HeaderResolver;
 
-impl RequestHandler for HeaderResolver {
-    async fn handle_request(
-        &self,
-        src_addr: SrcAddr,
-        req: &mut HttpRequest,
-    ) -> Result<EndpointId, Deny> {
+impl EndpointResolver for HeaderResolver {
+    async fn resolve(&self, src_addr: SrcAddr, req: &mut HttpRequest) -> Result<EndpointId, Deny> {
         let header = req
             .headers
             .remove(IROH_DESTINATION_HEADER)

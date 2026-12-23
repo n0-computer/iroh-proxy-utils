@@ -44,7 +44,7 @@ use tokio_util::{
 use tracing::{Instrument, debug, error_span, warn};
 
 pub use self::opts::{
-    ErrorResponder, HttpProxyOpts, PoolOpts, ProxyMode, RequestHandler, RequestHandlerChain,
+    EndpointResolver, EndpointResolverChain, ErrorResponder, HttpProxyOpts, PoolOpts, ProxyMode,
     StaticForwardProxy, StaticReverseProxy,
 };
 use crate::{
@@ -459,7 +459,7 @@ impl DownstreamProxy {
         // The headers, userinfo and path may hold credentials, so logs leave them out.
         let authority = request.uri().authority().map(strip_userinfo);
         debug!(method = %request.method(), ?authority, "incoming");
-        // Handlers check `Host` and `Origin`, and the hop-by-hop filter would remove them.
+        // Resolvers check `Host` and `Origin`, and the hop-by-hop filter would remove them.
         let is_end_to_end_named = list_items(request.headers(), header::CONNECTION)
             .any(|name| name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("origin"));
         if is_end_to_end_named {
@@ -475,8 +475,8 @@ impl DownstreamProxy {
             Ok(HttpRequestKind::Tunnel | HttpRequestKind::Http1Absolute)
         );
         let destination = opts
-            .request_handler
-            .handle_request(src_addr, &mut request)
+            .endpoint_resolver
+            .resolve(src_addr, &mut request)
             .await
             .inspect_err(|_| {
                 self.metrics.requests_denied.inc();
