@@ -56,8 +56,7 @@ use crate::{
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType},
     util::{
-        HEADER_SECTION_MAX_LENGTH, Prebuffered, SendGuard, StoppableRead, TrackedIo,
-        finish_or_reset, forward_bidi, reset_on_error,
+        HEADER_SECTION_MAX_LENGTH, Prebuffered, SendGuard, StoppableRead, TrackedIo, forward_bidi,
     },
 };
 
@@ -639,6 +638,7 @@ impl DownstreamProxy {
 
         // We want to track bytes written to/from upstream. And we store the `conn_guard` into the streams.
         // Once both streams are dropped, the request is fully done, and we can drop the conn ref safely.
+        let send = SendGuard::new(send);
         let mut upstream_send = TrackedIo::new(send, inc_by_delta!(metrics, bytes_to_upstream))
             .with_guard(conn_guard.clone());
         let upstream_recv = TrackedIo::new(recv, inc_by_delta!(metrics, bytes_from_upstream))
@@ -1235,7 +1235,7 @@ where
 /// The returned receiver resolves once the upload ends.
 fn spawn_upload<B, F, G>(
     body: B,
-    mut send: TrackedIo<SendStream, F, G>,
+    mut send: TrackedIo<SendGuard, F, G>,
 ) -> (DropGuard, oneshot::Receiver<()>)
 where
     B: Body<Data = Bytes> + Send + 'static,
@@ -1250,7 +1250,6 @@ where
         let _uploaded_tx = uploaded_tx;
         // A body pending its next frame would hold the stream after the upstream answered.
         let stopped = send.get_ref().stopped();
-        // The stream finishes when dropped, so a cut-off upload resets it.
         let result = tokio::select! {
             result = forward_hyper_body(body, &mut send) => result,
             _ = stopped => {
@@ -1259,7 +1258,9 @@ where
             }
             () = cancelled => Err(anyerr!("request ended before its body")),
         };
-        finish_or_reset(&mut send.into_inner(), result)
+        // A cut-off upload returns here, and dropping `send` resets the stream.
+        result?;
+        send.shutdown().await.anyerr()
     });
     (cancel.drop_guard(), uploaded)
 }
@@ -1289,7 +1290,7 @@ where
 async fn forward_hyper_upgrade(
     upgrade_fut: OnUpgrade,
     mut upstream_recv: impl AsyncRead + Send + Unpin,
-    mut upstream_send: TrackedIo<SendStream, impl Fn(u64) + Send + Unpin, impl Send + Unpin>,
+    mut upstream_send: TrackedIo<SendGuard, impl Fn(u64) + Send + Unpin, impl Send + Unpin>,
     upstream_stopped: impl Future + Send,
 ) -> Result<()> {
     let upgraded = upgrade_fut.await.std_context("HTTP/1 upgrade failed")?;
@@ -1305,7 +1306,7 @@ async fn forward_hyper_upgrade(
         &mut upstream_send,
     )
     .await;
-    reset_on_error(&mut upstream_send.into_inner(), forwarded)?;
+    forwarded?;
     Ok(())
 }
 

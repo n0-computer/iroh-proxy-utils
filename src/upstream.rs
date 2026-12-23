@@ -54,8 +54,7 @@ use crate::{
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
     util::{
-        HEADER_SECTION_MAX_LENGTH, Prebuffered, StoppableRead, TrackedIo, finish_or_reset,
-        forward_bidi, reset_on_error,
+        HEADER_SECTION_MAX_LENGTH, Prebuffered, SendGuard, StoppableRead, TrackedIo, forward_bidi,
     },
 };
 
@@ -592,8 +591,9 @@ impl UpstreamProxy {
 
                         let mut downstream_recv =
                             TrackedIo::new(&mut downstream_recv, |d| counters.add_to_origin(d));
+                        let send = SendGuard::new(&mut *downstream.send);
                         let mut downstream_send =
-                            TrackedIo::new(&mut *downstream.send, |d| counters.add_from_origin(d));
+                            TrackedIo::new(send, |d| counters.add_from_origin(d));
 
                         let res = forward_bidi_until_idle(
                             http_client.tunnel_idle_timeout,
@@ -608,7 +608,7 @@ impl UpstreamProxy {
                             origin_send.as_ref().set_zero_linger().ok();
                             origin_send.forget();
                         }
-                        let (to_origin, from_origin) = reset_on_error(downstream.send, res)?;
+                        let (to_origin, from_origin) = res?;
                         debug!(to_origin, from_origin, "finish");
                         outcome.complete();
                         Ok(())
@@ -938,8 +938,9 @@ async fn forward_response(
     debug!(status = %head.status, "received response from origin");
     let send = downstream.send;
     let stopped = send.stopped();
-    let mut tracked = TrackedIo::new(&mut *send, |d| counters.add_from_origin(d));
     if let Some((protocol, recv)) = upgrade {
+        let guard = SendGuard::new(&mut *send);
+        let mut tracked = TrackedIo::new(guard, |d| counters.add_from_origin(d));
         set_upgrade(&mut head.headers, protocol);
         head.write(&mut tracked).await?;
         let upgraded = on_upgrade.await.std_context("origin upgrade failed")?;
@@ -954,10 +955,11 @@ async fn forward_response(
             &mut origin_send,
         )
         .await;
-        let (to_origin, from_origin) = reset_on_error(send, forwarded)?;
+        let (to_origin, from_origin) = forwarded?;
         debug!(to_origin, from_origin, "upgrade connection finished");
         return Ok(());
     }
+    let mut tracked = TrackedIo::new(&mut *send, |d| counters.add_from_origin(d));
     head.write(&mut tracked).await?;
     let forward = async {
         let mut total = 0;
@@ -989,6 +991,20 @@ async fn forward_response(
     let total = finish_or_reset(send, result)?;
     debug!(response_body_len = total, "finish");
     Ok(())
+}
+
+/// Finishes `send` after `result`, or resets it so a cut-off body does not arrive as complete.
+fn finish_or_reset<T>(send: &mut SendStream, result: Result<T>) -> Result<T> {
+    match result {
+        Ok(value) => {
+            send.finish().anyerr()?;
+            Ok(value)
+        }
+        Err(err) => {
+            send.reset(VarInt::from_u32(0)).ok();
+            Err(err)
+        }
+    }
 }
 
 /// The send stream to a downstream proxy, and whether its error responses carry a `Proxy-Status`.

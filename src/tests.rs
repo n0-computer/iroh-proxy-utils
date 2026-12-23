@@ -41,7 +41,7 @@ use crate::{
         AcceptAll, DenyAll, ForwardedHeaders, Origin, OriginMetricsMap, OriginResolver, Resolution,
         UpstreamMetrics, UpstreamProxy,
     },
-    util::Prebuffered,
+    util::{Prebuffered, SendGuard, forward_bidi},
 };
 
 const IROH_DESTINATION_HEADER: &str = "Iroh-Destination";
@@ -2368,6 +2368,62 @@ async fn test_dropped_tunnels_reset_and_shut_down_tunnels_finish() -> Result {
     let ended = ends.recv().timeout(Duration::from_secs(5)).await.anyerr()?;
     assert_eq!(ended, Some((true, b"complete".to_vec())));
 
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+/// An upstream handing each stream it accepts to a channel.
+#[derive(Debug, Clone)]
+struct StreamSink(mpsc::Sender<RecvStream>);
+
+impl iroh::protocol::ProtocolHandler for StreamSink {
+    async fn accept(&self, connection: Connection) -> Result<(), iroh::protocol::AcceptError> {
+        while let Ok((_send, recv)) = connection.accept_bi().await {
+            self.0.send(recv).await.ok();
+        }
+        Ok(())
+    }
+}
+
+/// A reader failing on every read.
+struct FailingRead;
+
+impl AsyncRead for FailingRead {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+    }
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_failed_copies_keep_the_direction_that_finished() -> Result {
+    let (streams_tx, mut streams) = mpsc::channel(1);
+    let router = Router::builder(bind_endpoint().await?)
+        .accept(ALPN, StreamSink(streams_tx))
+        .spawn();
+    let endpoint = bind_endpoint().await?;
+    let connection = endpoint
+        .connect(router.endpoint().id(), ALPN)
+        .await
+        .anyerr()?;
+    let (send, _recv) = connection.open_bi().await.anyerr()?;
+    let mut send = SendGuard::new(send);
+    let mut sink = tokio::io::sink();
+    let forwarded = forward_bidi(&mut &b"hello"[..], &mut sink, &mut FailingRead, &mut send).await;
+    assert!(forwarded.is_err());
+    drop(send);
+    let mut recv = streams
+        .recv()
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()?
+        .anyerr()?;
+    let received = recv.read_to_end(1024).await.anyerr()?;
+    assert_eq!(received, b"hello");
     router.shutdown().await.anyerr()?;
     Ok(())
 }

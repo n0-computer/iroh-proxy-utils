@@ -7,7 +7,7 @@ use std::{
 };
 
 use iroh::endpoint::{SendStream, VarInt};
-use n0_error::{Result, StackResultExt, StdResultExt};
+use n0_error::{Result, StackResultExt};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tracing::trace;
 
@@ -20,20 +20,6 @@ mod prebuffered;
 /// Requests or responses with header sections exceeding this limit are rejected
 /// to prevent memory exhaustion attacks.
 pub(crate) const HEADER_SECTION_MAX_LENGTH: usize = 16 * 1024;
-
-/// Finishes `send` after `result`, or resets it so a cut-off body does not arrive as complete.
-pub(crate) fn finish_or_reset<T>(send: &mut SendStream, result: Result<T>) -> Result<T> {
-    match result {
-        Ok(value) => {
-            send.finish().anyerr()?;
-            Ok(value)
-        }
-        Err(err) => {
-            send.reset(VarInt::from_u32(0)).ok();
-            Err(err)
-        }
-    }
-}
 
 /// A send stream reset on drop unless shut down, so a cut-off stream does not arrive as complete.
 #[derive(Debug)]
@@ -90,19 +76,11 @@ impl<S: BorrowMut<SendStream>> Drop for SendGuard<S> {
     }
 }
 
-/// Resets `send` if `result` is an error, so a cut-off tunnel does not arrive as complete.
-pub(crate) fn reset_on_error<T>(send: &mut SendStream, result: Result<T>) -> Result<T> {
-    if result.is_err() {
-        send.reset(VarInt::from_u32(0)).ok();
-    }
-    result
-}
-
 /// Copies data in both directions between a downstream and an upstream reader and writer.
 ///
 /// Shuts down each writer once its direction ends, and returns the bytes
-/// copied down-to-up and up-to-down. An error ends both directions without a
-/// shutdown, so callers can reset the streams.
+/// copied down-to-up and up-to-down. An error ends the other direction too,
+/// and a [`SendGuard`] then resets its stream unless that direction finished.
 pub(crate) async fn forward_bidi(
     downstream_recv: &mut (impl AsyncRead + Send + Unpin),
     downstream_send: &mut (impl AsyncWrite + Send + Unpin),
@@ -151,11 +129,6 @@ impl<T: Unpin, F: Fn(u64) + Unpin, G: Unpin> TrackedIo<T, F, G> {
     #[cfg(feature = "downstream")]
     pub(crate) fn get_ref(&self) -> &T {
         &self.inner
-    }
-
-    #[cfg(feature = "downstream")]
-    pub(crate) fn into_inner(self) -> T {
-        self.inner
     }
 
     #[cfg(feature = "downstream")]
