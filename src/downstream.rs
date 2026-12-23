@@ -589,8 +589,8 @@ impl DownstreamProxy {
     /// Writes `request` to a new stream to `destination` and reads the response.
     ///
     /// Counts the request as accepted, and any return before the response
-    /// ends as failed. An upgrade holds `lease` until it ends, and ends when
-    /// the lease's listener stops.
+    /// ends as failed. An upgrade holds `lease` until it ends, and is reset
+    /// when the lease's listener stops.
     async fn forward_request<B>(
         &self,
         destination: EndpointId,
@@ -687,7 +687,7 @@ impl DownstreamProxy {
                     let forward =
                         forward_hyper_upgrade(upgrade_fut, upstream_recv, upstream_send, stopped);
                     let Some(result) = cancel.run_until_cancelled(forward).await else {
-                        debug!("listener stopped, closing the upgraded connection");
+                        debug!("listener stopped, resetting the upgraded connection");
                         return Ok(());
                     };
                     result?;

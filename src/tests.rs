@@ -2697,6 +2697,51 @@ async fn test_stopped_listener_ends_its_upgraded_connections() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_stopped_listener_resets_its_tunnels() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let (events_tx, mut events) = mpsc::channel(1);
+    let _origin_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 7];
+            stream.read_exact(&mut buf).await.ok();
+            events_tx.send("received").await.ok();
+            let ended = stream.read_to_end(&mut Vec::new()).await;
+            let event = if ended.is_ok() { "finished" } else { "reset" };
+            events_tx.send(event).await.ok();
+        }
+    }));
+    let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
+    let forward = StaticForwardProxy::new(upstream_id);
+    for (mode, is_http) in [
+        (ProxyMode::Http(HttpProxyOpts::new(forward)), true),
+        (ProxyMode::Tcp(destination), false),
+    ] {
+        let proxy = DownstreamProxy::new(bind_endpoint().await?);
+        let (proxy_addr, proxy_task) = spawn_listener(proxy, mode).await?;
+        let mut stream = open_tunnel(proxy_addr, origin_addr, is_http).await?;
+        stream.write_all(b"partial").await?;
+        let event = events
+            .recv()
+            .timeout(Duration::from_secs(5))
+            .await
+            .anyerr()?;
+        assert_eq!(event, Some("received"));
+        drop(proxy_task);
+        let event = events
+            .recv()
+            .timeout(Duration::from_secs(5))
+            .await
+            .anyerr()?;
+        assert_eq!(event, Some("reset"), "is_http: {is_http}");
+    }
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 async fn open_tunnel(
     proxy_addr: SocketAddr,
     target: SocketAddr,
