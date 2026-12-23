@@ -1038,15 +1038,6 @@ struct ShortEndpointAuthority<'a> {
 #[display("{_0}")]
 pub struct ProxyError(ProxyErrorInner);
 
-/// The fields of a [`ProxyError`], private so that only the proxy creates one.
-#[stack_error(add_meta, derive)]
-#[error("ProxyError")]
-struct ProxyErrorInner {
-    response_status: Option<StatusCode>,
-    #[error(source)]
-    source: AnyError,
-}
-
 impl std::error::Error for ProxyError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         std::error::Error::source(&self.0)
@@ -1161,6 +1152,15 @@ impl ProxyError {
     fn io(source: impl Into<AnyError>) -> Self {
         Self::new(None, source.into())
     }
+}
+
+/// The fields of a [`ProxyError`], private so that only the proxy creates one.
+#[stack_error(add_meta, derive)]
+#[error("ProxyError")]
+struct ProxyErrorInner {
+    response_status: Option<StatusCode>,
+    #[error(source)]
+    source: AnyError,
 }
 
 /// The cause of a [`ProxyError`] the proxy creates itself.
