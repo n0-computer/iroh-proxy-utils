@@ -6,12 +6,10 @@ use n0_error::AnyError;
 /// Request rejection with HTTP status code and reason.
 ///
 /// A `RequestHandler` or `OriginResolver` returns it to reject a request. The
-/// proxy answers with the code, or 500 for a code other than 4xx or 5xx.
+/// proxy answers with the status, or 500 for a status other than 4xx or 5xx.
 pub struct Deny {
-    /// The explanation for logs, never sent to the client.
-    pub reason: AnyError,
-    /// HTTP status code to return to the client.
-    pub code: StatusCode,
+    status: StatusCode,
+    reason: AnyError,
     #[cfg(feature = "downstream")]
     is_no_match: bool,
 }
@@ -34,9 +32,13 @@ impl Deny {
     }
 
     /// Creates a denial with the specified status code and reason.
-    pub fn new(code: StatusCode, reason: impl Into<AnyError>) -> Self {
+    pub fn new(status: StatusCode, reason: impl Into<AnyError>) -> Self {
+        let status = match status.is_client_error() || status.is_server_error() {
+            true => status,
+            false => StatusCode::INTERNAL_SERVER_ERROR,
+        };
         Self {
-            code,
+            status,
             reason: reason.into(),
             #[cfg(feature = "downstream")]
             is_no_match: false,
@@ -63,11 +65,21 @@ impl Deny {
     }
 
     /// Returns the status the proxy answers with.
-    pub(crate) fn response_status(&self) -> StatusCode {
-        match self.code.is_client_error() || self.code.is_server_error() {
-            true => self.code,
-            false => StatusCode::INTERNAL_SERVER_ERROR,
-        }
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    /// Returns the explanation for logs.
+    ///
+    /// The proxy never sends it to the client.
+    pub fn reason(&self) -> &AnyError {
+        &self.reason
+    }
+
+    /// Consumes the denial and returns its reason.
+    #[cfg(feature = "downstream")]
+    pub(crate) fn into_reason(self) -> AnyError {
+        self.reason
     }
 }
 
