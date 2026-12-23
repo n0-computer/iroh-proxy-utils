@@ -87,6 +87,9 @@ const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default time an origin may take for a response head once it has the request.
 const RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Default time a request body may stall between chunks, nginx's `client_body_timeout`.
+const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Body of the requests sent to origins.
 type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
 
@@ -120,10 +123,10 @@ const DEFAULT_MAX_TOTAL_STREAMS: usize = 512;
 ///
 /// An origin has 60 s for the response head and no limit between body chunks,
 /// so server-sent events stay open. See [`Self::with_response_head_timeout`]
-/// and [`Self::with_response_body_timeout`]. Uploads have no limit unless
-/// [`Self::with_request_body_timeout`] sets one. Tunnels and upgraded
-/// connections have no idle limit unless [`Self::with_tunnel_idle_timeout`]
-/// sets one.
+/// and [`Self::with_response_body_timeout`]. An upload may stall for 60 s
+/// between chunks unless [`Self::with_request_body_timeout`] sets another
+/// limit. Tunnels and upgraded connections have no idle limit unless
+/// [`Self::with_tunnel_idle_timeout`] sets one.
 ///
 /// # Resolution
 ///
@@ -213,7 +216,7 @@ impl UpstreamProxy {
                 tls: None,
                 response_head_timeout: Some(RESPONSE_HEAD_TIMEOUT),
                 response_body_timeout: None,
-                request_body_timeout: None,
+                request_body_timeout: Some(REQUEST_BODY_TIMEOUT),
                 tunnel_idle_timeout: None,
             },
             metrics: Default::default(),
@@ -241,11 +244,11 @@ impl UpstreamProxy {
         self
     }
 
-    /// Sets how long a request body may stall between chunks, unlimited by default.
+    /// Sets how long a request body may stall between chunks, 60 s by default.
     ///
     /// The upload is cut off when the limit passes, and answered with 408
     /// Request Timeout if no response has begun, as nginx's
-    /// `client_body_timeout` does.
+    /// `client_body_timeout` does. `None` waits forever.
     pub fn with_request_body_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.http_client.request_body_timeout = timeout;
         self
@@ -1053,4 +1056,20 @@ fn recv_to_stream(
         };
         Some((item, (None, recv, stall_timeout)))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{AcceptAll, UpstreamProxy};
+
+    #[test]
+    fn test_request_bodies_may_stall_for_60_s_by_default() {
+        let proxy = UpstreamProxy::new(AcceptAll);
+        let timeout = proxy.http_client.request_body_timeout;
+        assert_eq!(timeout, Some(Duration::from_secs(60)));
+        let proxy = proxy.with_request_body_timeout(None);
+        assert_eq!(proxy.http_client.request_body_timeout, None);
+    }
 }
