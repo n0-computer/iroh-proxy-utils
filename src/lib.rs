@@ -23,7 +23,38 @@
 //!
 //! # Example
 //!
-//! See the `examples/` directory for complete usage examples.
+//! An upstream proxy forwards to origins, and a downstream proxy on another
+//! endpoint serves `http://localhost:8080` from the origin at `localhost:3000`
+//! through it. The `examples/` directory has more.
+//!
+//! ```no_run
+//! # #[cfg(all(feature = "downstream", feature = "upstream"))]
+//! # async fn run() -> n0_error::Result {
+//! use iroh::{Endpoint, endpoint::presets, protocol::Router};
+//! use iroh_proxy_utils::{
+//!     ALPN, Authority,
+//!     downstream::{
+//!         DownstreamProxy, EndpointAuthority, HttpProxyOpts, ProxyMode, StaticReverseProxy,
+//!     },
+//!     upstream::{AcceptAll, UpstreamProxy},
+//! };
+//! use tokio::net::TcpListener;
+//!
+//! // `AcceptAll` lets every remote reach the upstream's network, so it suits demos only.
+//! let upstream = Endpoint::bind(presets::N0).await?;
+//! let upstream_id = upstream.id();
+//! let _router = Router::builder(upstream)
+//!     .accept(ALPN, UpstreamProxy::new(AcceptAll))
+//!     .spawn();
+//!
+//! let downstream = DownstreamProxy::new(Endpoint::bind(presets::N0).await?);
+//! let origin = EndpointAuthority::new(upstream_id, Authority::new("localhost", 3000)?);
+//! let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(origin)));
+//! let listener = TcpListener::bind("localhost:8080").await?;
+//! downstream.forward_tcp_listener(listener, mode).await?;
+//! # Ok(())
+//! # }
+//! ```
 //!
 //! # Features
 //!

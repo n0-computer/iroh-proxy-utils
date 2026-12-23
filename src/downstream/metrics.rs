@@ -1,46 +1,47 @@
 use iroh_metrics::{Counter, MetricsGroup};
 
+/// Aggregate metrics of a [`DownstreamProxy`](super::DownstreamProxy), across all upstreams.
 #[derive(Debug, MetricsGroup)]
 #[non_exhaustive]
 #[metrics(name = "proxy-downstream", default)]
 pub struct DownstreamMetrics {
-    /// Total number of downstream requests that began processing (HTTP or TCP).
+    /// Requests the proxy began to forward, over HTTP or TCP.
     pub requests_accepted: Counter,
 
-    /// TCP-only requests (proxy is operating in `ProxyMode::Tcp`).
+    /// Requests in `ProxyMode::Tcp`, a single one per connection.
     pub requests_accepted_tcp: Counter,
     /// HTTP/1 requests that reached the downstream proxy.
     pub requests_accepted_h1: Counter,
     /// HTTP/2 requests that reached the downstream proxy.
     pub requests_accepted_h2: Counter,
 
-    /// HTTP/1 CONNECT requests, i.e. e2e tunnels.
+    /// HTTP/1 CONNECT requests, each opening a tunnel.
     pub requests_accepted_h1_connect: Counter,
-    /// HTTP/1 upgrade requests (WebSocket, etc.) that were forwarded.
+    /// HTTP/1 upgrade requests, such as for WebSocket.
     pub requests_accepted_h1_upgrade: Counter,
 
-    /// HTTP/2 CONNECT requests (excluding extended CONNECT), i.e. e2e tunnels.
+    /// HTTP/2 CONNECT requests other than extended CONNECT, each opening a tunnel.
     pub requests_accepted_h2_connect: Counter,
-    /// HTTP/2 extended CONNECT requests (RFC 8441), i.e. WebSocket over HTTP/2.
+    /// HTTP/2 extended CONNECT requests of RFC 8441, for WebSocket over HTTP/2.
     pub requests_accepted_h2_extended_connect: Counter,
 
     /// Requests denied by the `EndpointResolver` before opening an upstream tunnel.
     pub requests_denied: Counter,
     /// Requests that successfully finished and were proxied upstream.
     pub requests_completed: Counter,
-    /// Requests that failed after being accepted (upstream or network error).
+    /// Accepted requests that failed, as on an upstream or network error.
     pub requests_failed: Counter,
 
-    /// Number of QUIC connections opened toward upstream iroh nodes.
+    /// Iroh connections opened to upstream proxies.
     pub iroh_connections_opened: Counter,
-    /// Connections that closed cleanly from the local side (pool dropped conn after idle timeout)
+    /// Iroh connections the pool closed after their idle timeout.
     pub iroh_connections_closed_idle: Counter,
-    /// Connections that terminated with an error (timeouts, transport errors, resets).
+    /// Iroh connections that ended with an error, such as a timeout or a reset.
     pub iroh_connections_closed_error: Counter,
 
-    /// Bytes written to the upstream proxy (downstream ➜ upstream).
+    /// Bytes written to upstream proxies.
     pub bytes_to_upstream: Counter,
-    /// Bytes read from the upstream proxy (upstream ➜ downstream).
+    /// Bytes read from upstream proxies.
     pub bytes_from_upstream: Counter,
 }
 

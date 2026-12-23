@@ -333,7 +333,7 @@ async fn spawn_bench_server(
     router.endpoint().online().await;
     println!("upstream endpoint: {upstream_id}");
 
-    // 3. Forward proxy with ForwardProxyMode::Static
+    // 3. Forward proxy with StaticForwardProxy
     let forward_endpoint = Endpoint::bind(presets::N0).await?;
     let forward_proxy = DownstreamProxy::new(forward_endpoint.clone());
     let forward_listener = TcpListener::bind(format!("127.0.0.1:{forward_port}")).await?;
@@ -349,7 +349,7 @@ async fn spawn_bench_server(
     });
     println!("forward proxy listening on {forward_addr}");
 
-    // 4. Reverse proxy with ReverseProxyMode::Static
+    // 4. Reverse proxy with StaticReverseProxy
     let reverse_proxy = DownstreamProxy::new(forward_endpoint);
     let reverse_listener = TcpListener::bind(format!("127.0.0.1:{reverse_port}")).await?;
     let reverse_addr = reverse_listener.local_addr()?;

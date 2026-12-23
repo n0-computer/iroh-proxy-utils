@@ -132,7 +132,7 @@ const DEFAULT_MAX_STREAMS: usize = 512;
 ///
 /// # Resolution
 ///
-/// All requests pass through an [`OriginResolver`] before processing. Rejected
+/// All requests pass through an [`OriginResolver`] before processing. Denied
 /// requests receive the status of their [`Deny`](crate::Deny). Forwarded
 /// headers such as `X-Forwarded-For` follow [`ForwardedHeaders`], set with
 /// [`Self::with_forwarded_headers`].
@@ -144,11 +144,19 @@ const DEFAULT_MAX_STREAMS: usize = 512;
 ///
 /// Implements [`ProtocolHandler`] for use with iroh's [`Router`](iroh::protocol::Router):
 ///
-/// ```ignore
+/// ```no_run
+/// use iroh::{Endpoint, endpoint::presets, protocol::Router};
+/// use iroh_proxy_utils::{
+///     ALPN,
+///     upstream::{AcceptAll, UpstreamProxy},
+/// };
+///
+/// # async fn run() -> n0_error::Result {
+/// let endpoint = Endpoint::bind(presets::N0).await?;
 /// let proxy = UpstreamProxy::new(AcceptAll);
-/// let router = Router::builder(endpoint)
-///     .accept(ALPN, proxy)
-///     .spawn();
+/// let router = Router::builder(endpoint).accept(ALPN, proxy).spawn();
+/// # Ok(())
+/// # }
 /// ```
 #[derive(derive_more::Debug)]
 pub struct UpstreamProxy {

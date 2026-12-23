@@ -316,7 +316,7 @@ pub trait OriginResolver: Send + Sync {
     /// Resolves how to handle the request from `remote_id`.
     ///
     /// Returns a [`Resolution`] decision (forward to an origin, or respond
-    /// directly) to allow the request, or a [`Deny`] to reject it. `req`
+    /// directly) to allow the request, or a [`Deny`] to deny it. `req`
     /// arrives without hop-by-hop headers, except `Proxy-Authorization` and
     /// those kept for a supported upgrade or a chunked body. The proxy drops
     /// the future once the downstream stops reading or its connection closes.
@@ -327,7 +327,7 @@ pub trait OriginResolver: Send + Sync {
     ) -> impl Future<Output = Result<Resolution, Deny>> + Send + 'a;
 }
 
-/// An origin resolver that rejects all requests with 403 Forbidden.
+/// An origin resolver that denies all requests with 403 Forbidden.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DenyAll;
 
@@ -337,7 +337,7 @@ impl OriginResolver for DenyAll {
         _remote_id: EndpointId,
         _req: &HttpProxyRequest,
     ) -> Result<Resolution, Deny> {
-        Err(Deny::forbidden("DenyAll rejects every request"))
+        Err(Deny::forbidden("DenyAll denies every request"))
     }
 }
 

@@ -195,7 +195,7 @@ impl EndpointResolver for StaticForwardProxy {
 
 /// Reverse proxy resolver that routes all requests to a fixed backend.
 ///
-/// Validates that requests use origin-form (`/path`) and rejects:
+/// Validates that requests use origin-form (`/path`) and denies:
 /// - CONNECT requests (not supported in reverse proxy mode)
 /// - Absolute-form requests in HTTP/1.x (forward proxy requests)
 /// - A request without a single valid `Host`, with 400, or for HTTP/2 a `Host`
@@ -377,10 +377,22 @@ fn parse_ip(host: &str) -> Option<IpAddr> {
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```no_run
+/// use iroh::EndpointId;
+/// use iroh_proxy_utils::{
+///     Authority,
+///     downstream::{
+///         EndpointAuthority, EndpointResolverChain, StaticForwardProxy, StaticReverseProxy,
+///     },
+/// };
+///
+/// # fn chain(upstream_id: EndpointId) -> n0_error::Result<EndpointResolverChain> {
+/// let destination = EndpointAuthority::new(upstream_id, Authority::new("localhost", 3000)?);
 /// let resolver = EndpointResolverChain::default()
 ///     .push(StaticForwardProxy::new(upstream_id))
 ///     .push(StaticReverseProxy::new(destination));
+/// # Ok(resolver)
+/// # }
 /// ```
 #[derive(derive_more::Debug, Default)]
 #[debug("EndpointResolverChain({} resolvers)", _0.len())]

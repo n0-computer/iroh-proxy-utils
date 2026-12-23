@@ -95,6 +95,12 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// - **HTTP mode**: Parses HTTP requests to enable dynamic routing and supports
 ///   both forward proxy (absolute-form) and reverse proxy (origin-form) requests.
 ///
+/// # Requests and tunnels
+///
+/// Without a listener, [`Self::send_request`] forwards a single HTTP request,
+/// as from an HTTP server the caller runs, and [`Self::open_tunnel`] opens a
+/// CONNECT tunnel to an authority behind an upstream proxy.
+///
 /// # Connection Pooling
 ///
 /// Maintains a pool of iroh connections to upstream endpoints for efficiency.
@@ -300,7 +306,7 @@ impl DownstreamProxy {
 
     /// Forwards a single TCP stream.
     ///
-    /// For [`ProxyMode::Http`], this parses the first HTTP request from the stream, and then forwards or rejects according
+    /// For [`ProxyMode::Http`], this parses the first HTTP request from the stream, and then forwards or denies according
     /// to the configured [`HttpProxyOpts`].
     /// For [`ProxyMode::Tcp`], this creates a CONNECT tunnel to the configured upstream and authority, and forwards the TCP
     /// stream without parsing anything.
@@ -425,7 +431,7 @@ impl DownstreamProxy {
     /// hyper's `OnUpgrade` extension. A hyper server sets it when upgrades are
     /// enabled. Use [`Self::open_tunnel`] for CONNECT tunnels.
     ///
-    /// Refusals from the upstream, such as 403 Forbidden from its resolver,
+    /// Denials from the upstream, such as 403 Forbidden from its resolver,
     /// arrive as responses with an RFC 9209 `Proxy-Status`.
     /// [`HttpProxyOpts::with_proxy_status`] does not apply here, so the caller
     /// keeps or removes the header.
