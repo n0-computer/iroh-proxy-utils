@@ -183,8 +183,8 @@ impl EndpointResolver for StaticForwardProxy {
                 return Err(Deny::no_match("missing absolute-form request target"));
             }
         }
-        req.set_forwarded_for_if_tcp(client_addr)?
-            .set_via(VIA_PSEUDONYM)?;
+        req.append_forwarded_for_if_tcp(client_addr)?
+            .append_via(VIA_PSEUDONYM)?;
         Ok(self.endpoint_id)
     }
 }
@@ -256,8 +256,8 @@ impl EndpointResolver for StaticReverseProxy {
             ));
         }
         check_local_request(req, &self.allowed_hosts)?;
-        req.set_forwarded_for_if_tcp(client_addr)?
-            .set_via(VIA_PSEUDONYM)?
+        req.append_forwarded_for_if_tcp(client_addr)?
+            .append_via(VIA_PSEUDONYM)?
             .set_absolute_http_authority(self.destination.authority.clone())
             .map_err(|err| Deny::new(StatusCode::INTERNAL_SERVER_ERROR, err))?;
         Ok(self.destination.endpoint_id)

@@ -199,6 +199,7 @@ impl Authority {
 /// Contains the request-line and header section of an HTTP message (RFC 9110 Section 6).
 /// The message body is handled separately via streaming.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct HttpRequest {
     /// HTTP version (e.g., HTTP/1.1, HTTP/2).
     pub version: Version,
@@ -211,7 +212,7 @@ pub struct HttpRequest {
 }
 
 impl HttpRequest {
-    /// Creates a request from hyper request parts.
+    /// Creates a request from the parts of an [`http::Request`].
     pub fn from_parts(parts: http::request::Parts) -> Self {
         Self {
             version: parts.version,
@@ -312,18 +313,6 @@ impl HttpRequest {
         })
     }
 
-    /// Returns the target host from the request.
-    ///
-    /// For HTTP/2+, extracts from the `:authority` pseudo-header (via URI).
-    /// For HTTP/1.x, extracts from the `Host` header field.
-    pub fn host(&self) -> Option<&str> {
-        if self.version >= Version::HTTP_2 {
-            self.uri.host()
-        } else {
-            self.header_str(http::header::HOST)
-        }
-    }
-
     /// Returns a header value as a string, if present and valid UTF-8.
     pub fn header_str(&self, name: impl AsHeaderName) -> Option<&str> {
         self.headers.get(name).and_then(|x| x.to_str().ok())
@@ -372,7 +361,7 @@ impl HttpRequest {
     /// # Errors
     ///
     /// Returns [`InvalidHeaderValue`] if the address text is not a valid header value.
-    pub fn set_forwarded_for(
+    pub fn append_forwarded_for(
         &mut self,
         client_addr: SocketAddr,
     ) -> Result<&mut Self, InvalidHeaderValue> {
@@ -387,14 +376,14 @@ impl HttpRequest {
     ///
     /// # Errors
     ///
-    /// Fails as [`Self::set_forwarded_for`] does.
+    /// Fails as [`Self::append_forwarded_for`] does.
     #[cfg(feature = "downstream")]
-    pub fn set_forwarded_for_if_tcp(
+    pub fn append_forwarded_for_if_tcp(
         &mut self,
         client_addr: ClientAddr,
     ) -> Result<&mut Self, InvalidHeaderValue> {
         match client_addr {
-            ClientAddr::Tcp(addr) => self.set_forwarded_for(addr),
+            ClientAddr::Tcp(addr) => self.append_forwarded_for(addr),
             #[cfg(unix)]
             ClientAddr::Unix(_) => Ok(self),
         }
@@ -414,7 +403,7 @@ impl HttpRequest {
     /// Appends a `Via` header indicating this proxy (RFC 9110 Section 7.6.3).
     ///
     /// The header value includes the protocol version and the given pseudonym.
-    pub fn set_via(
+    pub fn append_via(
         &mut self,
         pseudonym: impl std::fmt::Display,
     ) -> Result<&mut Self, InvalidHeaderValue> {

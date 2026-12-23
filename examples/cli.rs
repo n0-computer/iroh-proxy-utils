@@ -274,7 +274,7 @@ impl EndpointResolver for HeaderResolver {
             .std_context("invalid iroh-destination header")
             .map_err(Deny::bad_request)?;
         let destination = EndpointId::from_str(header_str).map_err(Deny::bad_request)?;
-        req.set_forwarded_for_if_tcp(client_addr)?;
+        req.append_forwarded_for_if_tcp(client_addr)?;
         Ok(destination)
     }
 }

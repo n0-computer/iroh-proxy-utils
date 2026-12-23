@@ -315,7 +315,7 @@ impl EndpointResolver for HeaderResolver {
             .std_context("invalid iroh-destination header")
             .map_err(Deny::bad_request)?;
         let destination = EndpointId::from_str(header_str).map_err(Deny::bad_request);
-        req.set_forwarded_for_if_tcp(client_addr)?;
+        req.append_forwarded_for_if_tcp(client_addr)?;
         destination
     }
 }
@@ -332,7 +332,7 @@ impl EndpointResolver for SubdomainRouter {
         req: &mut HttpRequest,
     ) -> Result<EndpointId, Deny> {
         let host = req
-            .host()
+            .header_str(http::header::HOST)
             .ok_or_else(|| Deny::bad_request("missing host header"))?;
         let subdomain = host
             .split('.')
@@ -4782,7 +4782,7 @@ fn test_forwarded_for_omits_the_port() -> Result {
     ] {
         let (parts, ()) = http::Request::get("/").body(()).anyerr()?.into_parts();
         let mut req = HttpRequest::from_parts(parts);
-        req.set_forwarded_for(client_addr.parse().anyerr()?)
+        req.append_forwarded_for(client_addr.parse().anyerr()?)
             .anyerr()?;
         assert_eq!(req.headers["x-forwarded-for"], value);
     }
