@@ -250,11 +250,15 @@ impl HttpRequest {
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
     /// or holds more than 100 headers.
     pub async fn peek(reader: &mut impl Prebufferable) -> Result<(usize, Self)> {
-        while !reader.is_full() {
-            reader.buffer_more().await?;
+        // A pipelined request can already be buffered.
+        loop {
             if let Some(request) = Self::parse_with_len(reader.buffer())? {
                 return Ok(request);
             }
+            if reader.is_full() {
+                break;
+            }
+            reader.buffer_more().await?;
         }
         Err(io::Error::new(
             io::ErrorKind::OutOfMemory,
