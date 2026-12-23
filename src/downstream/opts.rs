@@ -157,6 +157,7 @@ pub trait EndpointResolver: Send + Sync {
 /// - Other requests must use absolute-form (`http://host/path`)
 ///
 /// Adds `X-Forwarded-For` and `Via` headers to forwarded requests.
+#[derive(Debug, Clone)]
 pub struct StaticForwardProxy {
     endpoint_id: EndpointId,
 }
@@ -214,6 +215,7 @@ impl EndpointResolver for StaticForwardProxy {
 /// Redirects from the origin keep the destination's authority, so a client
 /// following one leaves this proxy. The upstream turns them into paths for an
 /// origin with `Origin::with_relative_redirects`.
+#[derive(Debug, Clone)]
 pub struct StaticReverseProxy {
     destination: EndpointAuthority,
     allowed_hosts: Vec<String>,
@@ -380,7 +382,8 @@ fn parse_ip(host: &str) -> Option<IpAddr> {
 ///     .push(StaticForwardProxy::new(upstream_id))
 ///     .push(StaticReverseProxy::new(destination));
 /// ```
-#[derive(Default)]
+#[derive(derive_more::Debug, Default)]
+#[debug("EndpointResolverChain({} resolvers)", _0.len())]
 pub struct EndpointResolverChain(Vec<Box<DynEndpointResolver<'static>>>);
 
 impl EndpointResolverChain {

@@ -1,6 +1,6 @@
 use std::{
     convert::Infallible,
-    fmt::Debug,
+    fmt::{Debug, Display},
     io,
     net::SocketAddr,
     num::NonZeroUsize,
@@ -982,7 +982,7 @@ impl AsyncWrite for Tunnel {
 ///
 /// Specifies both the upstream proxy to connect to (via `endpoint_id`) and
 /// the origin server to reach through that proxy (via `authority`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EndpointAuthority {
     /// Iroh endpoint identifier of the upstream proxy.
     pub endpoint_id: EndpointId,
@@ -999,10 +999,21 @@ impl EndpointAuthority {
         }
     }
 
-    /// Returns a short string representation for logging.
-    pub fn fmt_short(&self) -> String {
-        format!("{}->{}", self.endpoint_id.fmt_short(), self.authority)
+    /// Returns a short representation for logging.
+    pub fn fmt_short(&self) -> impl Display {
+        ShortEndpointAuthority {
+            endpoint_id: self.endpoint_id,
+            authority: &self.authority,
+        }
     }
+}
+
+/// The short representation of an [`EndpointAuthority`].
+#[derive(derive_more::Display)]
+#[display("{}->{authority}", endpoint_id.fmt_short())]
+struct ShortEndpointAuthority<'a> {
+    endpoint_id: EndpointId,
+    authority: &'a Authority,
 }
 
 /// Error from downstream proxy operations.

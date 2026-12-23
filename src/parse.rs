@@ -457,7 +457,7 @@ impl HttpRequest {
 }
 
 /// Classification of HTTP request target forms (RFC 9112 Section 3.2).
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub enum HttpRequestKind {
     /// CONNECT method with authority-form target (`host:port`).
     Tunnel,

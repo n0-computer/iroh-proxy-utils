@@ -328,7 +328,7 @@ pub trait OriginResolver: Send + Sync {
 }
 
 /// An origin resolver that rejects all requests with 403 Forbidden.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct DenyAll;
 
 impl OriginResolver for DenyAll {
@@ -346,7 +346,7 @@ impl OriginResolver for DenyAll {
 /// This reaches any host the upstream can reach, including its local network.
 /// Suitable for testing or when access control is handled elsewhere. An
 /// `https` target goes to an origin [with TLS](Origin::with_tls).
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct AcceptAll;
 
 impl OriginResolver for AcceptAll {
