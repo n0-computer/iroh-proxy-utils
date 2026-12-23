@@ -14,6 +14,42 @@ rust-version = "1.91"
 [package.metadata.docs.rs]
 all-features = true
 
+[package.metadata.cargo_check_external_types]
+allowed_external_types = [
+    "bytes::bytes::Bytes",
+    "http::header::map::HeaderMap",
+    "http::header::map::as_header_name::AsHeaderName",
+    "http::header::name::HeaderName",
+    "http::header::value::HeaderValue",
+    "http::header::value::InvalidHeaderValue",
+    "http::method::Method",
+    "http::request::Parts",
+    "http::request::Request",
+    "http::response::Response",
+    "http::status::StatusCode",
+    "http::uri::Uri",
+    "http::uri::scheme::Scheme",
+    "http::version::Version",
+    "http_body::Body",
+    "http_body_util::combinators::box_body::BoxBody",
+    "iroh::endpoint::Endpoint",
+    "iroh::protocol::ProtocolHandler",
+    "iroh_base::key::EndpointId",
+    "iroh_metrics::base::MetricsGroup",
+    "iroh_metrics::iterable::Iterable",
+    "iroh_metrics::metrics::Counter",
+    "iroh_util::connection_pool::ConnectionRef",
+    "n0_error::Result",
+    "n0_error::any::AnyError",
+    "n0_error::error::StackError",
+    "noq::recv_stream::RecvStream",
+    "noq::send_stream::SendStream",
+    "noq::send_stream::WriteError",
+    "rustls::client::client_conn::ClientConfig",
+    "tokio::net::tcp::listener::TcpListener",
+    "tokio::net::unix::listener::UnixListener",
+]
+
 [dependencies]
 base64 = { version = "0.22.1", optional = true }
 bytes = "1.11.0"
