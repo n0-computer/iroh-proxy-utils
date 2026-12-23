@@ -53,6 +53,7 @@ use crate::{
         set_upgrade, strip_userinfo, upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
+    traits::Prebufferable,
     util::{
         HEADER_SECTION_MAX_LENGTH, Prebuffered, StoppableRead, TrackedIo, finish_or_reset,
         forward_bidi,

@@ -37,7 +37,7 @@ impl<R: AsyncRead + Unpin + Send> Prebufferable for Prebuffered<R> {
     }
 
     fn discard(&mut self, n: usize) {
-        Prebuffered::discard(self, n)
+        let _ = self.buf.split_to(n.min(self.buf.len()));
     }
 
     fn buffer_more(&mut self) -> impl Future<Output = io::Result<usize>> + Send {
@@ -72,11 +72,6 @@ impl<R: AsyncRead + Unpin> Prebuffered<R> {
 
     pub(crate) fn is_full(&self) -> bool {
         self.buf.len() == self.max_len
-    }
-
-    /// Discards up to `n` bytes from the front of the buffer.
-    pub(crate) fn discard(&mut self, n: usize) {
-        let _ = self.buf.split_to(n.min(self.buf.len()));
     }
 
     /// Buffers more data from the inner reader.

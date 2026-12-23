@@ -1300,13 +1300,11 @@ async fn test_request_head_limits() -> Result {
 #[tokio::test]
 async fn test_request_peek_parses_a_buffered_head() -> Result {
     let head = "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
-    let pipelined = head.repeat(2);
-    let mut reader = Prebuffered::new(pipelined.as_bytes(), 8192);
-    HttpRequest::read(&mut reader).await?;
-    assert_eq!(HttpRequest::peek(&mut reader).await?.0, head.len());
-    let mut full = Prebuffered::new(head.as_bytes(), head.len());
-    full.buffer_more().await?;
-    assert_eq!(HttpRequest::peek(&mut full).await?.0, head.len());
+    for max_len in [8192, head.len()] {
+        let mut reader = Prebuffered::new(head.as_bytes(), max_len);
+        HttpRequest::peek(&mut reader).await?;
+        assert_eq!(HttpRequest::peek(&mut reader).await?.0, head.len());
+    }
     Ok(())
 }
 

@@ -15,6 +15,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 #[cfg(feature = "downstream")]
 use crate::downstream::SrcAddr;
+#[cfg(any(feature = "downstream", feature = "upstream"))]
 use crate::traits::Prebufferable;
 
 pub(crate) const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
@@ -251,7 +252,8 @@ impl HttpRequest {
     ///
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
     /// or holds more than 100 headers.
-    pub async fn peek(reader: &mut impl Prebufferable) -> Result<(usize, Self)> {
+    #[cfg(feature = "upstream")]
+    pub(crate) async fn peek(reader: &mut impl Prebufferable) -> Result<(usize, Self)> {
         // A pipelined request can already be buffered.
         loop {
             if let Some(request) = Self::parse_with_len(reader.buffer())? {
@@ -267,20 +269,6 @@ impl HttpRequest {
             "Buffer size limit reached before end of request header section",
         )
         .into())
-    }
-
-    /// Reads and parses the request line and header section.
-    ///
-    /// Removes the header section from `reader`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
-    /// or holds more than 100 headers.
-    pub async fn read(reader: &mut impl Prebufferable) -> Result<Self> {
-        let (len, response) = Self::peek(reader).await?;
-        reader.discard(len);
-        Ok(response)
     }
 
     /// Parses a request from a buffer, returning `None` if incomplete.
@@ -692,7 +680,8 @@ impl HttpResponse {
     ///
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
     /// or holds more than 100 headers.
-    pub async fn peek(reader: &mut impl Prebufferable) -> Result<(usize, Self)> {
+    #[cfg(feature = "downstream")]
+    pub(crate) async fn peek(reader: &mut impl Prebufferable) -> Result<(usize, Self)> {
         // A final head can already be buffered behind an interim one.
         loop {
             if let Some(response) = Self::parse_with_len(reader.buffer())? {
@@ -718,7 +707,8 @@ impl HttpResponse {
     ///
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
     /// or holds more than 100 headers.
-    pub async fn read(reader: &mut impl Prebufferable) -> Result<Self> {
+    #[cfg(feature = "downstream")]
+    pub(crate) async fn read(reader: &mut impl Prebufferable) -> Result<Self> {
         let (len, response) = Self::peek(reader).await?;
         reader.discard(len);
         Ok(response)
