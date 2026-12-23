@@ -56,7 +56,6 @@ use crate::{
         response_has_content, set_upgrade, strip_userinfo, upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType},
-    traits::Prebufferable,
     util::{HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedIo, finish_or_reset, forward_bidi},
 };
 
@@ -1162,7 +1161,9 @@ async fn forward_hyper_upgrade(
     Ok(())
 }
 
-async fn read_response(recv: &mut impl Prebufferable) -> Result<HttpResponse, ProxyError> {
+async fn read_response(
+    recv: &mut Prebuffered<impl AsyncRead + Unpin>,
+) -> Result<HttpResponse, ProxyError> {
     HttpResponse::read(recv)
         .await
         .map_err(ProxyError::bad_gateway)

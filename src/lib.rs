@@ -52,8 +52,6 @@ pub mod downstream;
 mod error;
 mod parse;
 mod proxy_status;
-#[cfg(any(feature = "downstream", feature = "upstream"))]
-mod traits;
 /// Upstream proxying from iroh streams to TCP origins.
 #[cfg(feature = "upstream")]
 pub mod upstream;

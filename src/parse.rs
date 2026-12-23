@@ -11,12 +11,12 @@ use http::{
 use n0_error::{Result, StackResultExt, StdResultExt, anyerr, ensure_any};
 use tokio::io;
 #[cfg(any(feature = "downstream", feature = "upstream"))]
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 #[cfg(feature = "downstream")]
 use crate::downstream::SrcAddr;
 #[cfg(any(feature = "downstream", feature = "upstream"))]
-use crate::traits::Prebufferable;
+use crate::util::Prebuffered;
 
 pub(crate) const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 pub(crate) const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
@@ -253,22 +253,11 @@ impl HttpRequest {
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
     /// or holds more than 100 headers.
     #[cfg(feature = "upstream")]
-    pub(crate) async fn peek(reader: &mut impl Prebufferable) -> Result<(usize, Self)> {
-        // A pipelined request can already be buffered.
-        loop {
-            if let Some(request) = Self::parse_with_len(reader.buffer())? {
-                return Ok(request);
-            }
-            if reader.is_full() {
-                break;
-            }
-            reader.buffer_more().await?;
-        }
-        Err(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            "buffer size limit reached before end of request header section",
-        )
-        .into())
+    pub(crate) async fn peek(
+        reader: &mut Prebuffered<impl AsyncRead + Unpin>,
+    ) -> Result<(usize, Self)> {
+        let limit = "buffer size limit reached before end of request header section";
+        peek_head(reader, Self::parse_with_len, limit).await
     }
 
     /// Parses a request from a buffer, returning `None` if incomplete.
@@ -690,22 +679,11 @@ impl HttpResponse {
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
     /// or holds more than 100 headers.
     #[cfg(feature = "downstream")]
-    pub(crate) async fn peek(reader: &mut impl Prebufferable) -> Result<(usize, Self)> {
-        // A final head can already be buffered behind an interim one.
-        loop {
-            if let Some(response) = Self::parse_with_len(reader.buffer())? {
-                return Ok(response);
-            }
-            if reader.is_full() {
-                break;
-            }
-            reader.buffer_more().await?;
-        }
-        Err(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            "buffer size limit reached before end of response header section",
-        )
-        .into())
+    pub(crate) async fn peek(
+        reader: &mut Prebuffered<impl AsyncRead + Unpin>,
+    ) -> Result<(usize, Self)> {
+        let limit = "buffer size limit reached before end of response header section";
+        peek_head(reader, Self::parse_with_len, limit).await
     }
 
     /// Reads and parses the response status line and header section.
@@ -717,7 +695,7 @@ impl HttpResponse {
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
     /// or holds more than 100 headers.
     #[cfg(feature = "downstream")]
-    pub(crate) async fn read(reader: &mut impl Prebufferable) -> Result<Self> {
+    pub(crate) async fn read(reader: &mut Prebuffered<impl AsyncRead + Unpin>) -> Result<Self> {
         let (len, response) = Self::peek(reader).await?;
         reader.discard(len);
         Ok(response)
@@ -916,6 +894,25 @@ pub(crate) fn filter_hop_by_hop_request_headers(headers: &mut HeaderMap, is_upgr
     }
     if let Some(protocol) = protocol {
         set_upgrade(headers, protocol);
+    }
+}
+
+/// Buffers `reader` until `parse` returns a head, and returns the head with its length.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+async fn peek_head<T>(
+    reader: &mut Prebuffered<impl AsyncRead + Unpin>,
+    parse: impl Fn(&[u8]) -> Result<Option<(usize, T)>>,
+    limit: &'static str,
+) -> Result<(usize, T)> {
+    loop {
+        // A pipelined request or a final head after an interim one can already be buffered.
+        if let Some(head) = parse(reader.buffer())? {
+            return Ok(head);
+        }
+        if reader.is_full() {
+            return Err(io::Error::new(io::ErrorKind::OutOfMemory, limit).into());
+        }
+        reader.buffer_more().await?;
     }
 }
 
