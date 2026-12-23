@@ -4835,6 +4835,25 @@ async fn test_accept_all_forwards_to_the_target() -> Result {
     Ok(())
 }
 
+#[test]
+fn test_downstream_proxy_builds_its_pool_on_first_use() -> Result {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let endpoint = runtime.block_on(bind_endpoint())?;
+    let proxy = DownstreamProxy::new(endpoint)
+        .with_connect_timeout(Some(Duration::from_secs(5)))
+        .with_idle_timeout(Some(Duration::from_secs(5)));
+    runtime.block_on(async move {
+        let (router, upstream_id) = spawn_upstream_proxy().await?;
+        let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
+        let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
+        let request = http::Request::get("/").body(Empty::new()).anyerr()?;
+        let response = proxy.send_request(&destination, request).await.anyerr()?;
+        assert_eq!(response.status(), StatusCode::OK);
+        router.shutdown().await.anyerr()?;
+        Ok(())
+    })
+}
+
 #[tokio::test]
 #[traced_test]
 async fn test_counters_count_only_with_the_metrics_feature() -> Result {

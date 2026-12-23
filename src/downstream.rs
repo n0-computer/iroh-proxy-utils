@@ -5,7 +5,7 @@ use std::{
     net::SocketAddr,
     num::NonZeroUsize,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -108,7 +108,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone, Debug)]
 pub struct DownstreamProxy {
     endpoint: Endpoint,
-    pool: ConnectionPool,
+    // The pool is built on first use, so the builder methods spawn no task.
+    pool: Arc<OnceLock<ConnectionPool>>,
     pool_options: connection_pool::Options,
     metrics: Arc<DownstreamMetrics>,
     is_host_forwarded: bool,
@@ -120,18 +121,16 @@ pub struct DownstreamProxy {
 impl DownstreamProxy {
     /// Creates a downstream proxy connecting to upstream proxies from `endpoint`.
     pub fn new(endpoint: Endpoint) -> Self {
-        let metrics = Arc::new(DownstreamMetrics::default());
         let pool_options = connection_pool::Options {
             connect_timeout: CONNECT_TIMEOUT,
             idle_timeout: IDLE_TIMEOUT,
             ..Default::default()
         };
-        let pool = build_pool(&endpoint, pool_options.clone(), &metrics);
         Self {
             endpoint,
-            pool,
+            pool: Arc::default(),
             pool_options,
-            metrics,
+            metrics: Arc::default(),
             is_host_forwarded: true,
             header_read_timeout: HEADER_READ_TIMEOUT,
             response_head_timeout: None,
@@ -144,7 +143,7 @@ impl DownstreamProxy {
     /// `None` waits as long as the endpoint does.
     pub fn with_connect_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.pool_options.connect_timeout = timeout.unwrap_or(Duration::MAX);
-        self.pool = build_pool(&self.endpoint, self.pool_options.clone(), &self.metrics);
+        self.pool = Arc::default();
         self
     }
 
@@ -154,7 +153,7 @@ impl DownstreamProxy {
     /// `None` keeps idle connections open.
     pub fn with_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.pool_options.idle_timeout = timeout.unwrap_or(Duration::MAX);
-        self.pool = build_pool(&self.endpoint, self.pool_options.clone(), &self.metrics);
+        self.pool = Arc::default();
         self
     }
 
@@ -380,7 +379,10 @@ impl DownstreamProxy {
         &self,
         destination: EndpointId,
     ) -> Result<(ConnectionRef, SendStream, RecvStream), ProxyError> {
-        let conn = self.pool.get_or_connect(destination).await.map_err(|err| {
+        let pool = self
+            .pool
+            .get_or_init(|| build_pool(&self.endpoint, self.pool_options.clone(), &self.metrics));
+        let conn = pool.get_or_connect(destination).await.map_err(|err| {
             let error_type = match err {
                 PoolConnectError::Timeout { .. } => ProxyErrorType::ConnectionTimeout,
                 PoolConnectError::TooManyConnections { .. } => {
