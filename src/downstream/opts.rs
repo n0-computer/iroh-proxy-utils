@@ -177,7 +177,16 @@ pub trait RequestHandler: Send + Sync {
 /// - Other requests must use absolute-form (`http://host/path`)
 ///
 /// Adds `X-Forwarded-For` and `Via` headers to forwarded requests.
-pub struct StaticForwardProxy(pub EndpointId);
+pub struct StaticForwardProxy {
+    endpoint_id: EndpointId,
+}
+
+impl StaticForwardProxy {
+    /// Creates a handler routing every request to the upstream at `endpoint_id`.
+    pub fn new(endpoint_id: EndpointId) -> Self {
+        Self { endpoint_id }
+    }
+}
 
 impl RequestHandler for StaticForwardProxy {
     async fn handle_request(
@@ -199,7 +208,7 @@ impl RequestHandler for StaticForwardProxy {
         }
         req.set_forwarded_for_if_tcp(src_addr)?
             .set_via(VIA_PSEUDONYM)?;
-        Ok(self.0)
+        Ok(self.endpoint_id)
     }
 }
 
@@ -384,7 +393,7 @@ fn parse_ip(host: &str) -> Option<IpAddr> {
 ///
 /// ```ignore
 /// let handler = RequestHandlerChain::default()
-///     .push(StaticForwardProxy(upstream_id))
+///     .push(StaticForwardProxy::new(upstream_id))
 ///     .push(StaticReverseProxy::new(destination));
 /// ```
 #[derive(Default)]
