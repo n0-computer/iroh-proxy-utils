@@ -4,34 +4,20 @@ use std::{
     task::{Context, Poll},
 };
 
-use iroh::endpoint::{SendStream, VarInt};
-use n0_error::{Result, StackResultExt, StdResultExt};
+use n0_error::{Result, StackResultExt};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tracing::trace;
 
+#[cfg(test)]
 pub(crate) use self::prebuffered::Prebuffered;
 
+#[cfg(test)]
 mod prebuffered;
 
-/// Maximum bytes to buffer when reading HTTP header sections.
+/// Maximum size of a header section, as HTTP/3 counts it (RFC 9114 Section 4.2.2).
 ///
-/// Requests or responses with header sections exceeding this limit are rejected
-/// to prevent memory exhaustion attacks.
-pub(crate) const HEADER_SECTION_MAX_LENGTH: usize = 16 * 1024;
-
-/// Finishes `send` after `result`, or resets it so a cut-off body does not arrive as complete.
-pub(crate) fn finish_or_reset<T>(send: &mut SendStream, result: Result<T>) -> Result<T> {
-    match result {
-        Ok(value) => {
-            send.finish().anyerr()?;
-            Ok(value)
-        }
-        Err(err) => {
-            send.reset(VarInt::from_u32(0)).ok();
-            Err(err)
-        }
-    }
-}
+/// Larger requests or responses are rejected to prevent memory exhaustion attacks.
+pub(crate) const HEADER_SECTION_MAX_LENGTH: u64 = 16 * 1024;
 
 /// Copies data in both directions between a downstream and an upstream reader and writer.
 ///
@@ -64,44 +50,18 @@ pub(crate) async fn forward_bidi(
 }
 
 /// An I/O wrapper reporting the bytes read from or written to `inner` via `inc`.
-pub(crate) struct TrackedIo<T, F, G = ()> {
+pub(crate) struct TrackedIo<T, F> {
     inner: T,
     inc: F,
-    _guard: Option<G>,
 }
 
 impl<T: Unpin, F: Fn(u64) + Unpin> TrackedIo<T, F> {
     pub(crate) fn new(inner: T, inc: F) -> Self {
-        Self {
-            inner,
-            inc,
-            _guard: None,
-        }
+        Self { inner, inc }
     }
 }
 
-impl<T: Unpin, F: Fn(u64) + Unpin, G: Unpin> TrackedIo<T, F, G> {
-    #[cfg(feature = "downstream")]
-    pub(crate) fn get_ref(&self) -> &T {
-        &self.inner
-    }
-
-    #[cfg(feature = "downstream")]
-    pub(crate) fn into_inner(self) -> T {
-        self.inner
-    }
-
-    #[cfg(feature = "downstream")]
-    pub(crate) fn with_guard<GG>(self, guard: GG) -> TrackedIo<T, F, GG> {
-        TrackedIo {
-            inner: self.inner,
-            inc: self.inc,
-            _guard: Some(guard),
-        }
-    }
-}
-
-impl<R: AsyncRead + Unpin, F: Fn(u64) + Unpin, G: Unpin> AsyncRead for TrackedIo<R, F, G> {
+impl<R: AsyncRead + Unpin, F: Fn(u64) + Unpin> AsyncRead for TrackedIo<R, F> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -157,7 +117,7 @@ impl<R: AsyncRead + Unpin, F: Future> AsyncRead for StoppableRead<R, F> {
     }
 }
 
-impl<W: AsyncWrite + Unpin, F: Fn(u64) + Unpin, G: Unpin> AsyncWrite for TrackedIo<W, F, G> {
+impl<W: AsyncWrite + Unpin, F: Fn(u64) + Unpin> AsyncWrite for TrackedIo<W, F> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
