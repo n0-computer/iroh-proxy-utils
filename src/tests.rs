@@ -1216,15 +1216,20 @@ async fn send_raw_to_upstream(
     head: &str,
 ) -> Result<(HttpResponse, Vec<u8>)> {
     let endpoint = bind_endpoint().await?;
-    let connection = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
-    let (mut send, recv) = connection.open_bi().await.anyerr()?;
-    send.write_all(head.as_bytes()).await.anyerr()?;
-    send.finish().anyerr()?;
-    let mut recv = Prebuffered::new(recv, 8192);
-    let response = HttpResponse::read(&mut recv).await?;
-    let mut body = Vec::new();
-    recv.read_to_end(&mut body).await?;
-    Ok((response, body))
+    let exchange = async {
+        let connection = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
+        let (mut send, recv) = connection.open_bi().await.anyerr()?;
+        send.write_all(head.as_bytes()).await.anyerr()?;
+        send.finish().anyerr()?;
+        let mut recv = Prebuffered::new(recv, 8192);
+        let response = HttpResponse::read(&mut recv).await?;
+        let mut body = Vec::new();
+        recv.read_to_end(&mut body).await?;
+        Ok((response, body))
+    };
+    let exchanged = exchange.await;
+    endpoint.close().await;
+    exchanged
 }
 
 /// A refused upgrade forwards its body, of any framing, and its mapped `Location`.
