@@ -81,7 +81,7 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default time an idle connection to an upstream proxy stays open.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Proxy that accepts TCP connections and forwards them over iroh.
 ///
@@ -148,7 +148,7 @@ impl DownstreamProxy {
         self
     }
 
-    /// Sets how long a connection to an upstream proxy may stay idle, 5 s by default.
+    /// Sets how long a connection to an upstream proxy may stay idle, 30 s by default.
     ///
     /// The connection closes once no request has used it for this long.
     /// `None` keeps idle connections open.
