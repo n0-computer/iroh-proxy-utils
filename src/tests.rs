@@ -4532,6 +4532,20 @@ async fn test_downstream_forwards_the_h2_authority_as_host() -> Result {
 
 #[tokio::test]
 #[traced_test]
+async fn test_downstream_forwards_the_uri_authority_without_userinfo() -> Result {
+    for version in [http::Version::HTTP_11, http::Version::HTTP_2] {
+        let request = http::Request::get("http://demo:sample@visitor.example:8080/path")
+            .version(version)
+            .body(http_body_util::Empty::new())
+            .anyerr()?;
+        let host = forwarded_host_at_origin(true, request).await?;
+        assert_eq!(host.as_deref(), Some("visitor.example:8080"), "{version:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_downstream_replaces_a_client_forwarded_host() -> Result {
     for (is_enabled, expected) in [(true, Some("visitor.example")), (false, None)] {
         for version in [http::Version::HTTP_11, http::Version::HTTP_2] {

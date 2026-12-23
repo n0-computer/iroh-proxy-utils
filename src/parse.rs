@@ -428,14 +428,15 @@ impl HttpRequest {
     /// Sets the request target URI and updates the `Host` header.
     ///
     /// Sets `X-Forwarded-Host` to the original `Host`, or to the original URI
-    /// authority if there is no `Host`. For HTTP/2 the URI authority comes
-    /// first. Removes `X-Forwarded-Host` if there is neither.
+    /// authority without its userinfo if there is no `Host`. For HTTP/2 the
+    /// URI authority comes first. Removes `X-Forwarded-Host` if there is
+    /// neither.
     pub fn set_target(&mut self, target: Uri) -> Result<&mut Self, InvalidHeaderValue> {
         let host = self.headers.remove(header::HOST);
         let authority = self
             .uri
             .authority()
-            .map(|authority| HeaderValue::from_str(authority.as_str()))
+            .map(|authority| HeaderValue::from_str(strip_userinfo(authority)))
             .transpose()?;
         let original_host = match self.version >= Version::HTTP_2 {
             true => authority.or(host),

@@ -386,8 +386,9 @@ impl DownstreamProxy {
     /// forward an `https` request to an origin with `Origin::with_tls`, or it
     /// gets 502 Bad Gateway.
     ///
-    /// `X-Forwarded-Host` gets the original `Host`, or the URI authority if
-    /// there is no `Host`. For HTTP/2 the URI authority comes first.
+    /// `X-Forwarded-Host` gets the original `Host`, or the URI authority
+    /// without its userinfo if there is no `Host`. For HTTP/2 the URI
+    /// authority comes first.
     /// [`Self::with_forwarded_host`] turns this off. The caller filters the
     /// client's other forwarded headers, and no `X-Forwarded-For` or `Via` is
     /// added.
