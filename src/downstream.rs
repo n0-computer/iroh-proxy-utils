@@ -417,7 +417,7 @@ impl DownstreamProxy {
     /// with the destination's authority. An `https` request URI keeps its
     /// scheme, and any other becomes `http`. The upstream's resolver must
     /// forward an `https` request to an origin with `Origin::with_tls`, or it
-    /// gets 502 Bad Gateway.
+    /// gets 500 Internal Server Error.
     ///
     /// `X-Forwarded-Host` gets the original `Host`, or the URI authority
     /// without its userinfo if there is no `Host`. For HTTP/2 the URI
