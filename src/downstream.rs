@@ -652,8 +652,13 @@ impl DownstreamProxy {
         let response = if let Some(upgrade_fut) = upgrade {
             // For upgrade requests: First read the response to see if the upgrade was accepted.
             // Only then forward the request body as upgrade stream.
-            let response = self.read_response_head(&mut upstream_recv, std::future::ready(()));
-            let mut response = response.await?;
+            let mut response = match is_connect && !is_h2_extended_connect {
+                true => read_response(&mut upstream_recv).await?,
+                false => {
+                    let sent = std::future::ready(());
+                    self.read_response_head(&mut upstream_recv, sent).await?
+                }
+            };
             debug!(status = %response.status, "read connect response");
 
             let is_ok = match is_h2_extended_connect {

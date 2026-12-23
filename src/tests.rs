@@ -401,6 +401,20 @@ impl OriginResolver for Remap {
     }
 }
 
+/// Origin resolver that forwards every request to its target after a delay.
+struct AcceptLater(Duration);
+
+impl OriginResolver for AcceptLater {
+    async fn resolve(
+        &self,
+        remote_id: EndpointId,
+        req: &HttpProxyRequest,
+    ) -> Result<Resolution, Deny> {
+        tokio::time::sleep(self.0).await;
+        AcceptAll.resolve(remote_id, req).await
+    }
+}
+
 /// Origin resolver that answers every request with an empty 200 OK.
 struct RespondDirectly;
 
@@ -4179,6 +4193,41 @@ async fn test_send_request_times_out_after_the_request() -> Result {
         .await?;
     upload.await.anyerr()?;
     assert_eq!(response.status(), StatusCode::OK);
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_response_head_timeout_spares_tunnels() -> Result {
+    let upstream = UpstreamProxy::new(AcceptLater(Duration::from_millis(400)));
+    let router = spawn_router(upstream).await?;
+    let (echo_addr, _echo_task) = spawn_echo_server().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
+    let proxy = DownstreamProxy::new(bind_endpoint().await?)
+        .with_response_head_timeout(Some(Duration::from_millis(100)));
+    let forward = StaticForwardProxy::new(router.endpoint().id());
+    let mode = ProxyMode::Http(HttpProxyOpts::new(forward));
+    let listener = TcpListener::bind("localhost:0").await?;
+    let proxy_addr = listener.local_addr()?;
+    let _proxy_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        proxy.forward_tcp_listener(listener, mode).await
+    }));
+
+    let mut tunnel = create_http_connect_tunnel(proxy_addr, echo_addr, None).await?;
+    tunnel.write_all(b"ping").await?;
+    let mut buf = [0u8; 4];
+    tunnel.read_exact(&mut buf).await?;
+    assert_eq!(&buf, b"ping");
+    drop(tunnel);
+
+    let client = proxied_client(proxy_addr)?;
+    let res = client
+        .get(format!("http://{origin_addr}/"))
+        .send()
+        .await
+        .anyerr()?;
+    assert_eq!(res.status(), StatusCode::GATEWAY_TIMEOUT);
     router.shutdown().await.anyerr()?;
     Ok(())
 }
