@@ -57,7 +57,10 @@ use crate::{
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType},
     traits::Prebufferable,
-    util::{HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedIo, finish_or_reset, forward_bidi},
+    util::{
+        HEADER_SECTION_MAX_LENGTH, Prebuffered, StoppableRead, TrackedIo, finish_or_reset,
+        forward_bidi,
+    },
 };
 
 pub(crate) mod metrics;
@@ -300,6 +303,8 @@ impl DownstreamProxy {
                 let mut conn = self.create_tunnel(destination).await?;
                 debug!(endpoint_id=%conn.conn.remote_id().fmt_short(), "tunnel established");
                 let metrics = &self.metrics;
+                // A quiet client would hold the tunnel after the upstream stops reading.
+                let tcp_recv = StoppableRead::new(tcp_recv, conn.send.stopped());
                 let mut tcp_recv =
                     TrackedIo::new(tcp_recv, inc_by_delta!(metrics, bytes_to_upstream));
                 let mut tcp_send =
@@ -602,7 +607,9 @@ impl DownstreamProxy {
             if is_ok {
                 spawn(async move {
                     let ConnectionLease { _permit, cancel } = lease;
-                    let forward = forward_hyper_upgrade(upgrade_fut, upstream_recv, upstream_send);
+                    let stopped = upstream_send.get_ref().stopped();
+                    let forward =
+                        forward_hyper_upgrade(upgrade_fut, upstream_recv, upstream_send, stopped);
                     let Some(result) = cancel.run_until_cancelled(forward).await else {
                         debug!("listener stopped, closing the upgraded connection");
                         return Ok(());
@@ -1159,11 +1166,14 @@ async fn forward_hyper_upgrade(
     upgrade_fut: OnUpgrade,
     mut upstream_recv: impl AsyncRead + Send + Unpin,
     mut upstream_send: impl AsyncWrite + Send + Unpin,
+    upstream_stopped: impl Future + Send,
 ) -> Result<()> {
     let upgraded = upgrade_fut.await.std_context("HTTP/1 upgrade failed")?;
     let upgraded = TokioIo::new(upgraded);
     // Split the upgraded connection for bidirectional copy
-    let (mut client_read, mut client_write) = tokio::io::split(upgraded);
+    let (client_read, mut client_write) = tokio::io::split(upgraded);
+    // A quiet client would hold the tunnel after the upstream stops reading.
+    let mut client_read = StoppableRead::new(client_read, upstream_stopped);
     forward_bidi(
         &mut client_read,
         &mut client_write,

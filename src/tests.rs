@@ -2673,6 +2673,99 @@ async fn test_stopped_listener_ends_its_upgraded_connections() -> Result {
     Ok(())
 }
 
+async fn open_tunnel(
+    proxy_addr: SocketAddr,
+    target: SocketAddr,
+    is_http: bool,
+) -> Result<TcpStream> {
+    let mut stream = TcpStream::connect(proxy_addr).await?;
+    if is_http {
+        let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+        stream.write_all(request.as_bytes()).await?;
+        assert_eq!(read_http_response(&mut stream).await?.0, 200);
+    }
+    Ok(stream)
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_idle_tunnels_free_their_connection_slot() -> Result {
+    let upstream =
+        UpstreamProxy::new(AcceptAll).with_tunnel_idle_timeout(Some(Duration::from_millis(300)));
+    let router = spawn_router(upstream).await?;
+    let upstream_id = router.endpoint().id();
+    let (echo_addr, _echo_task) = spawn_echo_server().await?;
+    let tcp = ProxyMode::Tcp(EndpointAuthority::new(
+        upstream_id,
+        Authority::from(echo_addr),
+    ));
+    let http = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
+    for (mode, is_http) in [(tcp, false), (http, true)] {
+        let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default())
+            .with_max_connections(NonZeroUsize::new(1));
+        let (proxy_addr, _proxy_task) = spawn_listener(proxy, mode).await?;
+        let mut first = open_tunnel(proxy_addr, echo_addr, is_http).await?;
+        let read = first
+            .read(&mut [0u8; 1])
+            .timeout(Duration::from_secs(5))
+            .await
+            .anyerr()?;
+        assert!(matches!(read, Ok(0) | Err(_)), "{is_http}");
+        let second = async {
+            let mut second = open_tunnel(proxy_addr, echo_addr, is_http).await?;
+            second.write_all(b"ping").await?;
+            second.read_exact(&mut [0u8; 4]).await?;
+            Ok::<_, AnyError>(())
+        };
+        second.timeout(Duration::from_secs(5)).await.anyerr()??;
+    }
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_tunnel_clients_send_after_the_origin_half_closes() -> Result {
+    let (router, upstream_id) = spawn_upstream_proxy().await?;
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let (received_tx, mut received_rx) = mpsc::channel(1);
+    let _origin_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            stream.shutdown().await.unwrap();
+            let mut received = Vec::new();
+            stream.read_to_end(&mut received).await.unwrap();
+            received_tx.send(received).await.unwrap();
+        }
+    }));
+    let tcp = ProxyMode::Tcp(EndpointAuthority::new(
+        upstream_id,
+        Authority::from(origin_addr),
+    ));
+    let http = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
+    for (mode, is_http) in [(tcp, false), (http, true)] {
+        let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+        let (proxy_addr, _proxy_task) = spawn_listener(proxy, mode).await?;
+        let mut stream = open_tunnel(proxy_addr, origin_addr, is_http).await?;
+        let read = stream
+            .read(&mut [0u8; 1])
+            .timeout(Duration::from_secs(5))
+            .await
+            .anyerr()??;
+        assert_eq!(read, 0, "{is_http}");
+        stream.write_all(b"late").await?;
+        stream.shutdown().await?;
+        let received = received_rx
+            .recv()
+            .timeout(Duration::from_secs(5))
+            .await
+            .anyerr()?;
+        assert_eq!(received.as_deref(), Some(&b"late"[..]), "{is_http}");
+    }
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 #[tokio::test]
 #[traced_test]
 async fn test_concurrent_requests() -> Result {

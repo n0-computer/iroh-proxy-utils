@@ -145,13 +145,11 @@ impl<R: AsyncRead + Unpin, F: Fn(u64) + Unpin, G: Unpin> AsyncRead for TrackedIo
 }
 
 /// A reader ending early once `stop` resolves.
-#[cfg(feature = "upstream")]
 pub(crate) struct StoppableRead<R, F> {
     inner: R,
     stop: Option<Pin<Box<F>>>,
 }
 
-#[cfg(feature = "upstream")]
 impl<R: AsyncRead + Unpin, F: Future> StoppableRead<R, F> {
     pub(crate) fn new(inner: R, stop: F) -> Self {
         Self {
@@ -161,7 +159,6 @@ impl<R: AsyncRead + Unpin, F: Future> StoppableRead<R, F> {
     }
 }
 
-#[cfg(feature = "upstream")]
 impl<R: AsyncRead + Unpin, F: Future> AsyncRead for StoppableRead<R, F> {
     fn poll_read(
         self: Pin<&mut Self>,
