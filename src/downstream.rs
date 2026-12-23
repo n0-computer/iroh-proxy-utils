@@ -13,7 +13,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header, uri::Scheme};
-use http_body_util::{BodyExt, Empty, StreamBody, combinators::BoxBody};
+use http_body_util::{BodyExt, Empty, Full, StreamBody, combinators::BoxBody};
 use hyper::{
     Request, Response,
     body::{Body, Frame, Incoming},
@@ -50,12 +50,15 @@ pub use self::opts::{
 use crate::{
     ALPN, Authority, Deny, inc_by_delta,
     parse::{
-        HttpRequest, HttpResponse, X_FORWARDED_HOST, filter_hop_by_hop_headers,
+        HttpRequest, HttpRequestKind, HttpResponse, X_FORWARDED_HOST, answer_max_forwards,
         filter_hop_by_hop_request_headers, is_chunked, is_supported_upgrade, list_items,
         response_has_content, set_upgrade, strip_userinfo, upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType},
-    util::{HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedIo, finish_or_reset, forward_bidi},
+    util::{
+        HEADER_SECTION_MAX_LENGTH, Prebuffered, StoppableRead, TrackedIo, finish_or_reset,
+        forward_bidi, reset_on_error,
+    },
 };
 
 pub(crate) mod metrics;
@@ -63,10 +66,13 @@ pub use self::metrics::DownstreamMetrics;
 pub(crate) mod opts;
 
 /// Time allowed to open a stream on a connection to an upstream proxy.
-const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
 /// The GUID a WebSocket key is hashed with, per RFC 6455 Section 1.3.
 const WEBSOCKET_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// The pseudonym of the downstream proxy in `Via`.
+const VIA_PSEUDONYM: &str = "iroh-proxy";
 
 /// Time a client has to pick a protocol and send a request head, hyper's default.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -153,8 +159,9 @@ impl DownstreamProxy {
 
     /// Sets how many client connections the listeners serve at once, unlimited by default.
     ///
-    /// A connection beyond the cap waits in the listen backlog until another
-    /// one closes. A CONNECT tunnel or WebSocket keeps its connection open
+    /// A connection beyond the cap waits until another one closes. Each
+    /// listener accepts a single such connection, and the rest wait in its
+    /// listen backlog. A CONNECT tunnel or WebSocket keeps its connection open
     /// until it ends. `None` removes the cap.
     pub fn with_max_connections(mut self, max: Option<NonZeroUsize>) -> Self {
         self.connections =
@@ -177,10 +184,7 @@ impl DownstreamProxy {
         &self,
         destination: &EndpointAuthority,
     ) -> Result<TunnelClientStreams, ProxyError> {
-        let (conn, mut send, recv) = self
-            .connect(destination.endpoint_id)
-            .await
-            .map_err(ProxyError::gateway_timeout)?;
+        let (conn, mut send, recv) = self.connect(destination.endpoint_id).await?;
         send.write_all(destination.authority.to_connect_request().as_bytes())
             .await?;
         let mut recv = Prebuffered::new(recv, HEADER_SECTION_MAX_LENGTH);
@@ -204,8 +208,8 @@ impl DownstreamProxy {
         let _cancel_guard = cancel_token.clone().drop_guard();
         let mut id = 0;
         loop {
-            let permit = self.acquire_connection().await?;
             let (stream, addr) = listener.accept().await?;
+            let permit = self.acquire_connection().await?;
             let span = error_span!("tcp-accept", id);
             let addr = SrcAddr::Tcp(addr);
             let cancel_token = cancel_token.child_token();
@@ -227,8 +231,8 @@ impl DownstreamProxy {
         let _cancel_guard = cancel_token.clone().drop_guard();
         let mut id = 0;
         loop {
-            let permit = self.acquire_connection().await?;
             let (stream, addr) = listener.accept().await?;
+            let permit = self.acquire_connection().await?;
             let addr = SrcAddr::Unix(addr.into());
             let span = error_span!("uds-accept", id);
             let cancel_token = cancel_token.child_token();
@@ -242,8 +246,8 @@ impl DownstreamProxy {
         let Some(connections) = &self.connections else {
             return Ok(None);
         };
-        // A connection beyond the cap waits in the listen backlog and costs no task.
-        // The kernel refuses clients once the backlog is full.
+        // Listeners accept first, so an idle one holds no slot. A connection
+        // beyond the cap waits here without a task, and later ones in the backlog.
         let permit = connections.clone().acquire_owned().await.anyerr()?;
         Ok(Some(permit))
     }
@@ -258,16 +262,16 @@ impl DownstreamProxy {
         permit: Option<OwnedSemaphorePermit>,
     ) {
         let this = self.clone();
+        let lease = ConnectionLease {
+            _permit: permit.map(Arc::new),
+            cancel: cancel_token.clone(),
+        };
         tokio::spawn(
             cancel_token
                 .child_token()
                 .run_until_cancelled_owned(async move {
                     debug!(%client_addr, "accepted connection");
-                    let permit = permit.map(Arc::new);
-                    if let Err(err) = this
-                        .forward_stream(client_addr, stream, &mode, permit)
-                        .await
-                    {
+                    if let Err(err) = this.forward_stream(client_addr, stream, &mode, lease).await {
                         warn!("failed to handle connection: {err:#}");
                     }
                 })
@@ -282,13 +286,13 @@ impl DownstreamProxy {
     /// For [`ProxyMode::Tcp`], this creates a CONNECT tunnel to the configured upstream and authority, and forwards the TCP
     /// stream without parsing anything.
     ///
-    /// An upgraded connection outlives this call, so it holds a share of `permit` itself.
+    /// An upgraded connection outlives this call, so it holds a clone of `lease` itself.
     async fn forward_stream(
         &self,
         src_addr: SrcAddr,
         mut stream: impl SplittableStream + 'static,
         mode: &ProxyMode,
-        permit: Option<Arc<OwnedSemaphorePermit>>,
+        lease: ConnectionLease,
     ) -> Result<()> {
         match mode {
             ProxyMode::Tcp(destination) => {
@@ -298,13 +302,16 @@ impl DownstreamProxy {
                 let mut conn = self.create_tunnel(destination).await?;
                 debug!(endpoint_id=%conn.conn.remote_id().fmt_short(), "tunnel established");
                 let metrics = &self.metrics;
+                // A quiet client would hold the tunnel after the upstream stops reading.
+                let tcp_recv = StoppableRead::new(tcp_recv, conn.send.stopped());
                 let mut tcp_recv =
                     TrackedIo::new(tcp_recv, inc_by_delta!(metrics, bytes_to_upstream));
                 let mut tcp_send =
                     TrackedIo::new(tcp_send, inc_by_delta!(metrics, bytes_from_upstream));
-                forward_bidi(&mut tcp_recv, &mut tcp_send, &mut conn.recv, &mut conn.send)
-                    .await
-                    .map_err(ProxyError::io)?;
+                let forwarded =
+                    forward_bidi(&mut tcp_recv, &mut tcp_send, &mut conn.recv, &mut conn.send)
+                        .await;
+                reset_on_error(&mut conn.send, forwarded).map_err(ProxyError::io)?;
                 outcome.complete();
                 Ok(())
             }
@@ -314,11 +321,9 @@ impl DownstreamProxy {
                     let this = self.clone();
                     let opts = opts.clone();
                     let src_addr = src_addr.clone();
-                    let permit = permit.clone();
+                    let lease = lease.clone();
                     async move {
-                        let res = match this
-                            .handle_hyper_request(src_addr, req, &opts, permit)
-                            .await
+                        let res = match this.handle_hyper_request(src_addr, req, &opts, lease).await
                         {
                             Ok(res) => res,
                             Err(err) => {
@@ -354,9 +359,12 @@ impl DownstreamProxy {
         let conn = self.pool.get_or_connect(destination).await.map_err(|err| {
             let error_type = match err {
                 PoolConnectError::Timeout { .. } => ProxyErrorType::ConnectionTimeout,
+                PoolConnectError::TooManyConnections { .. } => {
+                    ProxyErrorType::ConnectionLimitReached
+                }
                 _ => ProxyErrorType::DestinationUnavailable,
             };
-            ProxyError::with_cause(StatusCode::GATEWAY_TIMEOUT, error_type, anyerr!(err))
+            ProxyError::with_cause(error_type.gateway_status(), error_type, anyerr!(err))
         })?;
         // The upstream limits concurrent streams, so `open_bi` waits while all are in use.
         let (send, recv) = conn
@@ -364,9 +372,9 @@ impl DownstreamProxy {
             .timeout(OPEN_STREAM_TIMEOUT)
             .await
             .map_err(|_| {
-                let error_type = ProxyErrorType::ConnectionTimeout;
-                let err = anyerr!("timed out opening a stream");
-                ProxyError::with_cause(StatusCode::GATEWAY_TIMEOUT, error_type, err)
+                let error_type = ProxyErrorType::ConnectionLimitReached;
+                let err = anyerr!("timed out waiting for a free stream");
+                ProxyError::with_cause(StatusCode::SERVICE_UNAVAILABLE, error_type, err)
             })?
             .map_err(|err| {
                 let error_type = ProxyErrorType::ConnectionTerminated;
@@ -384,17 +392,18 @@ impl DownstreamProxy {
     /// forward an `https` request to an origin with `Origin::with_tls`, or it
     /// gets 502 Bad Gateway.
     ///
-    /// `X-Forwarded-Host` gets the original `Host`, or the URI authority if
-    /// there is no `Host`. For HTTP/2 the URI authority comes first.
+    /// `X-Forwarded-Host` gets the original `Host`, or the URI authority
+    /// without its userinfo if there is no `Host`. For HTTP/2 the URI
+    /// authority comes first.
     /// [`Self::with_forwarded_host`] turns this off. The caller filters the
     /// client's other forwarded headers, and no `X-Forwarded-For` or `Via` is
     /// added.
     ///
     /// A WebSocket handshake, also as an HTTP/2 extended CONNECT, is joined
-    /// with the upstream once the upstream accepts it. Other upgrades go out
-    /// as ordinary requests. The join needs hyper's `OnUpgrade` extension. A
-    /// hyper server sets it when upgrades are enabled. Use
-    /// [`Self::create_tunnel`] for CONNECT tunnels.
+    /// with the upstream once the upstream accepts it. Other upgrades, and
+    /// handshakes with a body, go out as ordinary requests. The join needs
+    /// hyper's `OnUpgrade` extension. A hyper server sets it when upgrades are
+    /// enabled. Use [`Self::create_tunnel`] for CONNECT tunnels.
     ///
     /// Refusals from the upstream, such as 403 Forbidden from its resolver,
     /// arrive as responses with an RFC 9209 `Proxy-Status`.
@@ -435,7 +444,8 @@ impl DownstreamProxy {
         if !self.is_host_forwarded {
             request.headers.remove(X_FORWARDED_HOST);
         }
-        self.forward_request(destination.endpoint_id, request, body, upgrade, flags, None)
+        let (destination, lease) = (destination.endpoint_id, ConnectionLease::default());
+        self.forward_request(destination, request, body, upgrade, flags, lease)
             .await
     }
 
@@ -444,7 +454,7 @@ impl DownstreamProxy {
         src_addr: SrcAddr,
         request: Request<Incoming>,
         opts: &HttpProxyOpts,
-        permit: Option<Arc<OwnedSemaphorePermit>>,
+        lease: ConnectionLease,
     ) -> Result<Response<ResponseBody>, ProxyError> {
         // The headers, userinfo and path may hold credentials, so logs leave them out.
         let authority = request.uri().authority().map(strip_userinfo);
@@ -459,6 +469,11 @@ impl DownstreamProxy {
         let (mut request, body, upgrade, flags) = split_request(request).inspect_err(|_| {
             self.metrics.requests_denied.inc();
         })?;
+        // A forward proxy names itself in the responses it forwards (RFC 9110 Section 7.6.3).
+        let is_forward = matches!(
+            request.classify(),
+            Ok(HttpRequestKind::Tunnel | HttpRequestKind::Http1Absolute)
+        );
         let destination = opts
             .request_handler
             .handle_request(src_addr, &mut request)
@@ -468,12 +483,21 @@ impl DownstreamProxy {
             })?;
         // A client sends `Proxy-Authorization` for this proxy, so it stays here.
         request.headers.remove(header::PROXY_AUTHORIZATION);
+        let (method, uri) = (&request.method, &request.uri);
+        if let Some(answer) =
+            answer_max_forwards(method, uri, request.version, &mut request.headers)
+        {
+            return Ok(answer.map(|body| Full::new(body).map_err(infallible_to_io).boxed()));
+        }
 
         let mut response = self
-            .forward_request(destination, request, body, upgrade, flags, permit)
+            .forward_request(destination, request, body, upgrade, flags, lease)
             .await?;
         if !opts.is_proxy_status_enabled {
             response.headers_mut().remove(PROXY_STATUS);
+        }
+        if is_forward && let Ok(via) = HeaderValue::try_from(format!("HTTP/1.1 {VIA_PSEUDONYM}")) {
+            response.headers_mut().append(header::VIA, via);
         }
         Ok(response)
     }
@@ -512,8 +536,8 @@ impl DownstreamProxy {
     /// Writes `request` to a new stream to `destination` and reads the response.
     ///
     /// Counts the request as accepted, and any return before the response
-    /// ends as failed. An upgrade holds the listener's connection `permit`
-    /// until it ends.
+    /// ends as failed. An upgrade holds `lease` until it ends, and ends when
+    /// the lease's listener stops.
     async fn forward_request<B>(
         &self,
         destination: EndpointId,
@@ -521,7 +545,7 @@ impl DownstreamProxy {
         body: B,
         upgrade: Option<OnUpgrade>,
         flags: RequestFlags,
-        permit: Option<Arc<OwnedSemaphorePermit>>,
+        lease: ConnectionLease,
     ) -> Result<Response<ResponseBody>, ProxyError>
     where
         B: Body<Data = Bytes> + Send + 'static,
@@ -587,20 +611,26 @@ impl DownstreamProxy {
             if let Some(accept) = websocket_accept.as_ref().filter(|_| is_ok) {
                 check_websocket_handshake(&request.headers, &response.headers, accept)?;
                 response.status = StatusCode::OK;
-                filter_hop_by_hop_headers(&mut response.headers);
                 response.headers.remove(header::SEC_WEBSOCKET_ACCEPT);
             } else if is_h2_extended_connect && response.status.is_success() {
                 // An extended CONNECT client reads any 2xx as an open tunnel.
-                return Err(ProxyError::protocol_error(anyerr!(
-                    "origin answered the upgrade with {}",
-                    response.status
-                )));
+                let err = anyerr!("origin answered the upgrade with {}", response.status);
+                return Err(ProxyError::upgrade_failed(err));
             }
+            let is_switch = is_ok && response.status == StatusCode::SWITCHING_PROTOCOLS;
+            filter_hop_by_hop_request_headers(&mut response.headers, is_switch);
 
             if is_ok {
                 spawn(async move {
-                    let _permit = permit;
-                    forward_hyper_upgrade(upgrade_fut, upstream_recv, upstream_send).await?;
+                    let ConnectionLease { _permit, cancel } = lease;
+                    let stopped = upstream_send.get_ref().stopped();
+                    let forward =
+                        forward_hyper_upgrade(upgrade_fut, upstream_recv, upstream_send, stopped);
+                    let Some(result) = cancel.run_until_cancelled(forward).await else {
+                        debug!("listener stopped, closing the upgraded connection");
+                        return Ok(());
+                    };
+                    result?;
                     outcome.complete();
                     Ok::<_, AnyError>(())
                 });
@@ -613,7 +643,8 @@ impl DownstreamProxy {
             // For non-upgrade requests: Forward the body and read the response concurrently.
             // The upload ends with the response, or with this future if it is dropped first.
             let upload = spawn_upload(body, upstream_send);
-            let response = read_response(&mut upstream_recv).await?;
+            let mut response = read_response(&mut upstream_recv).await?;
+            filter_hop_by_hop_request_headers(&mut response.headers, false);
             debug!(
                 status = %response.status,
                 "received response header from upstream"
@@ -643,7 +674,10 @@ fn split_request<B: Body>(
         ProxyError::with_cause(status, error_type, err)
     })?;
     let original_version = request.version();
-    let is_upgrade = upgrade_protocol(request.headers()).is_some();
+    // The headers of a direct request need not frame its body.
+    let body = request.body();
+    let has_body = !body.is_end_stream() && body.size_hint().exact() != Some(0);
+    let is_upgrade = !has_body && upgrade_protocol(request.headers()).is_some();
     if !is_upgrade {
         request.headers_mut().remove(header::UPGRADE);
     }
@@ -772,7 +806,7 @@ fn check_websocket_handshake(
         true => Ok(()),
         false => {
             let err = anyerr!("origin did not complete the WebSocket handshake");
-            Err(ProxyError::protocol_error(err))
+            Err(ProxyError::upgrade_failed(err))
         }
     }
 }
@@ -918,7 +952,6 @@ impl ProxyError {
         // Errors from `new` record no cause, so their status stands in for the cause.
         match self.response_status {
             Some(status) if status.is_client_error() => ProxyErrorType::from_refusal(status),
-            Some(StatusCode::GATEWAY_TIMEOUT) => ProxyErrorType::DestinationUnavailable,
             Some(StatusCode::BAD_GATEWAY) | None => ProxyErrorType::ConnectionTerminated,
             Some(_) => ProxyErrorType::ProxyInternalError,
         }
@@ -931,8 +964,11 @@ impl ProxyError {
         Self::with_cause(StatusCode::BAD_GATEWAY, error_type, source)
     }
 
-    fn gateway_timeout(source: impl Into<AnyError>) -> Self {
-        Self::new(Some(StatusCode::GATEWAY_TIMEOUT), source.into())
+    /// Creates a 502 Bad Gateway for an upgrade the origin did not complete.
+    #[track_caller]
+    fn upgrade_failed(source: impl Into<AnyError>) -> Self {
+        let error_type = ProxyErrorType::HttpUpgradeFailed;
+        Self::with_cause(StatusCode::BAD_GATEWAY, error_type, source)
     }
 
     fn bad_gateway(source: impl Into<AnyError>) -> Self {
@@ -955,6 +991,13 @@ struct ProxyErrorCause {
 
 /// Body of the responses the downstream proxy returns, as from [`DownstreamProxy::send_request`].
 pub type ResponseBody = BoxBody<Bytes, io::Error>;
+
+/// The connection slot a client holds on its listener, and the listener's cancellation.
+#[derive(Debug, Clone, Default)]
+struct ConnectionLease {
+    _permit: Option<Arc<OwnedSemaphorePermit>>,
+    cancel: CancellationToken,
+}
 
 /// The version and kind of a forwarded request, for metrics, logs and upgrade handling.
 #[derive(Debug, Clone, Copy)]
@@ -1109,19 +1152,23 @@ where
 async fn forward_hyper_upgrade(
     upgrade_fut: OnUpgrade,
     mut upstream_recv: impl AsyncRead + Send + Unpin,
-    mut upstream_send: impl AsyncWrite + Send + Unpin,
+    mut upstream_send: TrackedIo<SendStream, impl Fn(u64) + Send + Unpin, impl Send + Unpin>,
+    upstream_stopped: impl Future + Send,
 ) -> Result<()> {
     let upgraded = upgrade_fut.await.std_context("HTTP/1 upgrade failed")?;
     let upgraded = TokioIo::new(upgraded);
     // Split the upgraded connection for bidirectional copy
-    let (mut client_read, mut client_write) = tokio::io::split(upgraded);
-    forward_bidi(
+    let (client_read, mut client_write) = tokio::io::split(upgraded);
+    // A quiet client would hold the tunnel after the upstream stops reading.
+    let mut client_read = StoppableRead::new(client_read, upstream_stopped);
+    let forwarded = forward_bidi(
         &mut client_read,
         &mut client_write,
         &mut upstream_recv,
         &mut upstream_send,
     )
-    .await?;
+    .await;
+    reset_on_error(&mut upstream_send.into_inner(), forwarded)?;
     Ok(())
 }
 
@@ -1196,7 +1243,7 @@ mod tests {
                 ],
                 streaming_body(),
                 None,
-                None,
+                Some("chunked"),
             ),
             (Method::CONNECT, vec![], streaming_body(), None, None),
         ] {

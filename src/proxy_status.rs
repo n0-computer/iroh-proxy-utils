@@ -20,11 +20,9 @@ pub(crate) const PROXY_STATUS: HeaderName = HeaderName::from_static("proxy-statu
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[display(rename_all = "snake_case")]
 pub(crate) enum ProxyErrorType {
-    #[cfg(feature = "upstream")]
     ConnectionLimitReached,
     #[cfg(feature = "upstream")]
     ConnectionRefused,
-    #[cfg(feature = "downstream")]
     ConnectionTerminated,
     ConnectionTimeout,
     #[cfg(feature = "upstream")]
@@ -35,6 +33,9 @@ pub(crate) enum ProxyErrorType {
     HttpRequestError,
     #[cfg(feature = "upstream")]
     HttpResponseTimeout,
+    #[cfg(feature = "upstream")]
+    HttpResponseTransferCoding,
+    HttpUpgradeFailed,
     #[cfg(feature = "upstream")]
     ProxyConfigurationError,
     ProxyInternalError,
@@ -55,6 +56,18 @@ impl ProxyErrorType {
         }
     }
 
+    /// Returns the status of a response to a failure to reach the next hop.
+    ///
+    /// These are the statuses RFC 9209 recommends, except 502 for
+    /// `destination_unavailable`, as nginx answers.
+    pub(crate) fn gateway_status(self) -> StatusCode {
+        match self {
+            Self::ConnectionLimitReached => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ConnectionTimeout => StatusCode::GATEWAY_TIMEOUT,
+            _ => StatusCode::BAD_GATEWAY,
+        }
+    }
+
     /// Returns the error type of a failed TCP connect.
     #[cfg(feature = "upstream")]
     pub(crate) fn from_connect_error(err: &io::Error) -> Self {
@@ -72,7 +85,19 @@ impl ProxyErrorType {
     #[cfg(feature = "upstream")]
     pub(crate) fn from_client_error(err: &hyper_util::client::legacy::Error) -> Self {
         if !err.is_connect() {
-            return Self::HttpProtocolError;
+            let error = err
+                .source()
+                .and_then(|err| err.downcast_ref::<hyper::Error>());
+            let is_terminated = error.is_some_and(|err| {
+                err.is_incomplete_message()
+                    || err.is_canceled()
+                    || err.is_closed()
+                    || err.source().is_some_and(|err| err.is::<io::Error>())
+            });
+            return match is_terminated {
+                true => Self::ConnectionTerminated,
+                false => Self::HttpProtocolError,
+            };
         }
         // `io::Error::source` skips its wrapped error, so the walk reads `io::Error::get_ref`.
         let mut causes =

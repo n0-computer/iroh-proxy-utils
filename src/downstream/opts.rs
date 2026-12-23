@@ -9,13 +9,12 @@ use n0_error::Result;
 
 use crate::{
     Deny,
-    downstream::{EndpointAuthority, ProxyError, ResponseBody, SrcAddr, infallible_to_io},
+    downstream::{
+        EndpointAuthority, ProxyError, ResponseBody, SrcAddr, VIA_PSEUDONYM, infallible_to_io,
+    },
     parse::{HttpRequest, parse_port},
-    proxy_status::{DOWNSTREAM_PROXY_NAME, PROXY_STATUS},
+    proxy_status::{DOWNSTREAM_PROXY_NAME, PROXY_STATUS, ProxyErrorType},
 };
-
-/// The pseudonym of the downstream proxy in `Via`.
-const VIA_PSEUDONYM: &str = "iroh-proxy";
 
 /// Configuration for the upstream connection pool.
 ///
@@ -104,6 +103,8 @@ impl HttpProxyOpts {
     }
 
     /// Returns the response to `err`, with a `Proxy-Status` if enabled and the responder set none.
+    ///
+    /// A 503 at a connection or stream limit also gets `Retry-After: 1`.
     pub(crate) async fn error_response(&self, err: &ProxyError) -> hyper::Response<ResponseBody> {
         let error_responder: &DynErrorResponder = match self.error_responder.as_ref() {
             Some(responder) => responder.as_ref(),
@@ -111,6 +112,13 @@ impl HttpProxyOpts {
         };
         let status = err.response_status().unwrap_or(StatusCode::BAD_GATEWAY);
         let mut response = error_responder.error_response(status).await;
+        // The upstream's own 503s carry the same value.
+        if err.proxy_error_type() == ProxyErrorType::ConnectionLimitReached {
+            response
+                .headers_mut()
+                .entry(header::RETRY_AFTER)
+                .or_insert(HeaderValue::from_static("1"));
+        }
         if self.is_proxy_status_enabled {
             response
                 .headers_mut()
@@ -230,6 +238,10 @@ impl RequestHandler for StaticForwardProxy {
 ///
 /// Transforms requests to absolute-form for forwarding to the upstream proxy,
 /// and adds `X-Forwarded-For` and `Via` headers.
+///
+/// Redirects from the origin keep the destination's authority, so a client
+/// following one leaves this proxy. The upstream turns them into paths for an
+/// origin with `Origin::with_relative_redirects`.
 pub struct StaticReverseProxy {
     destination: EndpointAuthority,
     allowed_hosts: Vec<String>,

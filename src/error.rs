@@ -7,6 +7,7 @@ use n0_error::AnyError;
 ///
 /// A `RequestHandler` or `OriginResolver` returns it to reject a request. The
 /// proxy answers with the status, or 500 for a status other than 4xx or 5xx.
+#[derive(Debug)]
 pub struct Deny {
     status: StatusCode,
     reason: AnyError,

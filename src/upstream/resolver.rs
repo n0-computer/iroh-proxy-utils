@@ -318,7 +318,8 @@ pub trait OriginResolver: Send + Sync {
     /// Returns a [`Resolution`] decision (forward to an origin, or respond
     /// directly) to allow the request, or a [`Deny`] to reject it. `req`
     /// arrives without hop-by-hop headers, except `Proxy-Authorization` and
-    /// those kept for a supported upgrade or a chunked body.
+    /// those kept for a supported upgrade or a chunked body. The proxy drops
+    /// the future once the downstream stops reading or its connection closes.
     fn resolve<'a>(
         &'a self,
         remote_id: EndpointId,

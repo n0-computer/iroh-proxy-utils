@@ -33,10 +33,19 @@ pub(crate) fn finish_or_reset<T>(send: &mut SendStream, result: Result<T>) -> Re
     }
 }
 
+/// Resets `send` if `result` is an error, so a cut-off tunnel does not arrive as complete.
+pub(crate) fn reset_on_error<T>(send: &mut SendStream, result: Result<T>) -> Result<T> {
+    if result.is_err() {
+        send.reset(VarInt::from_u32(0)).ok();
+    }
+    result
+}
+
 /// Copies data in both directions between a downstream and an upstream reader and writer.
 ///
 /// Shuts down each writer once its direction ends, and returns the bytes
-/// copied down-to-up and up-to-down.
+/// copied down-to-up and up-to-down. An error ends both directions without a
+/// shutdown, so callers can reset the streams.
 pub(crate) async fn forward_bidi(
     downstream_recv: &mut (impl AsyncRead + Send + Unpin),
     downstream_send: &mut (impl AsyncWrite + Send + Unpin),
@@ -44,23 +53,24 @@ pub(crate) async fn forward_bidi(
     upstream_send: &mut (impl AsyncWrite + Send + Unpin),
 ) -> Result<(u64, u64)> {
     let start = n0_future::time::Instant::now();
-    let (r1, r2) = tokio::join!(
+    tokio::try_join!(
         async {
-            let res = tokio::io::copy(downstream_recv, upstream_send).await;
+            let copied = tokio::io::copy(downstream_recv, upstream_send)
+                .await
+                .context("failed to copy down-to-up")?;
             upstream_send.shutdown().await.ok();
-            trace!(?res, elapsed=?start.elapsed(), "forward down-to-up finished");
-            res
+            trace!(copied, elapsed=?start.elapsed(), "forward down-to-up finished");
+            Ok(copied)
         },
         async {
-            let res = tokio::io::copy(upstream_recv, downstream_send).await;
+            let copied = tokio::io::copy(upstream_recv, downstream_send)
+                .await
+                .context("failed to copy up-to-down")?;
             downstream_send.shutdown().await.ok();
-            trace!(?res, elapsed=?start.elapsed(), "forward up-to-down finished");
-            res
+            trace!(copied, elapsed=?start.elapsed(), "forward up-to-down finished");
+            Ok(copied)
         }
-    );
-    let r1 = r1.context("failed to copy down-to-up")?;
-    let r2 = r2.context("failed to copy up-to-down")?;
-    Ok((r1, r2))
+    )
 }
 
 /// An I/O wrapper reporting the bytes read from or written to `inner` via `inc`.
@@ -122,13 +132,11 @@ impl<R: AsyncRead + Unpin, F: Fn(u64) + Unpin, G: Unpin> AsyncRead for TrackedIo
 }
 
 /// A reader ending early once `stop` resolves.
-#[cfg(feature = "upstream")]
 pub(crate) struct StoppableRead<R, F> {
     inner: R,
     stop: Option<Pin<Box<F>>>,
 }
 
-#[cfg(feature = "upstream")]
 impl<R: AsyncRead + Unpin, F: Future> StoppableRead<R, F> {
     pub(crate) fn new(inner: R, stop: F) -> Self {
         Self {
@@ -138,7 +146,6 @@ impl<R: AsyncRead + Unpin, F: Future> StoppableRead<R, F> {
     }
 }
 
-#[cfg(feature = "upstream")]
 impl<R: AsyncRead + Unpin, F: Future> AsyncRead for StoppableRead<R, F> {
     fn poll_read(
         self: Pin<&mut Self>,

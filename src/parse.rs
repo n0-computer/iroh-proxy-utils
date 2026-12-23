@@ -3,6 +3,10 @@ use std::{
     str::FromStr,
 };
 
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+use bytes::Bytes;
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+use http::Response;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version,
     header::{self, AsHeaderName, InvalidHeaderValue},
@@ -174,6 +178,14 @@ impl Authority {
             true => self.host.clone(),
             false => self.to_string(),
         }
+    }
+
+    /// Returns `uri` with `scheme` and this authority, without the scheme's default port.
+    fn to_absolute_uri(&self, scheme: Scheme, uri: &Uri) -> Result<Uri> {
+        let mut parts = uri.clone().into_parts();
+        parts.authority = Some(self.to_uri_authority(&scheme).parse().anyerr()?);
+        parts.scheme = Some(scheme);
+        Uri::from_parts(parts).anyerr()
     }
 
     #[cfg(feature = "downstream")]
@@ -409,14 +421,15 @@ impl HttpRequest {
     /// Sets the request target URI and updates the `Host` header.
     ///
     /// Sets `X-Forwarded-Host` to the original `Host`, or to the original URI
-    /// authority if there is no `Host`. For HTTP/2 the URI authority comes
-    /// first. Removes `X-Forwarded-Host` if there is neither.
+    /// authority without its userinfo if there is no `Host`. For HTTP/2 the
+    /// URI authority comes first. Removes `X-Forwarded-Host` if there is
+    /// neither.
     pub fn set_target(&mut self, target: Uri) -> Result<&mut Self, InvalidHeaderValue> {
         let host = self.headers.remove(header::HOST);
         let authority = self
             .uri
             .authority()
-            .map(|authority| HeaderValue::from_str(authority.as_str()))
+            .map(|authority| HeaderValue::from_str(strip_userinfo(authority)))
             .transpose()?;
         let original_host = match self.version >= Version::HTTP_2 {
             true => authority.or(host),
@@ -448,10 +461,7 @@ impl HttpRequest {
         scheme: Scheme,
         authority: Authority,
     ) -> Result<&mut Self> {
-        let mut parts = self.uri.clone().into_parts();
-        parts.authority = Some(authority.to_uri_authority(&scheme).parse().anyerr()?);
-        parts.scheme = Some(scheme);
-        let uri = Uri::from_parts(parts).anyerr()?;
+        let uri = authority.to_absolute_uri(scheme, &self.uri)?;
         self.set_target(uri).anyerr()?;
         Ok(self)
     }
@@ -461,28 +471,9 @@ impl HttpRequest {
         &self,
         writer: &mut (impl AsyncWrite + Send + Unpin),
     ) -> io::Result<()> {
-        let Self {
-            method,
-            uri,
-            headers,
-            ..
-        } = self;
-        writer.write_all(method.as_str().as_bytes()).await?;
-        writer.write_all(b" ").await?;
-        if let Some(s) = uri.scheme() {
-            writer.write_all(s.as_str().as_bytes()).await?;
-            writer.write_all(b"://").await?;
-        }
-        if let Some(s) = uri.authority() {
-            writer.write_all(s.as_str().as_bytes()).await?;
-        }
-        writer.write_all(uri.path().as_bytes()).await?;
-        if let Some(s) = uri.query() {
-            writer.write_all(b"?").await?;
-            writer.write_all(s.as_bytes()).await?;
-        }
-        writer.write_all(b" HTTP/1.1\r\n").await?;
-        write_header_section(writer, headers).await
+        let request_line = format!("{} {} HTTP/1.1\r\n", self.method, self.uri);
+        writer.write_all(request_line.as_bytes()).await?;
+        write_header_section(writer, &self.headers).await
     }
 }
 
@@ -566,13 +557,7 @@ impl HttpProxyRequest {
         match &mut self.kind {
             HttpProxyRequestKind::Tunnel { target } => *target = authority,
             HttpProxyRequestKind::Absolute { target, .. } => {
-                let mut parts = target.clone().into_parts();
-                parts.authority = Some(authority.to_uri_authority(&scheme).parse().anyerr()?);
-                parts.scheme = Some(scheme);
-                if parts.path_and_query.is_none() {
-                    parts.path_and_query = Some(http::uri::PathAndQuery::from_static("/"));
-                }
-                *target = Uri::from_parts(parts).anyerr()?;
+                *target = authority.to_absolute_uri(scheme, target)?;
             }
         }
         Ok(())
@@ -796,8 +781,6 @@ pub(crate) fn is_supported_upgrade(protocol: &str) -> bool {
 /// Any other upgrade is an ordinary request.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn upgrade_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
-    let lists_upgrade = list_items(headers, header::CONNECTION)
-        .any(|option| option.eq_ignore_ascii_case("upgrade"));
     // An upgrade's body goes out after the response, and an origin may answer only after it.
     let has_body = headers.contains_key(header::TRANSFER_ENCODING)
         || headers
@@ -807,7 +790,13 @@ pub(crate) fn upgrade_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
     let mut protocols = headers.get_all(header::UPGRADE).iter();
     let protocol = protocols.next().filter(|_| protocols.next().is_none())?;
     let is_supported = protocol.to_str().is_ok_and(is_supported_upgrade);
-    (lists_upgrade && !has_body && is_supported).then(|| protocol.clone())
+    (lists_upgrade(headers) && !has_body && is_supported).then(|| protocol.clone())
+}
+
+/// Returns whether the `Connection` fields of `headers` list the `upgrade` option.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn lists_upgrade(headers: &HeaderMap) -> bool {
+    list_items(headers, header::CONNECTION).any(|option| option.eq_ignore_ascii_case("upgrade"))
 }
 
 /// Returns whether `headers` mark a chunked body, the only transfer coding the proxies forward.
@@ -849,6 +838,54 @@ pub(crate) fn response_has_content(method: &Method, status: StatusCode) -> bool 
     method != Method::HEAD && !matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
 }
 
+/// Decrements `Max-Forwards` of a TRACE or OPTIONS, and returns the answer at 0.
+///
+/// RFC 9110 Section 7.6.2 asks this of every intermediary. A TRACE gets its
+/// head back as `message/http`, without credentials.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn answer_max_forwards(
+    method: &Method,
+    target: &Uri,
+    version: Version,
+    headers: &mut HeaderMap,
+) -> Option<Response<Bytes>> {
+    if method != Method::TRACE && method != Method::OPTIONS {
+        return None;
+    }
+    let max_forwards: u64 = headers
+        .get(header::MAX_FORWARDS)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()?;
+    if let Some(max_forwards) = max_forwards.checked_sub(1) {
+        headers.insert(header::MAX_FORWARDS, HeaderValue::from(max_forwards));
+        return None;
+    }
+    let mut response = Response::new(Bytes::new());
+    if method == Method::TRACE {
+        let credentials = [
+            header::AUTHORIZATION,
+            header::COOKIE,
+            header::PROXY_AUTHORIZATION,
+        ];
+        let mut echo = format!("{method} {target} {version:?}\r\n").into_bytes();
+        for (name, value) in headers
+            .iter()
+            .filter(|(name, _)| !credentials.contains(name))
+        {
+            echo.extend([name.as_str().as_bytes(), b": ", value.as_bytes(), b"\r\n"].concat());
+        }
+        echo.extend_from_slice(b"\r\n");
+        let content_type = HeaderValue::from_static("message/http");
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, content_type);
+        *response.body_mut() = Bytes::from(echo);
+    }
+    Some(response)
+}
+
 /// Sets `Connection: upgrade` and `Upgrade: protocol` in `headers`.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn set_upgrade(headers: &mut HeaderMap, protocol: HeaderValue) {
@@ -869,9 +906,9 @@ pub(crate) fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
 
 /// Removes the hop-by-hop headers except `Proxy-Authorization`, and `Upgrade` unless `is_upgrade`.
 ///
-/// A proxy calls this on a request it receives, before it sets its own headers.
-/// A chunked body keeps a single `chunked`, since between the proxies it marks
-/// a body ending at FIN.
+/// A proxy calls this on a request it receives, before it sets its own headers,
+/// and the downstream proxy on a response. A chunked body keeps a single
+/// `chunked`, since between the proxies it marks a body ending at FIN.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn filter_hop_by_hop_request_headers(headers: &mut HeaderMap, is_upgrade: bool) {
     // Transfer-Encoding overrides Content-Length, and the body ends at FIN upstream.
