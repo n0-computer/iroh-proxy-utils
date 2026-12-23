@@ -51,9 +51,8 @@ use crate::{
     ALPN, Authority, Deny, inc_by_delta,
     parse::{
         HttpRequest, HttpRequestKind, HttpResponse, X_FORWARDED_HOST, answer_max_forwards,
-        filter_hop_by_hop_headers, filter_hop_by_hop_request_headers, is_chunked,
-        is_supported_upgrade, list_items, response_has_content, set_upgrade, strip_userinfo,
-        upgrade_protocol,
+        filter_hop_by_hop_request_headers, is_chunked, is_supported_upgrade, list_items,
+        response_has_content, set_upgrade, strip_userinfo, upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType},
     util::{
@@ -612,13 +611,14 @@ impl DownstreamProxy {
             if let Some(accept) = websocket_accept.as_ref().filter(|_| is_ok) {
                 check_websocket_handshake(&request.headers, &response.headers, accept)?;
                 response.status = StatusCode::OK;
-                filter_hop_by_hop_headers(&mut response.headers);
                 response.headers.remove(header::SEC_WEBSOCKET_ACCEPT);
             } else if is_h2_extended_connect && response.status.is_success() {
                 // An extended CONNECT client reads any 2xx as an open tunnel.
                 let err = anyerr!("origin answered the upgrade with {}", response.status);
                 return Err(ProxyError::upgrade_failed(err));
             }
+            let is_switch = is_ok && response.status == StatusCode::SWITCHING_PROTOCOLS;
+            filter_hop_by_hop_request_headers(&mut response.headers, is_switch);
 
             if is_ok {
                 spawn(async move {
@@ -643,7 +643,8 @@ impl DownstreamProxy {
             // For non-upgrade requests: Forward the body and read the response concurrently.
             // The upload ends with the response, or with this future if it is dropped first.
             let upload = spawn_upload(body, upstream_send);
-            let response = read_response(&mut upstream_recv).await?;
+            let mut response = read_response(&mut upstream_recv).await?;
+            filter_hop_by_hop_request_headers(&mut response.headers, false);
             debug!(
                 status = %response.status,
                 "received response header from upstream"

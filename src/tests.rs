@@ -628,6 +628,48 @@ async fn test_proxies_answer_trace_and_options_at_max_forwards_zero() -> Result 
     Ok(())
 }
 
+/// An upstream answering every stream with a fixed response.
+#[derive(Debug, Clone)]
+struct CannedUpstream(&'static str);
+
+impl iroh::protocol::ProtocolHandler for CannedUpstream {
+    async fn accept(&self, connection: Connection) -> Result<(), iroh::protocol::AcceptError> {
+        while let Ok((mut send, recv)) = connection.accept_bi().await {
+            let mut recv = Prebuffered::new(recv, 8192);
+            HttpRequest::peek(&mut recv).await.ok();
+            send.write_all(self.0.as_bytes()).await.ok();
+            send.finish().ok();
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_downstream_drops_hop_by_hop_headers_of_upstream_responses() -> Result {
+    let response = "HTTP/1.1 200 OK\r\nConnection: x-hop\r\nX-Hop: 1\r\n\
+                    Keep-Alive: timeout=5\r\nProxy-Authenticate: Basic\r\n\
+                    X-End: 1\r\nContent-Length: 2\r\n\r\nok";
+    let router = Router::builder(bind_endpoint().await?)
+        .accept(ALPN, CannedUpstream(response))
+        .spawn();
+    let forward = StaticForwardProxy::new(router.endpoint().id());
+    let mode = ProxyMode::Http(HttpProxyOpts::new(forward));
+    let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
+
+    let client = proxied_client(proxy_addr)?;
+    let res = client.get("http://site.example/").send().await.anyerr()?;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-end"], "1");
+    for name in ["x-hop", "keep-alive", "proxy-authenticate"] {
+        assert!(!res.headers().contains_key(name), "{name}");
+    }
+    assert_eq!(res.text().await.anyerr()?, "ok");
+
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 /// HTTP forward proxy with CONNECT method for tunneling.
 #[tokio::test]
 #[traced_test]

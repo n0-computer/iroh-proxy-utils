@@ -906,9 +906,9 @@ pub(crate) fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
 
 /// Removes the hop-by-hop headers except `Proxy-Authorization`, and `Upgrade` unless `is_upgrade`.
 ///
-/// A proxy calls this on a request it receives, before it sets its own headers.
-/// A chunked body keeps a single `chunked`, since between the proxies it marks
-/// a body ending at FIN.
+/// A proxy calls this on a request it receives, before it sets its own headers,
+/// and the downstream proxy on a response. A chunked body keeps a single
+/// `chunked`, since between the proxies it marks a body ending at FIN.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn filter_hop_by_hop_request_headers(headers: &mut HeaderMap, is_upgrade: bool) {
     // Transfer-Encoding overrides Content-Length, and the body ends at FIN upstream.
