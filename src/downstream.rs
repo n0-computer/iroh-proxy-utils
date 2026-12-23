@@ -158,8 +158,9 @@ impl DownstreamProxy {
 
     /// Sets how many client connections the listeners serve at once, unlimited by default.
     ///
-    /// A connection beyond the cap waits in the listen backlog until another
-    /// one closes. A CONNECT tunnel or WebSocket keeps its connection open
+    /// A connection beyond the cap waits until another one closes. Each
+    /// listener accepts a single such connection, and the rest wait in its
+    /// listen backlog. A CONNECT tunnel or WebSocket keeps its connection open
     /// until it ends. `None` removes the cap.
     pub fn with_max_connections(mut self, max: Option<NonZeroUsize>) -> Self {
         self.connections =
@@ -209,8 +210,8 @@ impl DownstreamProxy {
         let _cancel_guard = cancel_token.clone().drop_guard();
         let mut id = 0;
         loop {
-            let permit = self.acquire_connection().await?;
             let (stream, addr) = listener.accept().await?;
+            let permit = self.acquire_connection().await?;
             let span = error_span!("tcp-accept", id);
             let addr = SrcAddr::Tcp(addr);
             let cancel_token = cancel_token.child_token();
@@ -232,8 +233,8 @@ impl DownstreamProxy {
         let _cancel_guard = cancel_token.clone().drop_guard();
         let mut id = 0;
         loop {
-            let permit = self.acquire_connection().await?;
             let (stream, addr) = listener.accept().await?;
+            let permit = self.acquire_connection().await?;
             let addr = SrcAddr::Unix(addr.into());
             let span = error_span!("uds-accept", id);
             let cancel_token = cancel_token.child_token();
@@ -247,8 +248,8 @@ impl DownstreamProxy {
         let Some(connections) = &self.connections else {
             return Ok(None);
         };
-        // A connection beyond the cap waits in the listen backlog and costs no task.
-        // The kernel refuses clients once the backlog is full.
+        // Listeners accept first, so an idle one holds no slot. A connection
+        // beyond the cap waits here without a task, and later ones in the backlog.
         let permit = connections.clone().acquire_owned().await.anyerr()?;
         Ok(Some(permit))
     }

@@ -2689,6 +2689,25 @@ async fn open_tunnel(
 
 #[tokio::test]
 #[traced_test]
+async fn test_idle_listener_leaves_the_connection_slot_free() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default())
+        .with_max_connections(NonZeroUsize::new(1));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
+    let (_idle_addr, _idle_task) = spawn_listener(proxy.clone(), mode.clone()).await?;
+    let (proxy_addr, _proxy_task) = spawn_listener(proxy, mode).await?;
+    let status = get_with_headers(proxy_addr, origin_addr, "")
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()??;
+    assert_eq!(status, 200);
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_idle_tunnels_free_their_connection_slot() -> Result {
     let upstream =
         UpstreamProxy::new(AcceptAll).with_tunnel_idle_timeout(Some(Duration::from_millis(300)));
