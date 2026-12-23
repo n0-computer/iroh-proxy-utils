@@ -116,8 +116,8 @@ const DEFAULT_MAX_TOTAL_STREAMS: usize = 512;
 /// Origins use plain HTTP unless the resolver returns one
 /// [with TLS](Origin::with_tls). TLS to origins is off until
 /// `with_origin_tls`, from the `origin-tls` feature, enables it. The proxy
-/// answers 502 Bad Gateway for a TLS origin while TLS is off, and for an
-/// `https` target forwarded to a plain origin.
+/// answers 500 Internal Server Error for a TLS origin while TLS is off, and
+/// for an `https` target forwarded to a plain origin.
 ///
 /// # Timeouts
 ///
@@ -430,11 +430,15 @@ impl UpstreamProxy {
         let (request_len, req) = match peeked {
             Ok(request) => request,
             Err(err) => {
-                let is_too_large = err
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|err| err.kind() == io::ErrorKind::OutOfMemory);
-                if is_too_large {
-                    let status = StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE;
+                // A read error means the downstream is gone or sent no full head.
+                let status = match err.downcast_ref::<io::Error>().map(io::Error::kind) {
+                    Some(io::ErrorKind::OutOfMemory) => {
+                        Some(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
+                    }
+                    Some(_) => None,
+                    None => Some(StatusCode::BAD_REQUEST),
+                };
+                if let Some(status) = status {
                     let error = ProxyErrorType::HttpRequestError;
                     downstream.refuse(status, error).await?;
                 }
@@ -594,7 +598,9 @@ impl UpstreamProxy {
                 };
                 if let Some(reason) = refusal {
                     let error = ProxyErrorType::ProxyConfigurationError;
-                    downstream.refuse(StatusCode::BAD_GATEWAY, error).await?;
+                    downstream
+                        .refuse(StatusCode::INTERNAL_SERVER_ERROR, error)
+                        .await?;
                     return Err(anyerr!(
                         "{reason} for {}://{}",
                         origin.scheme(),
@@ -881,7 +887,7 @@ async fn forward_response(
         }
         Ok(false) => {}
         Err(_) => {
-            let error = ProxyErrorType::HttpProtocolError;
+            let error = ProxyErrorType::HttpResponseTransferCoding;
             downstream.refuse(StatusCode::BAD_GATEWAY, error).await?;
             return Err(anyerr!("origin sent a transfer coding other than chunked"));
         }
@@ -896,7 +902,7 @@ async fn forward_response(
                 .eq_ignore_ascii_case(protocol.as_bytes())
         }) && switched.next().is_none();
         if !is_requested || !lists_upgrade(&head.headers) {
-            let error = ProxyErrorType::HttpProtocolError;
+            let error = ProxyErrorType::HttpUpgradeFailed;
             downstream.refuse(StatusCode::BAD_GATEWAY, error).await?;
             return Err(anyerr!(
                 "origin's 101 does not complete the requested upgrade"

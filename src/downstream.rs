@@ -598,10 +598,8 @@ impl DownstreamProxy {
                 response.headers.remove(header::SEC_WEBSOCKET_ACCEPT);
             } else if is_h2_extended_connect && response.status.is_success() {
                 // An extended CONNECT client reads any 2xx as an open tunnel.
-                return Err(ProxyError::protocol_error(anyerr!(
-                    "origin answered the upgrade with {}",
-                    response.status
-                )));
+                let err = anyerr!("origin answered the upgrade with {}", response.status);
+                return Err(ProxyError::upgrade_failed(err));
             }
 
             if is_ok {
@@ -789,7 +787,7 @@ fn check_websocket_handshake(
         true => Ok(()),
         false => {
             let err = anyerr!("origin did not complete the WebSocket handshake");
-            Err(ProxyError::protocol_error(err))
+            Err(ProxyError::upgrade_failed(err))
         }
     }
 }
@@ -944,6 +942,13 @@ impl ProxyError {
     #[track_caller]
     fn protocol_error(source: impl Into<AnyError>) -> Self {
         let error_type = ProxyErrorType::HttpProtocolError;
+        Self::with_cause(StatusCode::BAD_GATEWAY, error_type, source)
+    }
+
+    /// Creates a 502 Bad Gateway for an upgrade the origin did not complete.
+    #[track_caller]
+    fn upgrade_failed(source: impl Into<AnyError>) -> Self {
+        let error_type = ProxyErrorType::HttpUpgradeFailed;
         Self::with_cause(StatusCode::BAD_GATEWAY, error_type, source)
     }
 

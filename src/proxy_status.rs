@@ -23,7 +23,6 @@ pub(crate) enum ProxyErrorType {
     ConnectionLimitReached,
     #[cfg(feature = "upstream")]
     ConnectionRefused,
-    #[cfg(feature = "downstream")]
     ConnectionTerminated,
     ConnectionTimeout,
     #[cfg(feature = "upstream")]
@@ -34,6 +33,9 @@ pub(crate) enum ProxyErrorType {
     HttpRequestError,
     #[cfg(feature = "upstream")]
     HttpResponseTimeout,
+    #[cfg(feature = "upstream")]
+    HttpResponseTransferCoding,
+    HttpUpgradeFailed,
     #[cfg(feature = "upstream")]
     ProxyConfigurationError,
     ProxyInternalError,
@@ -83,7 +85,19 @@ impl ProxyErrorType {
     #[cfg(feature = "upstream")]
     pub(crate) fn from_client_error(err: &hyper_util::client::legacy::Error) -> Self {
         if !err.is_connect() {
-            return Self::HttpProtocolError;
+            let error = err
+                .source()
+                .and_then(|err| err.downcast_ref::<hyper::Error>());
+            let is_terminated = error.is_some_and(|err| {
+                err.is_incomplete_message()
+                    || err.is_canceled()
+                    || err.is_closed()
+                    || err.source().is_some_and(|err| err.is::<io::Error>())
+            });
+            return match is_terminated {
+                true => Self::ConnectionTerminated,
+                false => Self::HttpProtocolError,
+            };
         }
         // `io::Error::source` skips its wrapped error, so the walk reads `io::Error::get_ref`.
         let mut causes =

@@ -1688,6 +1688,16 @@ async fn test_upstream_answers_with_a_status_and_proxy_status() -> Result {
         "Content-Length: 0\r\n\r\n",
     ))
     .await?;
+    let (closed_addr, _closed_task) =
+        spawn_canned_origin(|_, _| String::new(), Duration::ZERO).await?;
+    let (garbage_addr, _garbage_task) = canned("NOT HTTP\r\n\r\n").await?;
+    let (coded_addr, _coded_task) =
+        canned("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n").await?;
+    let (switching_addr, _switching_task) = canned(concat!(
+        "HTTP/1.1 101 Switching Protocols\r\n",
+        "Connection: upgrade\r\nUpgrade: h2c\r\n\r\n",
+    ))
+    .await?;
     let (plain_addr, _plain_task) = spawn_origin_server("plain").await?;
     let get = |addr: &dyn std::fmt::Display| {
         format!("GET http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\n\r\n")
@@ -1708,6 +1718,14 @@ async fn test_upstream_answers_with_a_status_and_proxy_status() -> Result {
     let silent = get(&silent_addr);
     let forbidden = get(&forbidden_addr);
     let unavailable = get(&unavailable_addr);
+    let closed = get(&closed_addr);
+    let garbage = get(&garbage_addr);
+    let coded = get(&coded_addr);
+    let upgrade = format!(
+        "GET http://{switching_addr}/ HTTP/1.1\r\nHost: {switching_addr}\r\n\
+         Connection: upgrade\r\nUpgrade: websocket\r\n\r\n"
+    );
+    let malformed = "NOT VALID HTTP\r\n\r\n".to_owned();
     let accept = || UpstreamProxy::new(AcceptAll);
     let deny = |status| UpstreamProxy::new(DenyWith(StatusCode::from_u16(status).unwrap()));
     let deny_all = || UpstreamProxy::new(DenyAll);
@@ -1731,8 +1749,13 @@ async fn test_upstream_answers_with_a_status_and_proxy_status() -> Result {
         (accept(), &ports[1], 400, own("http_request_error")),
         (accept(), &ports[2], 400, own("http_request_error")),
         (accept(), &ports[3], 400, own("http_request_error")),
-        (accept(), &https, 502, own("proxy_configuration_error")),
-        (plain, &https, 502, own("proxy_configuration_error")),
+        (accept(), &malformed, 400, own("http_request_error")),
+        (accept(), &closed, 502, own("connection_terminated")),
+        (accept(), &garbage, 502, own("http_protocol_error")),
+        (accept(), &coded, 502, own("http_response_transfer_coding")),
+        (accept(), &upgrade, 502, own("http_upgrade_failed")),
+        (accept(), &https, 500, own("proxy_configuration_error")),
+        (plain, &https, 500, own("proxy_configuration_error")),
         (slow, &silent, 504, own("http_response_timeout")),
         (direct, &site, 200, None),
         (accept(), &forbidden, 403, None),
@@ -3054,7 +3077,7 @@ async fn test_h2_extended_connect_refused_by_origin() -> Result {
     assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(
         res.headers().get("proxy-status").unwrap(),
-        "iroh-proxy-downstream; error=http_protocol_error"
+        "iroh-proxy-downstream; error=http_upgrade_failed"
     );
 
     upstream_router.shutdown().await.anyerr()?;
@@ -3148,6 +3171,10 @@ async fn test_h2_websockets_check_the_origin_handshake() -> Result {
         let headers = response.headers();
         let selected = headers.get("sec-websocket-protocol");
         assert_eq!(selected.and_then(|value| value.to_str().ok()), protocol);
+        let failed = "iroh-proxy-downstream; error=http_upgrade_failed";
+        let expected = (status == StatusCode::BAD_GATEWAY).then_some(failed);
+        let proxy_status = headers.get("proxy-status");
+        assert_eq!(proxy_status.and_then(|value| value.to_str().ok()), expected);
         for name in ["sec-websocket-accept", "upgrade", "connection"] {
             assert!(!headers.contains_key(name), "{name}");
         }
@@ -4796,7 +4823,7 @@ mod tls {
         let (origin, _, _origin_task) = spawn_tls_origin().await?;
         let proxy = UpstreamProxy::new(Remap(Origin::new(origin).with_tls()));
         let (status, _) = get_through_upstream(proxy).await?;
-        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         Ok(())
     }
 
@@ -4868,7 +4895,7 @@ mod tls {
             (
                 Origin::new(tls_origin),
                 None,
-                StatusCode::BAD_GATEWAY,
+                StatusCode::INTERNAL_SERVER_ERROR,
                 "proxy_configuration_error",
             ),
         ] {
