@@ -33,8 +33,8 @@ use crate::{
     ALPN, Authority, Deny, HttpProxyRequest, HttpProxyRequestKind, HttpRequest, HttpResponse,
     IROH_DESTINATION_HEADER,
     downstream::{
-        DownstreamMetrics, DownstreamProxy, EndpointAuthority, EndpointResolver, HttpProxyOpts,
-        ProxyMode, SrcAddr,
+        ClientAddr, DownstreamMetrics, DownstreamProxy, EndpointAuthority, EndpointResolver,
+        HttpProxyOpts, ProxyMode,
         opts::{EndpointResolverChain, StaticForwardProxy, StaticReverseProxy},
     },
     upstream::{
@@ -295,7 +295,11 @@ fn websocket_request(uri: &str, host: SocketAddr) -> Result<http::Request<Empty<
 struct HeaderResolver;
 
 impl EndpointResolver for HeaderResolver {
-    async fn resolve(&self, src_addr: SrcAddr, req: &mut HttpRequest) -> Result<EndpointId, Deny> {
+    async fn resolve(
+        &self,
+        client_addr: ClientAddr,
+        req: &mut HttpRequest,
+    ) -> Result<EndpointId, Deny> {
         let header = req
             .headers
             .get(IROH_DESTINATION_HEADER)
@@ -305,7 +309,7 @@ impl EndpointResolver for HeaderResolver {
             .std_context("invalid iroh-destination header")
             .map_err(Deny::bad_request)?;
         let destination = EndpointId::from_str(header_str).map_err(Deny::bad_request);
-        req.set_forwarded_for_if_tcp(src_addr)?;
+        req.set_forwarded_for_if_tcp(client_addr)?;
         destination
     }
 }
@@ -316,7 +320,11 @@ struct SubdomainRouter {
 }
 
 impl EndpointResolver for SubdomainRouter {
-    async fn resolve(&self, _src_addr: SrcAddr, req: &mut HttpRequest) -> Result<EndpointId, Deny> {
+    async fn resolve(
+        &self,
+        _client_addr: ClientAddr,
+        req: &mut HttpRequest,
+    ) -> Result<EndpointId, Deny> {
         let host = req
             .host()
             .ok_or_else(|| Deny::bad_request("missing host header"))?;
@@ -501,7 +509,11 @@ impl OriginResolver for RespondWithTarget {
 struct TagAndMiss;
 
 impl EndpointResolver for TagAndMiss {
-    async fn resolve(&self, _src_addr: SrcAddr, req: &mut HttpRequest) -> Result<EndpointId, Deny> {
+    async fn resolve(
+        &self,
+        _client_addr: ClientAddr,
+        req: &mut HttpRequest,
+    ) -> Result<EndpointId, Deny> {
         req.headers
             .insert("x-missed", http::HeaderValue::from_static("1"));
         Err(Deny::no_match("never routes"))
@@ -512,7 +524,11 @@ impl EndpointResolver for TagAndMiss {
 struct RouteTo(EndpointAuthority);
 
 impl EndpointResolver for RouteTo {
-    async fn resolve(&self, _src_addr: SrcAddr, req: &mut HttpRequest) -> Result<EndpointId, Deny> {
+    async fn resolve(
+        &self,
+        _client_addr: ClientAddr,
+        req: &mut HttpRequest,
+    ) -> Result<EndpointId, Deny> {
         req.set_absolute_http_authority(self.0.authority.clone())?;
         Ok(self.0.endpoint_id)
     }
@@ -3547,7 +3563,7 @@ async fn spawn_downstream_proxy_uds(
 
     let listener = tokio::net::UnixListener::bind(&socket_path)?;
     debug!(endpoint_id=%endpoint_id.fmt_short(), ?socket_path, "spawned downstream UDS proxy");
-    let task = tokio::spawn(async move { proxy.forward_uds_listener(listener, mode).await });
+    let task = tokio::spawn(async move { proxy.forward_unix_listener(listener, mode).await });
     Ok((socket_path, endpoint_id, AbortOnDropHandle::new(task)))
 }
 
@@ -4715,13 +4731,14 @@ async fn test_request_head_keeps_the_target_byte_for_byte() -> Result {
 
 #[test]
 fn test_forwarded_for_omits_the_port() -> Result {
-    for (src_addr, value) in [
+    for (client_addr, value) in [
         ("192.0.2.1:4242", "192.0.2.1"),
         ("[2001:db8::1]:4242", "2001:db8::1"),
     ] {
         let (parts, ()) = http::Request::get("/").body(()).anyerr()?.into_parts();
         let mut req = HttpRequest::from_parts(parts);
-        req.set_forwarded_for(src_addr.parse().anyerr()?).anyerr()?;
+        req.set_forwarded_for(client_addr.parse().anyerr()?)
+            .anyerr()?;
         assert_eq!(req.headers["x-forwarded-for"], value);
     }
     Ok(())
@@ -5290,7 +5307,7 @@ mod metrics {
     impl EndpointResolver for RejectAll {
         async fn resolve(
             &self,
-            _src_addr: SrcAddr,
+            _client_addr: ClientAddr,
             _req: &mut HttpRequest,
         ) -> Result<EndpointId, Deny> {
             Err(Deny::bad_request("denied by RejectAll"))

@@ -18,7 +18,7 @@ use tokio::io;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 #[cfg(feature = "downstream")]
-use crate::downstream::SrcAddr;
+use crate::downstream::ClientAddr;
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 use crate::util::Prebuffered;
 
@@ -367,16 +367,16 @@ impl HttpRequest {
     /// Returns [`InvalidHeaderValue`] if the address text is not a valid header value.
     pub fn set_forwarded_for(
         &mut self,
-        src_addr: SocketAddr,
+        client_addr: SocketAddr,
     ) -> Result<&mut Self, InvalidHeaderValue> {
-        let value = HeaderValue::try_from(src_addr.ip().to_string())?;
+        let value = HeaderValue::try_from(client_addr.ip().to_string())?;
         self.headers.append(X_FORWARDED_FOR, value);
         Ok(self)
     }
 
     /// Appends an `X-Forwarded-For` header with the client address if the source is a TCP address.
     ///
-    /// Does nothing if `src_addr` is [`SrcAddr::Unix`].
+    /// Does nothing if `client_addr` is [`ClientAddr::Unix`].
     ///
     /// # Errors
     ///
@@ -384,12 +384,12 @@ impl HttpRequest {
     #[cfg(feature = "downstream")]
     pub fn set_forwarded_for_if_tcp(
         &mut self,
-        src_addr: SrcAddr,
+        client_addr: ClientAddr,
     ) -> Result<&mut Self, InvalidHeaderValue> {
-        match src_addr {
-            SrcAddr::Tcp(addr) => self.set_forwarded_for(addr),
+        match client_addr {
+            ClientAddr::Tcp(addr) => self.set_forwarded_for(addr),
             #[cfg(unix)]
-            SrcAddr::Unix(_) => Ok(self),
+            ClientAddr::Unix(_) => Ok(self),
         }
     }
 

@@ -211,18 +211,18 @@ impl DownstreamProxy {
             let (stream, addr) = listener.accept().await?;
             let permit = self.acquire_connection().await?;
             let span = error_span!("tcp-accept", id);
-            let addr = SrcAddr::Tcp(addr);
+            let addr = ClientAddr::Tcp(addr);
             let cancel_token = cancel_token.child_token();
             self.spawn_forward_stream(addr, stream, mode.clone(), span, cancel_token, permit);
             id += 1;
         }
     }
 
-    /// Accepts UDS connections from the Unix Domain Socket and forwards each in a new task.
+    /// Accepts connections from the Unix domain socket listener and forwards each in a new task.
     ///
     /// Runs indefinitely until the listener errors or the task is cancelled.
     #[cfg(unix)]
-    pub async fn forward_uds_listener(
+    pub async fn forward_unix_listener(
         &self,
         listener: tokio::net::UnixListener,
         mode: ProxyMode,
@@ -233,8 +233,8 @@ impl DownstreamProxy {
         loop {
             let (stream, addr) = listener.accept().await?;
             let permit = self.acquire_connection().await?;
-            let addr = SrcAddr::Unix(addr.into());
-            let span = error_span!("uds-accept", id);
+            let addr = ClientAddr::Unix(addr.into());
+            let span = error_span!("unix-accept", id);
             let cancel_token = cancel_token.child_token();
             self.spawn_forward_stream(addr, stream, mode.clone(), span, cancel_token, permit);
             id += 1;
@@ -254,7 +254,7 @@ impl DownstreamProxy {
 
     fn spawn_forward_stream(
         &self,
-        client_addr: SrcAddr,
+        client_addr: ClientAddr,
         stream: impl SplittableStream,
         mode: ProxyMode,
         span: tracing::Span,
@@ -289,7 +289,7 @@ impl DownstreamProxy {
     /// An upgraded connection outlives this call, so it holds a clone of `lease` itself.
     async fn forward_stream(
         &self,
-        src_addr: SrcAddr,
+        client_addr: ClientAddr,
         mut stream: impl SplittableStream + 'static,
         mode: &ProxyMode,
         lease: ConnectionLease,
@@ -320,10 +320,12 @@ impl DownstreamProxy {
                 let service = service_fn(|req| {
                     let this = self.clone();
                     let opts = opts.clone();
-                    let src_addr = src_addr.clone();
+                    let client_addr = client_addr.clone();
                     let lease = lease.clone();
                     async move {
-                        let res = match this.handle_hyper_request(src_addr, req, &opts, lease).await
+                        let res = match this
+                            .handle_hyper_request(client_addr, req, &opts, lease)
+                            .await
                         {
                             Ok(res) => res,
                             Err(err) => {
@@ -451,7 +453,7 @@ impl DownstreamProxy {
 
     async fn handle_hyper_request(
         &self,
-        src_addr: SrcAddr,
+        client_addr: ClientAddr,
         request: Request<Incoming>,
         opts: &HttpProxyOpts,
         lease: ConnectionLease,
@@ -476,7 +478,7 @@ impl DownstreamProxy {
         );
         let destination = opts
             .endpoint_resolver
-            .resolve(src_addr, &mut request)
+            .resolve(client_addr, &mut request)
             .await
             .inspect_err(|_| {
                 self.metrics.requests_denied.inc();
@@ -843,13 +845,14 @@ impl SplittableStream for tokio::net::UnixStream {
     }
 }
 
-/// Source address for downstream client streams.
+/// Address of a client connected to a downstream proxy listener.
 #[derive(derive_more::From, Debug, Clone, derive_more::Display)]
-pub enum SrcAddr {
-    /// A TCP source address.
+#[non_exhaustive]
+pub enum ClientAddr {
+    /// A TCP client address.
     #[display("{_0}")]
     Tcp(SocketAddr),
-    /// A Unix domain socket source address.
+    /// A Unix domain socket client address.
     #[cfg(unix)]
     #[display("Unix({_0:?})")]
     Unix(std::os::unix::net::SocketAddr),

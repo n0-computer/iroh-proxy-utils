@@ -10,7 +10,7 @@ use iroh::{Endpoint, EndpointId, endpoint::presets, protocol::Router};
 use iroh_proxy_utils::{
     ALPN, Authority, Deny, HttpRequest, IROH_DESTINATION_HEADER,
     downstream::{
-        DownstreamProxy, EndpointAuthority, EndpointResolver, HttpProxyOpts, ProxyMode, SrcAddr,
+        ClientAddr, DownstreamProxy, EndpointAuthority, EndpointResolver, HttpProxyOpts, ProxyMode,
         StaticForwardProxy, StaticReverseProxy,
     },
     upstream::{AcceptAll, UpstreamProxy},
@@ -260,7 +260,11 @@ async fn cmd_reverse_proxy(port: u16, upstream: EndpointId, origin: String) -> R
 struct HeaderResolver;
 
 impl EndpointResolver for HeaderResolver {
-    async fn resolve(&self, src_addr: SrcAddr, req: &mut HttpRequest) -> Result<EndpointId, Deny> {
+    async fn resolve(
+        &self,
+        client_addr: ClientAddr,
+        req: &mut HttpRequest,
+    ) -> Result<EndpointId, Deny> {
         let header = req
             .headers
             .remove(IROH_DESTINATION_HEADER)
@@ -270,7 +274,7 @@ impl EndpointResolver for HeaderResolver {
             .std_context("invalid iroh-destination header")
             .map_err(Deny::bad_request)?;
         let destination = EndpointId::from_str(header_str).map_err(Deny::bad_request)?;
-        req.set_forwarded_for_if_tcp(src_addr)?;
+        req.set_forwarded_for_if_tcp(client_addr)?;
         Ok(destination)
     }
 }

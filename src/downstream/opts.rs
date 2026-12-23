@@ -10,7 +10,7 @@ use n0_error::Result;
 use crate::{
     Deny,
     downstream::{
-        EndpointAuthority, ProxyError, ResponseBody, SrcAddr, VIA_PSEUDONYM, infallible_to_io,
+        ClientAddr, EndpointAuthority, ProxyError, ResponseBody, VIA_PSEUDONYM, infallible_to_io,
     },
     parse::{HttpRequest, parse_port},
     proxy_status::{DOWNSTREAM_PROXY_NAME, PROXY_STATUS, ProxyErrorType},
@@ -49,6 +49,7 @@ impl From<PoolOpts> for connection_pool::Options {
 
 /// Operating mode for the downstream proxy.
 #[derive(derive_more::Debug, Clone)]
+#[non_exhaustive]
 pub enum ProxyMode {
     /// TCP tunneling mode.
     ///
@@ -172,7 +173,7 @@ pub trait EndpointResolver: Send + Sync {
     /// upgrade or a chunked body.
     fn resolve<'a>(
         &'a self,
-        src_addr: SrcAddr,
+        client_addr: ClientAddr,
         req: &'a mut HttpRequest,
     ) -> impl Future<Output = Result<EndpointId, Deny>> + Send + 'a;
 }
@@ -197,7 +198,11 @@ impl StaticForwardProxy {
 }
 
 impl EndpointResolver for StaticForwardProxy {
-    async fn resolve(&self, src_addr: SrcAddr, req: &mut HttpRequest) -> Result<EndpointId, Deny> {
+    async fn resolve(
+        &self,
+        client_addr: ClientAddr,
+        req: &mut HttpRequest,
+    ) -> Result<EndpointId, Deny> {
         if req.method == Method::CONNECT {
             if req.uri.authority().is_none()
                 || req.uri.scheme().is_some()
@@ -210,7 +215,7 @@ impl EndpointResolver for StaticForwardProxy {
                 return Err(Deny::no_match("missing absolute-form request target"));
             }
         }
-        req.set_forwarded_for_if_tcp(src_addr)?
+        req.set_forwarded_for_if_tcp(client_addr)?
             .set_via(VIA_PSEUDONYM)?;
         Ok(self.endpoint_id)
     }
@@ -269,7 +274,11 @@ impl StaticReverseProxy {
 }
 
 impl EndpointResolver for StaticReverseProxy {
-    async fn resolve(&self, src_addr: SrcAddr, req: &mut HttpRequest) -> Result<EndpointId, Deny> {
+    async fn resolve(
+        &self,
+        client_addr: ClientAddr,
+        req: &mut HttpRequest,
+    ) -> Result<EndpointId, Deny> {
         if req.method == Method::CONNECT {
             return Err(Deny::no_match("CONNECT requests are not supported"));
         }
@@ -279,7 +288,7 @@ impl EndpointResolver for StaticReverseProxy {
             ));
         }
         check_local_request(req, &self.allowed_hosts)?;
-        req.set_forwarded_for_if_tcp(src_addr)?
+        req.set_forwarded_for_if_tcp(client_addr)?
             .set_via(VIA_PSEUDONYM)?
             .set_absolute_http_authority(self.destination.authority.clone())
             .map_err(|err| Deny::new(StatusCode::INTERNAL_SERVER_ERROR, err))?;
@@ -412,13 +421,17 @@ impl EndpointResolverChain {
 }
 
 impl EndpointResolver for EndpointResolverChain {
-    async fn resolve(&self, src_addr: SrcAddr, req: &mut HttpRequest) -> Result<EndpointId, Deny> {
+    async fn resolve(
+        &self,
+        client_addr: ClientAddr,
+        req: &mut HttpRequest,
+    ) -> Result<EndpointId, Deny> {
         let mut last_miss = None;
         let mut resolvers = self.0.iter().peekable();
         while let Some(resolver) = resolvers.next() {
             // A missing resolver may have changed the request.
             let original = resolvers.peek().is_some().then(|| req.clone());
-            match resolver.resolve(src_addr.clone(), req).await {
+            match resolver.resolve(client_addr.clone(), req).await {
                 Ok(destination) => return Ok(destination),
                 Err(deny) if deny.is_no_match() => {
                     if let Some(original) = original {
