@@ -2631,6 +2631,48 @@ async fn test_listener_caps_upgraded_connections() -> Result {
     Ok(())
 }
 
+async fn spawn_listener(
+    proxy: DownstreamProxy,
+    mode: ProxyMode,
+) -> Result<(SocketAddr, AbortOnDropHandle<Result>)> {
+    let listener = TcpListener::bind("localhost:0").await?;
+    let proxy_addr = listener.local_addr()?;
+    let task = tokio::spawn(async move { proxy.forward_tcp_listener(listener, mode).await });
+    Ok((proxy_addr, AbortOnDropHandle::new(task)))
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_stopped_listener_ends_its_upgraded_connections() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (echo_addr, _echo_task) = spawn_echo_server().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default())
+        .with_max_connections(NonZeroUsize::new(1));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
+    let (proxy_addr, proxy_task) = spawn_listener(proxy.clone(), mode.clone()).await?;
+
+    let mut tunnel = create_http_connect_tunnel(proxy_addr, echo_addr, None).await?;
+    tunnel.write_all(b"ping").await?;
+    let mut buf = [0u8; 4];
+    tunnel.read_exact(&mut buf).await?;
+    drop(proxy_task);
+    let read = tunnel
+        .read(&mut buf)
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()?;
+    assert!(matches!(read, Ok(0) | Err(_)));
+    let (proxy_addr, _proxy_task) = spawn_listener(proxy, mode).await?;
+    let status = get_with_headers(proxy_addr, origin_addr, "")
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()??;
+    assert_eq!(status, 200);
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
 #[tokio::test]
 #[traced_test]
 async fn test_concurrent_requests() -> Result {

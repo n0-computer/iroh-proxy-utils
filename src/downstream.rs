@@ -260,16 +260,16 @@ impl DownstreamProxy {
         permit: Option<OwnedSemaphorePermit>,
     ) {
         let this = self.clone();
+        let lease = ConnectionLease {
+            _permit: permit.map(Arc::new),
+            cancel: cancel_token.clone(),
+        };
         tokio::spawn(
             cancel_token
                 .child_token()
                 .run_until_cancelled_owned(async move {
                     debug!(%client_addr, "accepted connection");
-                    let permit = permit.map(Arc::new);
-                    if let Err(err) = this
-                        .forward_stream(client_addr, stream, &mode, permit)
-                        .await
-                    {
+                    if let Err(err) = this.forward_stream(client_addr, stream, &mode, lease).await {
                         warn!("failed to handle connection: {err:#}");
                     }
                 })
@@ -284,13 +284,13 @@ impl DownstreamProxy {
     /// For [`ProxyMode::Tcp`], this creates a CONNECT tunnel to the configured upstream and authority, and forwards the TCP
     /// stream without parsing anything.
     ///
-    /// An upgraded connection outlives this call, so it holds a share of `permit` itself.
+    /// An upgraded connection outlives this call, so it holds a clone of `lease` itself.
     async fn forward_stream(
         &self,
         src_addr: SrcAddr,
         mut stream: impl SplittableStream + 'static,
         mode: &ProxyMode,
-        permit: Option<Arc<OwnedSemaphorePermit>>,
+        lease: ConnectionLease,
     ) -> Result<()> {
         match mode {
             ProxyMode::Tcp(destination) => {
@@ -316,11 +316,9 @@ impl DownstreamProxy {
                     let this = self.clone();
                     let opts = opts.clone();
                     let src_addr = src_addr.clone();
-                    let permit = permit.clone();
+                    let lease = lease.clone();
                     async move {
-                        let res = match this
-                            .handle_hyper_request(src_addr, req, &opts, permit)
-                            .await
+                        let res = match this.handle_hyper_request(src_addr, req, &opts, lease).await
                         {
                             Ok(res) => res,
                             Err(err) => {
@@ -438,7 +436,8 @@ impl DownstreamProxy {
         if !self.is_host_forwarded {
             request.headers.remove(X_FORWARDED_HOST);
         }
-        self.forward_request(destination.endpoint_id, request, body, upgrade, flags, None)
+        let (destination, lease) = (destination.endpoint_id, ConnectionLease::default());
+        self.forward_request(destination, request, body, upgrade, flags, lease)
             .await
     }
 
@@ -447,7 +446,7 @@ impl DownstreamProxy {
         src_addr: SrcAddr,
         request: Request<Incoming>,
         opts: &HttpProxyOpts,
-        permit: Option<Arc<OwnedSemaphorePermit>>,
+        lease: ConnectionLease,
     ) -> Result<Response<ResponseBody>, ProxyError> {
         // The headers, userinfo and path may hold credentials, so logs leave them out.
         let authority = request.uri().authority().map(strip_userinfo);
@@ -473,7 +472,7 @@ impl DownstreamProxy {
         request.headers.remove(header::PROXY_AUTHORIZATION);
 
         let mut response = self
-            .forward_request(destination, request, body, upgrade, flags, permit)
+            .forward_request(destination, request, body, upgrade, flags, lease)
             .await?;
         if !opts.is_proxy_status_enabled {
             response.headers_mut().remove(PROXY_STATUS);
@@ -515,8 +514,8 @@ impl DownstreamProxy {
     /// Writes `request` to a new stream to `destination` and reads the response.
     ///
     /// Counts the request as accepted, and any return before the response
-    /// ends as failed. An upgrade holds the listener's connection `permit`
-    /// until it ends.
+    /// ends as failed. An upgrade holds `lease` until it ends, and ends when
+    /// the lease's listener stops.
     async fn forward_request<B>(
         &self,
         destination: EndpointId,
@@ -524,7 +523,7 @@ impl DownstreamProxy {
         body: B,
         upgrade: Option<OnUpgrade>,
         flags: RequestFlags,
-        permit: Option<Arc<OwnedSemaphorePermit>>,
+        lease: ConnectionLease,
     ) -> Result<Response<ResponseBody>, ProxyError>
     where
         B: Body<Data = Bytes> + Send + 'static,
@@ -602,8 +601,13 @@ impl DownstreamProxy {
 
             if is_ok {
                 spawn(async move {
-                    let _permit = permit;
-                    forward_hyper_upgrade(upgrade_fut, upstream_recv, upstream_send).await?;
+                    let ConnectionLease { _permit, cancel } = lease;
+                    let forward = forward_hyper_upgrade(upgrade_fut, upstream_recv, upstream_send);
+                    let Some(result) = cancel.run_until_cancelled(forward).await else {
+                        debug!("listener stopped, closing the upgraded connection");
+                        return Ok(());
+                    };
+                    result?;
                     outcome.complete();
                     Ok::<_, AnyError>(())
                 });
@@ -958,6 +962,13 @@ struct ProxyErrorCause {
 
 /// Body of the responses the downstream proxy returns, as from [`DownstreamProxy::send_request`].
 pub type ResponseBody = BoxBody<Bytes, io::Error>;
+
+/// The connection slot a client holds on its listener, and the listener's cancellation.
+#[derive(Debug, Clone, Default)]
+struct ConnectionLease {
+    _permit: Option<Arc<OwnedSemaphorePermit>>,
+    cancel: CancellationToken,
+}
 
 /// The version and kind of a forwarded request, for metrics, logs and upgrade handling.
 #[derive(Debug, Clone, Copy)]
