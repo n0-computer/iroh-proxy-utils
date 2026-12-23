@@ -1658,7 +1658,6 @@ fn proxy_status(response: &HttpResponse) -> Option<&str> {
         .and_then(|value| value.to_str().ok())
 }
 
-/// Writes `head` on a new connection to `proxy_addr` and returns the response head.
 async fn send_raw_to_downstream(proxy_addr: SocketAddr, head: &str) -> Result<HttpResponse> {
     let mut stream = TcpStream::connect(proxy_addr).await?;
     stream.write_all(head.as_bytes()).await?;
