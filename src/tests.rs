@@ -4883,6 +4883,23 @@ fn test_set_target_keeps_the_origin_port() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+async fn test_accept_all_forwards_to_the_target() -> Result {
+    let head = b"GET http://site.example:8080/ HTTP/1.1\r\nHost: site.example:8080\r\n\r\n";
+    let request = HttpRequest::parse(head)?
+        .unwrap()
+        .try_into_proxy_request()?;
+    let remote_id = iroh::SecretKey::from_bytes(&[1; 32]).public();
+    let Resolution::Forward(origin) = AcceptAll.resolve(remote_id, &request).await.unwrap() else {
+        panic!("AcceptAll answered directly");
+    };
+    assert_eq!(
+        origin.authority(),
+        &Authority::new("site.example".to_owned(), 8080)?
+    );
+    Ok(())
+}
+
 #[cfg(feature = "origin-tls")]
 mod tls {
     use rustls::{
