@@ -609,6 +609,30 @@ async fn test_http_forward_absolute_form() -> Result {
 
 #[tokio::test]
 #[traced_test]
+async fn test_trace_echoes_the_request_as_the_client_sent_it() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
+    let (proxy_addr, _, _proxy_task) =
+        spawn_downstream_proxy(reverse_mode(upstream_id, origin_addr)).await?;
+    let mut stream = TcpStream::connect(proxy_addr).await?;
+    stream
+        .write_all(
+            b"TRACE /path HTTP/1.1\r\nHost: localhost\r\nMax-Forwards: 0\r\n\
+              Connection: close\r\n\r\n",
+        )
+        .await?;
+    let (status, body) = read_http_response(&mut stream).await?;
+    assert_eq!(status, 200);
+    let echo = String::from_utf8_lossy(&body);
+    assert!(echo.starts_with("TRACE /path HTTP/1.1\r\n"), "{echo}");
+    assert!(!echo.contains(&origin_addr.to_string()), "{echo}");
+    assert!(!echo.contains("x-forwarded-host"), "{echo}");
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_proxies_answer_trace_and_options_at_max_forwards_zero() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let listener = TcpListener::bind("localhost:0").await?;

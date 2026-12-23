@@ -501,6 +501,9 @@ impl DownstreamProxy {
             request.classify(),
             Ok(HttpRequestKind::Tunnel | HttpRequestKind::Absolute)
         );
+        // A TRACE echoes the request as the client sent it, before the resolver rewrites it.
+        let (method, uri) = (&request.method, &request.uri);
+        let answer = answer_max_forwards(method, uri, request.version, &mut request.headers);
         let destination = opts
             .endpoint_resolver
             .resolve(client_addr, &mut request)
@@ -508,16 +511,13 @@ impl DownstreamProxy {
             .inspect_err(|_| {
                 self.metrics.requests_denied.inc();
             })?;
+        if let Some(answer) = answer {
+            return Ok(answer.map(|body| Full::new(body).map_err(infallible_to_io).boxed()));
+        }
         // A client sends `Proxy-Authorization` for this proxy, so it stays here.
         request.headers.remove(header::PROXY_AUTHORIZATION);
         if !self.is_host_forwarded {
             request.headers.remove(X_FORWARDED_HOST);
-        }
-        let (method, uri) = (&request.method, &request.uri);
-        if let Some(answer) =
-            answer_max_forwards(method, uri, request.version, &mut request.headers)
-        {
-            return Ok(answer.map(|body| Full::new(body).map_err(infallible_to_io).boxed()));
         }
 
         let mut response = self
