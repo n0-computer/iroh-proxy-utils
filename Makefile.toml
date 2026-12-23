@@ -26,3 +26,10 @@ args = [
      "--config",
      "imports_granularity=Crate,group_imports=StdExternalCrate,reorder_imports=true,format_code_in_doc_comments=true",
 ]
+
+[tasks.check-external-types]
+description = "Run cargo check-external-types on the crate"
+workspace = false
+toolchain = "${TOOLCHAIN:nightly-2026-03-20}"
+command = "cargo"
+args = ["check-external-types", "--locked", "--all-features"]

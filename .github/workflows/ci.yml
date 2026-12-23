@@ -55,6 +55,52 @@ jobs:
           RUSTDOCFLAGS: --cfg docsrs
         run: cargo doc --locked --workspace --all-features --no-deps --document-private-items
 
+  msrv:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          # Keep this at the rust-version in Cargo.toml.
+          toolchain: "1.91"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Cargo check on the MSRV
+        run: cargo check --locked --all-features --all-targets
+
+  external_types:
+    runs-on: ubuntu-latest
+    env:
+      RUSTC_WRAPPER: "sccache"
+      SCCACHE_GHA_ENABLED: "on"
+      # Fork adds --locked passthrough (awslabs/cargo-check-external-types#251);
+      # back to binstall once released. TOOLCHAIN mirrors the fork's
+      # rust-toolchain.toml -- bump both together.
+      CARGO_CHECK_EXTERNAL_TYPES_REV: "ebc3670edce4f62ad1be7622a5654172ce0c6ffd"
+      TOOLCHAIN: "nightly-2026-03-20"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
+        with:
+          toolchain: ${{ env.TOOLCHAIN }}
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
+      - uses: taiki-e/install-action@b20dedce73af6905cdc30d6611090c9b67557c8d # v2.85.12
+        with:
+          tool: cargo-make
+      - name: Install cargo-check-external-types
+        # Pinned to a rev, not a branch -- same rule as every other ref here.
+        run: |
+          cargo install --locked --git https://github.com/dignifiedquire/cargo-check-external-types \
+            --rev ${{ env.CARGO_CHECK_EXTERNAL_TYPES_REV }} cargo-check-external-types
+      - name: Check external types
+        run: cargo make check-external-types
+
   cargo_deny:
     name: cargo deny
     uses: "n0-computer/workflows/.github/workflows/cargo-deny.yaml@v2"

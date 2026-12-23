@@ -14,6 +14,20 @@ rust-version = "1.91"
 [package.metadata.docs.rs]
 all-features = true
 
+[package.metadata.cargo_check_external_types]
+allowed_external_types = [
+    "bytes::*",
+    "http::*",
+    "http_body::*",
+    "http_body_util::*",
+    "iroh::*",
+    "iroh_base::*",
+    "iroh_metrics::*",
+    "n0_error::*",
+    "rustls::*",
+    "tokio::*",
+]
+
 [dependencies]
 base64 = { version = "0.22.1", default-features = false, features = ["alloc"], optional = true }
 bytes = { version = "1.11.0", default-features = false }
