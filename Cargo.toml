@@ -27,7 +27,7 @@ hyper = { version = "1.8.1", features = ["full"], optional = true }
 hyper-rustls = { version = "0.27.7", default-features = false, features = ["http1", "tls12"], optional = true }
 hyper-util = { version = "0.1.22", features = ["full"], optional = true }
 iroh = "1"
-iroh-metrics = "1"
+iroh-metrics = { version = "1", default-features = false }
 iroh-util = { version = "0.6.0", optional = true }
 n0-error = "1"
 n0-future = "0.3.2"
@@ -40,7 +40,7 @@ tower-service = { version = "0.3.3", optional = true }
 tracing = "0.1.41"
 
 [features]
-default = ["downstream", "upstream"]
+default = ["downstream", "upstream", "metrics"]
 ## Forwarding from local clients over iroh, with `DownstreamProxy`.
 downstream = [
     "dep:base64",
@@ -59,6 +59,8 @@ origin-tls = [
     "dep:rustls",
     "dep:rustls-platform-verifier",
 ]
+## Counting in the proxies' metrics. The counters stay at zero without it.
+metrics = ["iroh-metrics/metrics"]
 
 [[example]]
 name = "cli"
