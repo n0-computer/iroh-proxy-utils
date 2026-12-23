@@ -46,8 +46,6 @@ use crate::{
 
 const IROH_DESTINATION_HEADER: &str = "Iroh-Destination";
 
-// -- Test helpers --
-
 async fn bind_endpoint() -> Result<Endpoint, BindError> {
     bind_endpoint_with_transport(QuicTransportConfig::default()).await
 }
@@ -296,8 +294,6 @@ fn websocket_request(uri: &str, host: SocketAddr) -> Result<http::Request<Empty<
         .body(Empty::new())
         .anyerr()
 }
-
-// -- Test resolvers --
 
 /// Extracts the endpoint id from Iroh-Destination header.
 struct HeaderResolver;
@@ -554,8 +550,6 @@ impl EndpointResolver for RouteTo {
         Ok(self.0.endpoint_id)
     }
 }
-
-// -- Tests --
 
 /// TCP mode: downstream proxy tunnels raw TCP to a fixed upstream destination.
 #[tokio::test]
@@ -1005,7 +999,6 @@ async fn test_http_forward_absolute_dynamic() -> Result {
 }
 
 /// HTTP reverse proxy with dynamic subdomain-based routing.
-/// Note: Uses manual TCP to control Host header precisely (reqwest may override it).
 #[tokio::test]
 #[traced_test]
 async fn test_http_reverse_dynamic() -> Result {
@@ -1141,8 +1134,6 @@ async fn test_upstream_auth_authority() -> Result {
     upstream_router.shutdown().await.anyerr()?;
     Ok(())
 }
-
-// -- Edge case tests --
 
 #[tokio::test]
 #[traced_test]
@@ -2918,7 +2909,7 @@ async fn test_large_request_body() -> Result {
 /// Both forward and reverse modes enabled - routes correctly based on request form.
 #[tokio::test]
 #[traced_test]
-async fn test_forward_and_reverse_combined() -> Result {
+async fn test_resolver_chains_route_forward_and_reverse_requests() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (forward_origin_addr, _forward_origin_task) = spawn_origin_server("forward").await?;
     let (reverse_origin_addr, _reverse_origin_task) = spawn_origin_server("reverse").await?;
@@ -2963,13 +2954,7 @@ async fn test_forward_and_reverse_combined() -> Result {
     Ok(())
 }
 
-/// Tests HTTP/2 CONNECT requests over a single connection.
-///
-/// Note: This test uses absolute-form requests (GET) instead of CONNECT because hyper's
-/// HTTP/2 client doesn't support CONNECT with non-empty body directly. The CONNECT method
-/// in HTTP/2 requires the extended CONNECT protocol (RFC 8441) for streaming body data.
-/// The HTTP/1.1 CONNECT tests (test_http_forward_connect, test_upstream_auth_authority)
-/// verify CONNECT functionality.
+/// Several HTTP/2 forward-proxy requests share a single connection.
 #[tokio::test]
 #[traced_test]
 async fn h2_multiple_connect_requests_single_connection() -> Result<()> {
@@ -3065,8 +3050,6 @@ async fn h2_reqwest_forward() -> Result<()> {
     upstream_router.shutdown().await.anyerr()?;
     Ok(())
 }
-
-// -- WebSocket tests --
 
 /// A simple executor for fastwebsockets that spawns tasks on tokio.
 struct SpawnExecutor;
@@ -3593,8 +3576,6 @@ async fn test_websocket_h2_reverse() -> Result {
     Ok(())
 }
 
-// -- Bug exposure tests --
-
 /// BUG: Hop-by-hop headers are forwarded to upstream when they shouldn't be.
 /// Per RFC 9110 Section 7.6.1, headers like Connection, Proxy-Authorization,
 /// Transfer-Encoding should NOT be forwarded.
@@ -3714,8 +3695,6 @@ async fn test_response_hop_by_hop_headers_filtered() -> Result {
     upstream_router.shutdown().await.anyerr()?;
     Ok(())
 }
-
-// -- UDS tests --
 
 /// Spawns a downstream proxy listening on a Unix Domain Socket.
 #[cfg(unix)]
