@@ -13,6 +13,9 @@ use tokio::io;
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
+#[cfg(feature = "downstream")]
+use crate::downstream::SrcAddr;
+#[cfg(any(feature = "downstream", feature = "upstream"))]
 use crate::traits::Prebufferable;
 
 pub(crate) const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
@@ -249,7 +252,8 @@ impl HttpRequest {
     ///
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
     /// or holds more than 100 headers.
-    pub async fn peek(reader: &mut impl Prebufferable) -> Result<(usize, Self)> {
+    #[cfg(feature = "upstream")]
+    pub(crate) async fn peek(reader: &mut impl Prebufferable) -> Result<(usize, Self)> {
         // A pipelined request can already be buffered.
         loop {
             if let Some(request) = Self::parse_with_len(reader.buffer())? {
@@ -265,20 +269,6 @@ impl HttpRequest {
             "Buffer size limit reached before end of request header section",
         )
         .into())
-    }
-
-    /// Reads and parses the request line and header section.
-    ///
-    /// Removes the header section from `reader`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
-    /// or holds more than 100 headers.
-    pub async fn read(reader: &mut impl Prebufferable) -> Result<Self> {
-        let (len, response) = Self::peek(reader).await?;
-        reader.discard(len);
-        Ok(response)
     }
 
     /// Parses a request from a buffer, returning `None` if incomplete.
@@ -390,6 +380,7 @@ impl HttpRequest {
     /// # Errors
     ///
     /// Fails as [`Self::set_forwarded_for`] does.
+    #[cfg(feature = "downstream")]
     pub fn set_forwarded_for_if_tcp(
         &mut self,
         src_addr: SrcAddr,
@@ -571,22 +562,8 @@ pub struct HttpProxyRequest {
 }
 
 impl HttpProxyRequest {
-    /// Rewrites the request target to point at `authority`.
-    ///
-    /// Preserves the method and, for absolute-form targets, the path and query.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `authority` cannot be parsed into a URI authority.
-    pub fn set_target_authority(&mut self, authority: Authority) -> Result<()> {
-        let scheme = match &self.kind {
-            HttpProxyRequestKind::Tunnel { .. } => None,
-            HttpProxyRequestKind::Absolute { target, .. } => target.scheme().cloned(),
-        };
-        self.set_target(scheme.unwrap_or(Scheme::HTTP), authority)
-    }
-
     /// Rewrites the request target to point at `authority`, and an absolute-form one to `scheme`.
+    #[cfg(feature = "upstream")]
     pub(crate) fn set_target(&mut self, scheme: Scheme, authority: Authority) -> Result<()> {
         match &mut self.kind {
             HttpProxyRequestKind::Tunnel { target } => *target = authority,
@@ -703,7 +680,8 @@ impl HttpResponse {
     ///
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
     /// or holds more than 100 headers.
-    pub async fn peek(reader: &mut impl Prebufferable) -> Result<(usize, Self)> {
+    #[cfg(feature = "downstream")]
+    pub(crate) async fn peek(reader: &mut impl Prebufferable) -> Result<(usize, Self)> {
         // A final head can already be buffered behind an interim one.
         loop {
             if let Some(response) = Self::parse_with_len(reader.buffer())? {
@@ -729,23 +707,12 @@ impl HttpResponse {
     ///
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
     /// or holds more than 100 headers.
-    pub async fn read(reader: &mut impl Prebufferable) -> Result<Self> {
+    #[cfg(feature = "downstream")]
+    pub(crate) async fn read(reader: &mut impl Prebufferable) -> Result<Self> {
         let (len, response) = Self::peek(reader).await?;
         reader.discard(len);
         Ok(response)
     }
-}
-
-/// Source address for downstream client streams.
-#[derive(derive_more::From, Debug, Clone, derive_more::Display)]
-pub enum SrcAddr {
-    /// A TCP source address.
-    #[display("{_0}")]
-    Tcp(SocketAddr),
-    /// A Unix domain socket source address.
-    #[cfg(unix)]
-    #[display("Unix({_0:?})")]
-    Unix(std::os::unix::net::SocketAddr),
 }
 
 /// Returns whether `host` is a DNS name or an IPv4 literal, with an optional final dot.

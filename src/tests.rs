@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     net::{Ipv6Addr, SocketAddr},
+    num::NonZeroUsize,
     str::FromStr,
     sync::{Arc, OnceLock, Weak},
     time::Duration,
@@ -29,16 +30,16 @@ use tokio_util::time::FutureExt;
 use tracing::debug;
 
 use crate::{
-    ALPN, Authority, HttpProxyRequest, HttpProxyRequestKind, HttpRequest, HttpResponse,
+    ALPN, Authority, Deny, HttpProxyRequest, HttpProxyRequestKind, HttpRequest, HttpResponse,
     IROH_DESTINATION_HEADER,
     downstream::{
-        Deny, DownstreamMetrics, DownstreamProxy, EndpointAuthority, HttpProxyOpts, ProxyMode,
+        DownstreamMetrics, DownstreamProxy, EndpointAuthority, HttpProxyOpts, ProxyMode,
         RequestHandler, SrcAddr,
         opts::{RequestHandlerChain, StaticForwardProxy, StaticReverseProxy},
     },
     upstream::{
-        AcceptAll, DenyAll, ForwardedHeaders, Origin, OriginResolver, Rejection, Resolution,
-        UpstreamMetrics, UpstreamProxy,
+        AcceptAll, DenyAll, ForwardedHeaders, Origin, OriginResolver, Resolution, UpstreamMetrics,
+        UpstreamProxy,
     },
     util::Prebuffered,
 };
@@ -74,7 +75,7 @@ async fn spawn_upstream_proxy_with_auth(
     auth: impl OriginResolver + 'static,
 ) -> Result<(Router, EndpointId, Arc<UpstreamMetrics>)> {
     let endpoint = bind_endpoint().await?;
-    let upstream_proxy = UpstreamProxy::new(auth)?;
+    let upstream_proxy = UpstreamProxy::new(auth);
     let metrics = upstream_proxy.metrics();
     let router = Router::builder(endpoint)
         .accept(ALPN, upstream_proxy)
@@ -341,12 +342,12 @@ impl OriginResolver for AllowEndpoints {
         &self,
         remote_id: EndpointId,
         req: &HttpProxyRequest,
-    ) -> Result<Resolution, Rejection> {
+    ) -> Result<Resolution, Deny> {
         if self.0.contains(&remote_id) {
-            let authority = req.kind.authority().map_err(|_| Rejection::BadRequest)?;
+            let authority = req.kind.authority().map_err(Deny::bad_request)?;
             Ok(Origin::new(authority).into())
         } else {
-            Err(Rejection::Forbidden)
+            Err(Deny::forbidden("endpoint not allowed"))
         }
     }
 }
@@ -359,14 +360,14 @@ impl OriginResolver for AllowAuthorities {
         &self,
         _remote_id: EndpointId,
         req: &HttpProxyRequest,
-    ) -> Result<Resolution, Rejection> {
-        let authority = req.kind.authority().map_err(|_| Rejection::BadRequest)?;
+    ) -> Result<Resolution, Deny> {
+        let authority = req.kind.authority().map_err(Deny::bad_request)?;
         let allowed = self.0.contains(&authority.to_string());
         debug!(?allowed, %authority, list=?self.0, "AllowAuthorities::resolve");
         if allowed {
             Ok(Origin::new(authority).into())
         } else {
-            Err(Rejection::Forbidden)
+            Err(Deny::forbidden("authority not allowed"))
         }
     }
 }
@@ -379,7 +380,7 @@ impl OriginResolver for Remap {
         &self,
         _remote_id: EndpointId,
         _req: &HttpProxyRequest,
-    ) -> Result<Resolution, Rejection> {
+    ) -> Result<Resolution, Deny> {
         Ok(self.0.clone().into())
     }
 }
@@ -392,7 +393,7 @@ impl OriginResolver for RespondDirectly {
         &self,
         _remote_id: EndpointId,
         _req: &HttpProxyRequest,
-    ) -> Result<Resolution, Rejection> {
+    ) -> Result<Resolution, Deny> {
         Ok(Resolution::Respond(
             http::Response::new(bytes::Bytes::new()),
         ))
@@ -407,7 +408,7 @@ impl OriginResolver for EchoHeaders {
         &self,
         _remote_id: EndpointId,
         req: &HttpProxyRequest,
-    ) -> Result<Resolution, Rejection> {
+    ) -> Result<Resolution, Deny> {
         let mut names: Vec<_> = req.headers.keys().map(|name| name.as_str()).collect();
         names.sort();
         let body = bytes::Bytes::from(names.join(","));
@@ -423,7 +424,7 @@ impl OriginResolver for Stall {
         &self,
         _remote_id: EndpointId,
         _req: &HttpProxyRequest,
-    ) -> Result<Resolution, Rejection> {
+    ) -> Result<Resolution, Deny> {
         let _held = self.0.upgrade();
         std::future::pending().await
     }
@@ -437,8 +438,21 @@ impl OriginResolver for RejectAsBadRequest {
         &self,
         _remote_id: EndpointId,
         _req: &HttpProxyRequest,
-    ) -> Result<Resolution, Rejection> {
-        Err(Rejection::BadRequest)
+    ) -> Result<Resolution, Deny> {
+        Err(Deny::bad_request("rejected as malformed"))
+    }
+}
+
+/// Origin resolver that rejects every request with `status`.
+struct DenyWith(StatusCode);
+
+impl OriginResolver for DenyWith {
+    async fn resolve(
+        &self,
+        _remote_id: EndpointId,
+        _req: &HttpProxyRequest,
+    ) -> Result<Resolution, Deny> {
+        Err(Deny::new(self.0, "denied"))
     }
 }
 
@@ -450,7 +464,7 @@ impl OriginResolver for RespondWith {
         &self,
         _remote_id: EndpointId,
         _req: &HttpProxyRequest,
-    ) -> Result<Resolution, Rejection> {
+    ) -> Result<Resolution, Deny> {
         let response = http::Response::builder()
             .status(self.0)
             .header(http::header::CONTENT_LENGTH, "99")
@@ -459,7 +473,7 @@ impl OriginResolver for RespondWith {
             .header("x-hop", "1")
             .header("x-kept", "1")
             .body(bytes::Bytes::from_static(b"denied"))
-            .map_err(|_| Rejection::BadRequest)?;
+            .map_err(|_| Deny::bad_request("invalid response"))?;
         Ok(Resolution::Respond(response))
     }
 }
@@ -472,7 +486,7 @@ impl OriginResolver for RespondWithTarget {
         &self,
         _remote_id: EndpointId,
         req: &HttpProxyRequest,
-    ) -> Result<Resolution, Rejection> {
+    ) -> Result<Resolution, Deny> {
         let target = match &req.kind {
             HttpProxyRequestKind::Tunnel { target } => target.to_string(),
             HttpProxyRequestKind::Absolute { target, .. } => target.to_string(),
@@ -544,7 +558,7 @@ async fn test_http_forward_absolute_form() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
 
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     // Use reqwest with proxy - it uses absolute-form for HTTP
@@ -569,7 +583,7 @@ async fn test_http_forward_connect() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, origin_task) = spawn_origin_server("origin").await?;
 
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, proxy_task) = spawn_downstream_proxy(mode).await?;
 
     let mut stream = create_http_connect_tunnel(proxy_addr, origin_addr, None).await?;
@@ -598,7 +612,7 @@ async fn test_http_reverse_simple() -> Result {
         upstream_id,
         Authority::from_authority_str(&origin_addr.to_string())?,
     );
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     let (proxy_addr, _, proxy_task) = spawn_downstream_proxy(mode).await?;
 
     // Direct request to reverse proxy (no proxy config - sends origin-form)
@@ -626,7 +640,7 @@ async fn test_http_reverse_refuses_foreign_hosts_and_origins() -> Result {
         upstream_id,
         Authority::from_authority_str(&origin_addr.to_string())?,
     );
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     let cases = [
@@ -659,6 +673,61 @@ async fn test_http_reverse_refuses_foreign_hosts_and_origins() -> Result {
 
 #[tokio::test]
 #[traced_test]
+async fn test_http_reverse_accepts_allowed_hosts() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
+    let destination = EndpointAuthority::new(
+        upstream_id,
+        Authority::from_authority_str(&origin_addr.to_string())?,
+    );
+    let handler = StaticReverseProxy::new(destination.clone());
+    let mode = ProxyMode::Http(HttpProxyOpts::new(handler));
+    let (default_addr, _, _default_task) = spawn_downstream_proxy(mode).await?;
+    let handler = StaticReverseProxy::new(destination).with_allowed_hosts(["NAS.local", "proxy"]);
+    let mode = ProxyMode::Http(HttpProxyOpts::new(handler));
+    let (allowed_addr, _, _allowed_task) = spawn_downstream_proxy(mode).await?;
+
+    let cases = [
+        (default_addr, "Host: nas.local:8080\r\n", 421),
+        (
+            default_addr,
+            "Host: localhost\r\nOrigin: http://nas.local:8080\r\n",
+            403,
+        ),
+        (allowed_addr, "Host: nas.local:8080\r\n", 200),
+        (allowed_addr, "Host: NAS.LOCAL.\r\n", 200),
+        (
+            allowed_addr,
+            "Host: proxy:8080\r\nOrigin: http://proxy:8080\r\n",
+            200,
+        ),
+        (
+            allowed_addr,
+            "Host: localhost\r\nOrigin: http://nas.local:8080\r\n",
+            200,
+        ),
+        (allowed_addr, "Host: other.local\r\n", 421),
+        (
+            allowed_addr,
+            "Host: nas.local\r\nOrigin: http://attacker.example\r\n",
+            403,
+        ),
+        (allowed_addr, "Host: nas.local\r\nOrigin: null\r\n", 403),
+    ];
+    for (proxy_addr, headers, expected) in cases {
+        let mut stream = TcpStream::connect(proxy_addr).await?;
+        let request = format!("GET / HTTP/1.1\r\n{headers}Connection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await?;
+        let (status, _body) = read_http_response(&mut stream).await?;
+        assert_eq!(status, expected, "{headers}");
+    }
+
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_http_reverse_refuses_ambiguous_hosts_and_origins() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
@@ -666,7 +735,7 @@ async fn test_http_reverse_refuses_ambiguous_hosts_and_origins() -> Result {
         upstream_id,
         Authority::from_authority_str(&origin_addr.to_string())?,
     );
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     let cases = [
@@ -729,7 +798,7 @@ async fn test_http_reverse_checks_the_h2_authority() -> Result {
     let _origin_task =
         AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_headers(listener)));
     let upstream =
-        UpstreamProxy::new(AcceptAll)?.with_forwarded_headers(ForwardedHeaders::PassThrough);
+        UpstreamProxy::new(AcceptAll).with_forwarded_headers(ForwardedHeaders::PassThrough);
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -737,7 +806,7 @@ async fn test_http_reverse_checks_the_h2_authority() -> Result {
         router.endpoint().id(),
         Authority::from_authority_str(&origin_addr.to_string())?,
     );
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
     let (mut sender, _conn_task) = h2_handshake(proxy_addr).await?;
 
@@ -936,7 +1005,7 @@ async fn test_upstream_auth_endpoint() -> Result {
 
     // Spawn another downstream (different endpoint ID) - should be rejected
     let (proxy_addr2, _, proxy_task2) = spawn_downstream_proxy(ProxyMode::Http(
-        HttpProxyOpts::new(StaticForwardProxy(upstream_id)),
+        HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)),
     ))
     .await?;
 
@@ -973,7 +1042,7 @@ async fn test_upstream_auth_authority() -> Result {
         spawn_upstream_proxy_with_auth(AllowAuthorities(vec![allowed_addr.to_string()])).await?;
 
     // Downstream forward proxy using CONNECT
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     // CONNECT to allowed origin should succeed
@@ -1010,7 +1079,7 @@ async fn test_handler_chain_stops_at_a_denial() -> Result {
     let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
     let handler = RequestHandlerChain::default()
         .push(TagAndMiss)
-        .push(StaticReverseProxy(destination.clone()))
+        .push(StaticReverseProxy::new(destination.clone()))
         .push(RouteTo(destination));
     let (proxy_addr, _, _proxy_task) =
         spawn_downstream_proxy(ProxyMode::Http(HttpProxyOpts::new(handler))).await?;
@@ -1049,7 +1118,7 @@ async fn test_downstream_forwards_upgrade_request_with_body() -> Result {
         upstream_id,
         Authority::from_authority_str(&origin_addr.to_string())?,
     );
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     let mut stream = TcpStream::connect(proxy_addr).await?;
@@ -1071,7 +1140,7 @@ async fn test_downstream_forwards_upgrade_request_with_body() -> Result {
 async fn test_unsupported_upgrades_are_ordinary_requests() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
     for upgrade in ["foo", "websocket, foo", "websocket\r\nUpgrade: foo"] {
         let mut stream = TcpStream::connect(proxy_addr).await?;
@@ -1108,7 +1177,7 @@ async fn test_http_forward_post_with_body() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
 
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     let client = proxied_client(proxy_addr)?;
@@ -1137,7 +1206,7 @@ async fn test_http_reverse_post_with_body() -> Result {
         upstream_id,
         Authority::from_authority_str(&origin_addr.to_string())?,
     );
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     let (proxy_addr, _, proxy_task) = spawn_downstream_proxy(mode).await?;
 
     let client = reqwest::Client::new();
@@ -1172,7 +1241,7 @@ async fn test_http_reverse_post_with_body() -> Result {
 async fn test_invalid_http_request() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
 
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, proxy_task) = spawn_downstream_proxy(mode).await?;
 
     // Send garbage that's not valid HTTP
@@ -1208,7 +1277,7 @@ async fn get_with_headers(
 async fn test_request_head_limits() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     let many: String = (0..90).map(|i| format!("x-h{i}: {i}\r\n")).collect();
@@ -1231,13 +1300,11 @@ async fn test_request_head_limits() -> Result {
 #[tokio::test]
 async fn test_request_peek_parses_a_buffered_head() -> Result {
     let head = "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
-    let pipelined = head.repeat(2);
-    let mut reader = Prebuffered::new(pipelined.as_bytes(), 8192);
-    HttpRequest::read(&mut reader).await?;
-    assert_eq!(HttpRequest::peek(&mut reader).await?.0, head.len());
-    let mut full = Prebuffered::new(head.as_bytes(), head.len());
-    full.buffer_more().await?;
-    assert_eq!(HttpRequest::peek(&mut full).await?.0, head.len());
+    for max_len in [8192, head.len()] {
+        let mut reader = Prebuffered::new(head.as_bytes(), max_len);
+        HttpRequest::peek(&mut reader).await?;
+        assert_eq!(HttpRequest::peek(&mut reader).await?.0, head.len());
+    }
     Ok(())
 }
 
@@ -1399,7 +1466,7 @@ async fn test_upstream_refuses_schemes_other_than_http() -> Result {
 async fn test_request_body_timeout_cuts_stalled_uploads_only() -> Result {
     let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
     let proxy =
-        UpstreamProxy::new(AcceptAll)?.with_request_body_timeout(Some(Duration::from_millis(300)));
+        UpstreamProxy::new(AcceptAll).with_request_body_timeout(Some(Duration::from_millis(300)));
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, proxy)
         .spawn();
@@ -1453,6 +1520,7 @@ async fn test_upstream_refuses_https_targets() -> Result {
     ] {
         let (response, _) = send_raw_to_upstream(upstream_id, head).await?;
         assert_eq!(response.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(response.reason(), "Bad Gateway");
         router.shutdown().await.anyerr()?;
     }
     Ok(())
@@ -1489,6 +1557,7 @@ async fn test_upstream_checks_origin_transfer_codings() -> Result {
         let head = format!("GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n");
         let (response, body) = send_raw_to_upstream(upstream_id, &head).await?;
         assert_eq!(response.status, expected, "{framing}");
+        assert_eq!(response.reason(), expected.canonical_reason().unwrap());
         if expected == StatusCode::OK {
             assert!(!response.headers.contains_key(http::header::CONTENT_LENGTH));
             assert_eq!(body, b"hello");
@@ -1519,7 +1588,7 @@ async fn test_chunked_get_reaches_the_origin_with_its_body() -> Result {
 async fn test_proxies_refuse_request_transfer_codings() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
     for (codings, expected) in [
         ("Transfer-Encoding: chunked\r\n", StatusCode::OK),
@@ -1576,7 +1645,7 @@ async fn test_logs_leave_out_credentials() -> Result {
             stream.write_all(response.as_bytes()).await.ok();
         }
     }));
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
     for request in [
         format!(
@@ -1723,7 +1792,7 @@ async fn test_origin_form_to_forward_only_proxy() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
 
     // Only forward mode configured (no reverse)
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, proxy_task) = spawn_downstream_proxy(mode).await?;
 
     // Send origin-form request (no scheme) - this is what a reverse proxy would handle
@@ -1749,7 +1818,7 @@ async fn test_forward_request_to_reverse_only_proxy() -> Result {
 
     let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
     // Only reverse mode configured (no forward)
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     let (proxy_addr, _, proxy_task) = spawn_downstream_proxy(mode).await?;
 
     // Send absolute-form request (with scheme) - this is what a forward proxy would handle
@@ -1776,7 +1845,7 @@ async fn test_connect_to_reverse_only_proxy() -> Result {
 
     let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
     // Only reverse mode configured
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     let (proxy_addr, _, proxy_task) = spawn_downstream_proxy(mode).await?;
 
     // Send CONNECT request
@@ -1798,7 +1867,7 @@ async fn test_connect_to_reverse_only_proxy() -> Result {
 async fn test_connect_unreachable_origin() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
 
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     // CONNECT to a port that's not listening
@@ -1838,6 +1907,46 @@ async fn test_proxy_status_on_rejection() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn test_upstream_answers_with_the_deny_status() -> Result {
+    let head = "CONNECT site.example:443 HTTP/1.1\r\nHost: site.example:443\r\n\r\n";
+    for (status, expected, error) in [
+        (
+            StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
+            "http_request_error",
+        ),
+        (
+            StatusCode::UNAUTHORIZED,
+            StatusCode::UNAUTHORIZED,
+            "http_request_denied",
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "proxy_internal_error",
+        ),
+        (
+            StatusCode::OK,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "proxy_internal_error",
+        ),
+    ] {
+        let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(DenyWith(status)).await?;
+        let (response, _) = send_raw_to_upstream(upstream_id, head).await?;
+        assert_eq!(response.status, expected, "{status}");
+        let expected_error = format!("iroh-proxy-upstream; error={error}");
+        assert_eq!(
+            proxy_status(&response),
+            Some(expected_error.as_str()),
+            "{status}"
+        );
+        router.shutdown().await.anyerr()?;
+    }
+    Ok(())
+}
+
 /// An unreachable origin gets `connection_refused`, for tunnels and forwarded requests.
 #[tokio::test]
 #[traced_test]
@@ -1849,6 +1958,7 @@ async fn test_proxy_status_on_unreachable_origin() -> Result {
     ] {
         let (response, _) = send_raw_to_upstream(upstream_id, head).await?;
         assert_eq!(response.status, StatusCode::BAD_GATEWAY, "{head}");
+        assert_eq!(response.reason(), "Bad Gateway", "{head}");
         assert_eq!(
             proxy_status(&response),
             Some("iroh-proxy-upstream; error=connection_refused"),
@@ -1865,7 +1975,7 @@ async fn test_proxy_status_on_silent_origin() -> Result {
     let (origin_addr, _origin_task) =
         spawn_canned_origin(|_, _| String::new(), Duration::from_secs(10)).await?;
     let proxy =
-        UpstreamProxy::new(AcceptAll)?.with_response_head_timeout(Some(Duration::from_millis(100)));
+        UpstreamProxy::new(AcceptAll).with_response_head_timeout(Some(Duration::from_millis(100)));
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, proxy)
         .spawn();
@@ -1885,7 +1995,7 @@ async fn test_proxy_status_on_silent_origin() -> Result {
 #[traced_test]
 async fn test_proxy_status_on_unknown_upstream() -> Result {
     let unknown = iroh::SecretKey::generate().public();
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(unknown)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(unknown)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
     let mut stream = TcpStream::connect(proxy_addr).await?;
     stream
@@ -1940,7 +2050,7 @@ async fn test_no_proxy_status_on_origin_response() -> Result {
 async fn test_upstream_adds_proxy_status_if_on() -> Result {
     let denied = "iroh-proxy-upstream; error=http_request_denied";
     for (is_enabled, expected) in [(true, Some(denied)), (false, None)] {
-        let proxy = UpstreamProxy::new(DenyAll)?.with_proxy_status(is_enabled);
+        let proxy = UpstreamProxy::new(DenyAll).with_proxy_status(is_enabled);
         let router = Router::builder(bind_endpoint().await?)
             .accept(ALPN, proxy)
             .spawn();
@@ -1963,7 +2073,7 @@ async fn test_upstream_keeps_the_origin_proxy_status_if_off() -> Result {
     );
     let (origin_addr, _origin_task) =
         spawn_canned_origin(|_, _| response.to_owned(), Duration::from_secs(10)).await?;
-    let proxy = UpstreamProxy::new(AcceptAll)?.with_proxy_status(false);
+    let proxy = UpstreamProxy::new(AcceptAll).with_proxy_status(false);
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, proxy)
         .spawn();
@@ -1984,7 +2094,7 @@ async fn test_downstream_adds_proxy_status_if_on() -> Result {
     let denied = "iroh-proxy-downstream; error=http_request_denied";
     for (is_enabled, expected) in [(true, Some(denied)), (false, None)] {
         let routes = HashMap::new();
-        let opts = HttpProxyOpts::new(SubdomainRouter { routes }).proxy_status(is_enabled);
+        let opts = HttpProxyOpts::new(SubdomainRouter { routes }).with_proxy_status(is_enabled);
         let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(ProxyMode::Http(opts)).await?;
         let res = reqwest::Client::new()
             .get(format!("http://{proxy_addr}/path"))
@@ -2005,7 +2115,8 @@ async fn test_downstream_forwards_the_upstream_proxy_status_if_on() -> Result {
     let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(DenyAll).await?;
     let denied = "iroh-proxy-upstream; error=http_request_denied";
     for (is_enabled, expected) in [(true, Some(denied)), (false, None)] {
-        let opts = HttpProxyOpts::new(StaticForwardProxy(upstream_id)).proxy_status(is_enabled);
+        let opts =
+            HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)).with_proxy_status(is_enabled);
         let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(ProxyMode::Http(opts)).await?;
         let client = proxied_client(proxy_addr)?;
         let res = client.get("http://site.example/").send().await.anyerr()?;
@@ -2023,7 +2134,7 @@ async fn test_upstream_raises_concurrent_streams() -> Result {
     let transport = QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(VarInt::from_u32(1))
         .build();
-    let upstream = UpstreamProxy::new(AcceptAll)?.with_max_concurrent_streams(2);
+    let upstream = UpstreamProxy::new(AcceptAll).with_max_concurrent_streams(2);
     let router = Router::builder(bind_endpoint_with_transport(transport).await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -2045,7 +2156,7 @@ async fn test_upstream_raises_concurrent_streams() -> Result {
 #[tokio::test]
 #[traced_test]
 async fn test_upstream_caps_total_streams() -> Result {
-    let upstream = UpstreamProxy::new(AcceptAll)?.with_max_total_streams(1);
+    let upstream = UpstreamProxy::new(AcceptAll).with_max_total_streams(NonZeroUsize::new(1));
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -2111,7 +2222,7 @@ async fn connect_raw_tunnel(
 #[tokio::test]
 #[traced_test]
 async fn test_upstream_drops_responses_the_downstream_stops() -> Result {
-    let upstream = UpstreamProxy::new(AcceptAll)?.with_max_total_streams(1);
+    let upstream = UpstreamProxy::new(AcceptAll).with_max_total_streams(NonZeroUsize::new(1));
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -2164,8 +2275,8 @@ async fn test_upstream_drops_responses_the_downstream_stops() -> Result {
 #[tokio::test]
 #[traced_test]
 async fn test_upstream_drops_requests_the_downstream_stops_before_the_head() -> Result {
-    let upstream = UpstreamProxy::new(AcceptAll)?
-        .with_max_total_streams(1)
+    let upstream = UpstreamProxy::new(AcceptAll)
+        .with_max_total_streams(NonZeroUsize::new(1))
         .with_response_head_timeout(None);
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
@@ -2213,7 +2324,7 @@ async fn test_upstream_drops_requests_the_downstream_stops_before_the_head() -> 
 #[tokio::test]
 #[traced_test]
 async fn test_upstream_ends_tunnels_the_downstream_stops() -> Result {
-    let upstream = UpstreamProxy::new(AcceptAll)?.with_max_total_streams(1);
+    let upstream = UpstreamProxy::new(AcceptAll).with_max_total_streams(NonZeroUsize::new(1));
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -2260,7 +2371,7 @@ async fn test_upstream_ends_tunnels_the_downstream_stops() -> Result {
 #[traced_test]
 async fn test_upstream_shutdown_drops_stuck_streams() -> Result {
     let held = Arc::new(());
-    let upstream = UpstreamProxy::new(Stall(Arc::downgrade(&held)))?;
+    let upstream = UpstreamProxy::new(Stall(Arc::downgrade(&held)));
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -2359,7 +2470,7 @@ async fn test_upstream_enforces_lowered_concurrent_streams() -> Result {
         let transport = QuicTransportConfig::builder()
             .max_concurrent_bidi_streams(VarInt::from_u32(3))
             .build();
-        let upstream = UpstreamProxy::new(AcceptAll)?.with_max_concurrent_streams(limit);
+        let upstream = UpstreamProxy::new(AcceptAll).with_max_concurrent_streams(limit);
         let router = Router::builder(bind_endpoint_with_transport(transport).await?)
             .accept(ALPN, upstream)
             .spawn();
@@ -2390,7 +2501,7 @@ async fn test_upstream_enforces_lowered_concurrent_streams() -> Result {
 #[traced_test]
 async fn test_upstream_closes_idle_tunnels() -> Result {
     let upstream =
-        UpstreamProxy::new(AcceptAll)?.with_tunnel_idle_timeout(Some(Duration::from_millis(100)));
+        UpstreamProxy::new(AcceptAll).with_tunnel_idle_timeout(Some(Duration::from_millis(100)));
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -2435,7 +2546,7 @@ async fn test_listener_closes_clients_without_a_request_head() -> Result {
         bind_endpoint().await?.id(),
         Authority::new("localhost".to_owned(), 1)?,
     );
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     let timeout = Duration::from_millis(200);
     let (proxy_addr, _proxy_task) =
         spawn_downstream_proxy_with_header_read_timeout(mode, timeout).await?;
@@ -2469,7 +2580,7 @@ async fn test_listener_keeps_long_streams() -> Result {
         upstream_id,
         Authority::from_authority_str(&origin_addr.to_string())?,
     );
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     let timeout = Duration::from_millis(300);
     let (proxy_addr, _proxy_task) =
         spawn_downstream_proxy_with_header_read_timeout(mode, timeout).await?;
@@ -2504,7 +2615,7 @@ async fn test_listener_caps_connections() -> Result {
     let (echo_addr, _echo_task) = spawn_echo_server().await?;
     let destination = EndpointAuthority::new(upstream_id, Authority::from(echo_addr));
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default())
-        .with_max_connections(Some(1));
+        .with_max_connections(NonZeroUsize::new(1));
     let listener = TcpListener::bind("localhost:0").await?;
     let proxy_addr = listener.local_addr()?;
     let _proxy_task = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -2541,10 +2652,10 @@ async fn test_listener_caps_upgraded_connections() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (echo_addr, _echo_task) = spawn_echo_server().await?;
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default())
-        .with_max_connections(Some(1));
+        .with_max_connections(NonZeroUsize::new(1));
     let listener = TcpListener::bind("localhost:0").await?;
     let proxy_addr = listener.local_addr()?;
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let _proxy_task = AbortOnDropHandle::new(tokio::spawn(async move {
         proxy.forward_tcp_listener(listener, mode).await
     }));
@@ -2572,7 +2683,7 @@ async fn test_concurrent_requests() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
 
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     let client = proxied_client(proxy_addr)?;
@@ -2606,7 +2717,7 @@ async fn test_large_request_body() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
 
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     let client = proxied_client(proxy_addr)?;
@@ -2639,11 +2750,11 @@ async fn test_forward_and_reverse_combined() -> Result {
         EndpointAuthority::new(upstream_id, Authority::from(reverse_origin_addr));
     let chains = [
         RequestHandlerChain::default()
-            .push(StaticForwardProxy(upstream_id))
-            .push(StaticReverseProxy(reverse_destination.clone())),
+            .push(StaticForwardProxy::new(upstream_id))
+            .push(StaticReverseProxy::new(reverse_destination.clone())),
         RequestHandlerChain::default()
-            .push(StaticReverseProxy(reverse_destination))
-            .push(StaticForwardProxy(upstream_id)),
+            .push(StaticReverseProxy::new(reverse_destination))
+            .push(StaticForwardProxy::new(upstream_id)),
     ];
     for handler in chains {
         let mode = ProxyMode::Http(HttpProxyOpts::new(handler));
@@ -2691,7 +2802,7 @@ async fn h2_multiple_connect_requests_single_connection() -> Result<()> {
 
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
-    let opts = HttpProxyOpts::new(StaticForwardProxy(upstream_id));
+    let opts = HttpProxyOpts::new(StaticForwardProxy::new(upstream_id));
     let (proxy_addr, _, proxy_task) = spawn_downstream_proxy(ProxyMode::Http(opts)).await?;
 
     let (mut sender, conn_task) = h2_handshake(proxy_addr).await?;
@@ -2734,7 +2845,7 @@ async fn h2_reqwest_reverse() -> Result<()> {
         upstream_id,
         Authority::from_authority_str(&origin_addr.to_string())?,
     );
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     let client = reqwest::Client::builder()
@@ -2761,7 +2872,7 @@ async fn h2_reqwest_forward() -> Result<()> {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
 
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     let client = reqwest::Client::builder()
@@ -2806,7 +2917,7 @@ async fn test_websocket_http1_forward_connect() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_websocket_origin("wsorigin").await?;
 
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     // Connect and send CONNECT request manually to get raw stream
@@ -2872,7 +2983,7 @@ async fn test_websocket_http1_forward_absolute() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_websocket_origin("wsorigin").await?;
 
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     // Connect to proxy and send absolute-form request with upgrade headers
@@ -2927,7 +3038,7 @@ async fn test_websocket_http1_reverse() -> Result {
         upstream_id,
         Authority::from_authority_str(&origin_addr.to_string())?,
     );
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     // Connect directly to the reverse proxy
@@ -2972,7 +3083,7 @@ async fn test_websocket_h2_forward_connect() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_websocket_origin("wsorigin").await?;
 
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     // Establish HTTP/2 connection to the proxy
@@ -3043,7 +3154,7 @@ async fn test_h2_extended_connect_refused_by_origin() -> Result {
         upstream_id,
         Authority::from_authority_str(&origin_addr.to_string())?,
     );
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     let (mut sender, _conn_task) = h2_handshake(proxy_addr).await?;
@@ -3087,7 +3198,7 @@ async fn send_h2_websocket_request(
         upstream_id,
         Authority::from_authority_str(&origin_addr.to_string())?,
     );
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
     let (mut sender, _conn_task) = h2_handshake(proxy_addr).await?;
     let request = hyper::Request::builder()
@@ -3215,7 +3326,7 @@ async fn test_downstream_joins_h2_cookies() -> Result {
         upstream_id,
         Authority::from_authority_str(&origin_addr.to_string())?,
     );
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     let (mut sender, _conn_task) = h2_handshake(proxy_addr).await?;
@@ -3248,7 +3359,7 @@ async fn test_websocket_h2_reverse() -> Result {
         upstream_id,
         Authority::from_authority_str(&origin_addr.to_string())?,
     );
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     // Establish HTTP/2 connection to the reverse proxy
@@ -3327,7 +3438,7 @@ async fn test_hop_by_hop_headers_not_forwarded() -> Result {
     let _origin_task = AbortOnDropHandle::new(origin_task);
 
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     // Send request with hop-by-hop headers that should NOT be forwarded
@@ -3383,7 +3494,7 @@ async fn test_response_hop_by_hop_headers_filtered() -> Result {
         spawn_canned_origin(move |_, _| response.to_owned(), Duration::ZERO).await?;
 
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     let mut stream = TcpStream::connect(proxy_addr).await?;
@@ -3454,7 +3565,7 @@ async fn test_uds_http1_reverse() -> Result {
         upstream_id,
         Authority::from_authority_str(&origin_addr.to_string())?,
     );
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     let (socket_path, _, proxy_task) = spawn_downstream_proxy_uds(mode).await?;
 
     // Connect via Unix socket
@@ -3492,7 +3603,7 @@ async fn test_uds_http2_reverse() -> Result<()> {
         upstream_id,
         Authority::from_authority_str(&origin_addr.to_string())?,
     );
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     let (socket_path, _, proxy_task) = spawn_downstream_proxy_uds(mode).await?;
 
     // Connect via Unix socket and perform HTTP/2 handshake
@@ -3691,7 +3802,7 @@ async fn test_downstream_filters_hop_by_hop_headers() -> Result {
         spawn_upstream_proxy_with_auth(EchoHeaders).await?;
     let destination = EndpointAuthority::new(upstream_id, Authority::new("site".to_owned(), 80)?);
 
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
     let mut stream = TcpStream::connect(proxy_addr).await?;
     let request = "GET http://site/ HTTP/1.1\r\nHost: site\r\nConnection: x-hop\r\n\
@@ -3722,7 +3833,7 @@ async fn test_downstream_filters_hop_by_hop_headers() -> Result {
 #[traced_test]
 async fn test_handlers_set_headers_a_client_names_in_connection() -> Result {
     let upstream =
-        UpstreamProxy::new(EchoHeaders)?.with_forwarded_headers(ForwardedHeaders::PassThrough);
+        UpstreamProxy::new(EchoHeaders).with_forwarded_headers(ForwardedHeaders::PassThrough);
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -3730,12 +3841,12 @@ async fn test_handlers_set_headers_a_client_names_in_connection() -> Result {
     let site = EndpointAuthority::new(upstream_id, Authority::new("site".to_owned(), 80)?);
     for (handler, request, expected) in [
         (
-            HttpProxyOpts::new(StaticForwardProxy(upstream_id)),
+            HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)),
             "GET http://site/ HTTP/1.1\r\nHost: site\r\nConnection: via, x-forwarded-for\r\n\r\n",
             &b"host,via,x-forwarded-for"[..],
         ),
         (
-            HttpProxyOpts::new(StaticReverseProxy(site)),
+            HttpProxyOpts::new(StaticReverseProxy::new(site)),
             "GET / HTTP/1.1\r\nHost: localhost\r\n\
              Connection: via, x-forwarded-for, x-forwarded-host\r\n\r\n",
             &b"host,via,x-forwarded-for,x-forwarded-host"[..],
@@ -3804,7 +3915,7 @@ async fn test_upstream_sets_headers_a_remote_names_in_connection() -> Result {
 async fn test_chunked_get_through_the_downstream_keeps_its_body() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
     let mut stream = TcpStream::connect(proxy_addr).await?;
     let request = format!(
@@ -3872,7 +3983,7 @@ async fn test_response_body_timeout_cuts_silent_origins() -> Result {
             Duration::from_secs(10),
         )
         .await?;
-        let proxy = UpstreamProxy::new(AcceptAll)?.with_response_body_timeout(timeout);
+        let proxy = UpstreamProxy::new(AcceptAll).with_response_body_timeout(timeout);
         let router = Router::builder(bind_endpoint().await?)
             .accept(ALPN, proxy)
             .spawn();
@@ -4068,7 +4179,7 @@ async fn test_remapped_requests_get_the_origin_host() -> Result {
     for (origin, expected) in [
         (Origin::new(origin.clone()), origin_addr.to_string()),
         (
-            Origin::new(origin.clone()).preserve_host(),
+            Origin::new(origin.clone()).with_preserved_host(),
             "site.example".to_owned(),
         ),
         (
@@ -4098,8 +4209,8 @@ async fn test_preserved_host_is_the_request_target() -> Result {
     let _origin_task = AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_host(listener)));
     let origin = Authority::from(origin_addr);
     let (router, upstream_id, _) =
-        spawn_upstream_proxy_with_auth(Remap(Origin::new(origin).preserve_host())).await?;
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+        spawn_upstream_proxy_with_auth(Remap(Origin::new(origin).with_preserved_host())).await?;
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
     let mut stream = TcpStream::connect(proxy_addr).await?;
     stream
@@ -4121,7 +4232,7 @@ async fn test_origin_at_an_address_receives_the_requested_host() -> Result {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let origin_addr = listener.local_addr()?;
     let _origin_task = AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_host(listener)));
-    let origin = Origin::from(origin_addr).preserve_host();
+    let origin = Origin::from(origin_addr).with_preserved_host();
     let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let site = Authority::new("site.example".to_owned(), 80)?;
@@ -4292,7 +4403,7 @@ fn test_relative_redirects_stay_on_the_origin() -> Result {
     Ok(())
 }
 
-/// A rejection reaches the client with the status of its reason.
+/// A rejection reaches the client with its status.
 #[tokio::test]
 #[traced_test]
 async fn test_rejections_answer_with_their_status() -> Result {
@@ -4356,7 +4467,7 @@ async fn headers_at_origin(
     let origin = origin(Origin::new(Authority::from_authority_str(
         &origin_addr.to_string(),
     )?));
-    let upstream = UpstreamProxy::new(Remap(origin))?.with_forwarded_headers(policy(downstream_id));
+    let upstream = UpstreamProxy::new(Remap(origin)).with_forwarded_headers(policy(downstream_id));
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -4571,7 +4682,7 @@ fn test_forwarded_for_omits_the_port() -> Result {
 }
 
 #[test]
-fn test_target_authority_keeps_the_origin_port() -> Result {
+fn test_set_target_keeps_the_origin_port() -> Result {
     let mut req = HttpProxyRequest {
         kind: HttpProxyRequestKind::Absolute {
             target: Uri::from_static("https://allowed/path"),
@@ -4579,7 +4690,7 @@ fn test_target_authority_keeps_the_origin_port() -> Result {
         },
         headers: http::HeaderMap::new(),
     };
-    req.set_target_authority(Authority::new("10.0.0.5".to_owned(), 80)?)?;
+    req.set_target(Scheme::HTTPS, Authority::new("10.0.0.5".to_owned(), 80)?)?;
     assert_eq!(req.kind.authority()?.port(), 80);
     Ok(())
 }
@@ -4603,7 +4714,7 @@ mod tls {
             &self,
             _remote_id: EndpointId,
             req: &HttpProxyRequest,
-        ) -> Result<Resolution, Rejection> {
+        ) -> Result<Resolution, Deny> {
             let origin = Origin::new(self.0.clone());
             let is_https = matches!(&req.kind, HttpProxyRequestKind::Absolute { target, .. }
                 if target.scheme() == Some(&http::uri::Scheme::HTTPS));
@@ -4671,7 +4782,7 @@ mod tls {
             .anyerr()?
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let proxy = UpstreamProxy::new(Remap(Origin::new(origin).with_tls()))?
+        let proxy = UpstreamProxy::new(Remap(Origin::new(origin).with_tls()))
             .with_origin_tls(OriginTls::from(Arc::new(config)));
         let (status, body) = get_through_upstream(proxy).await?;
         assert_eq!(status, StatusCode::OK);
@@ -4690,7 +4801,7 @@ mod tls {
             .anyerr()?
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let proxy = UpstreamProxy::new(RemapByScheme(origin))?
+        let proxy = UpstreamProxy::new(RemapByScheme(origin))
             .with_origin_tls(OriginTls::from(Arc::new(config)));
         let router = Router::builder(bind_endpoint().await?)
             .accept(ALPN, proxy)
@@ -4723,7 +4834,7 @@ mod tls {
     #[traced_test]
     async fn test_tls_origin_needs_origin_tls() -> Result {
         let (origin, _, _origin_task) = spawn_tls_origin().await?;
-        let proxy = UpstreamProxy::new(Remap(Origin::new(origin).with_tls()))?;
+        let proxy = UpstreamProxy::new(Remap(Origin::new(origin).with_tls()));
         let (status, _) = get_through_upstream(proxy).await?;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         Ok(())
@@ -4733,7 +4844,7 @@ mod tls {
     #[traced_test]
     async fn test_plain_origin_stays_plain_with_origin_tls() -> Result {
         let (origin_addr, _origin_task) = spawn_origin_server("plain").await?;
-        let proxy = UpstreamProxy::new(Remap(Origin::from(origin_addr)))?
+        let proxy = UpstreamProxy::new(Remap(Origin::from(origin_addr)))
             .with_origin_tls(OriginTls::platform()?);
         let (status, body) = get_through_upstream(proxy).await?;
         assert_eq!(status, StatusCode::OK);
@@ -4754,7 +4865,7 @@ mod tls {
             ),
         ] {
             let origin = Origin::new(origin.clone()).with_tls();
-            let proxy = UpstreamProxy::new(Remap(origin))?.with_origin_tls(tls);
+            let proxy = UpstreamProxy::new(Remap(origin)).with_origin_tls(tls);
             let (status, _) = get_through_upstream(proxy).await?;
             assert_eq!(status, expected);
         }
@@ -4780,7 +4891,7 @@ mod tls {
             ),
             (Origin::new(tls_origin), None, "proxy_configuration_error"),
         ] {
-            let proxy = UpstreamProxy::new(Remap(origin.with_tls()))?;
+            let proxy = UpstreamProxy::new(Remap(origin.with_tls()));
             let proxy = match tls {
                 Some(tls) => proxy.with_origin_tls(tls),
                 None => proxy,
@@ -4858,7 +4969,7 @@ async fn test_direct_responses_claiming_a_handoff_get_500() -> Result {
 async fn test_listener_forwards_the_body_of_a_refused_connect() -> Result {
     let (router, upstream_id, _) =
         spawn_upstream_proxy_with_auth(RespondWith(StatusCode::FORBIDDEN)).await?;
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
 
     let mut stream = TcpStream::connect(proxy_addr).await?;
@@ -5115,7 +5226,7 @@ mod metrics {
         let (origin_addr, origin_task) = spawn_origin_server_echo_body("origin").await?;
         let (upstream_router, upstream_id, upstream_metrics) =
             spawn_upstream_proxy_with_auth(AcceptAll).await?;
-        let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+        let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
         let (proxy_addr, _, downstream_metrics, proxy_task) =
             spawn_downstream_proxy_with_metrics(mode).await?;
         let client = proxied_client(proxy_addr)?;
@@ -5210,7 +5321,7 @@ mod metrics {
         )));
         let (echo_addr, _echo_task) = spawn_echo_server().await?;
         let (ws_addr, _ws_task) = spawn_websocket_origin("wsorigin").await?;
-        let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+        let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
         let (proxy_addr, _, metrics, _proxy_task) =
             spawn_downstream_proxy_with_metrics(mode).await?;
         let client = proxied_client(proxy_addr)?;
@@ -5293,7 +5404,7 @@ mod metrics {
             &self,
             _remote_id: EndpointId,
             _req: &HttpProxyRequest,
-        ) -> Result<Resolution, Rejection> {
+        ) -> Result<Resolution, Deny> {
             tokio::time::sleep(Duration::from_millis(200)).await;
             Ok(Resolution::Respond(http::Response::new(
                 Bytes::from_static(b"late"),

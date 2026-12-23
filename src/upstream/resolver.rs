@@ -3,13 +3,14 @@ use std::{future::Future, net::SocketAddr};
 use bytes::Bytes;
 use dynosaur::dynosaur;
 use http::{
-    HeaderMap, HeaderName, HeaderValue, Response, StatusCode, Uri, header,
-    header::InvalidHeaderValue, uri::Scheme,
+    HeaderMap, HeaderName, HeaderValue, Response, Uri, header, header::InvalidHeaderValue,
+    uri::Scheme,
 };
 use iroh::EndpointId;
-use n0_error::StackError;
 
-use crate::{Authority, HttpProxyRequestKind, parse::HttpProxyRequest, upstream::ForwardedHeaders};
+use crate::{
+    Authority, Deny, HttpProxyRequestKind, parse::HttpProxyRequest, upstream::ForwardedHeaders,
+};
 
 /// Outcome of resolving a proxy request.
 ///
@@ -71,7 +72,7 @@ impl From<Origin> for Resolution {
 /// # async fn resolve(requested: Authority) -> Option<Origin> {
 /// let mut addrs = tokio::net::lookup_host(requested.to_string()).await.ok()?;
 /// let addr = addrs.find(|addr| !addr.ip().is_loopback())?;
-/// Some(Origin::from(addr).preserve_host())
+/// Some(Origin::from(addr).with_preserved_host())
 /// # }
 /// ```
 ///
@@ -139,7 +140,7 @@ impl Origin {
     /// Sends the authority the downstream proxy named as `Host`.
     ///
     /// This is Apache's `ProxyPreserveHost On`, and the default of Caddy and Envoy.
-    pub fn preserve_host(mut self) -> Self {
+    pub fn with_preserved_host(mut self) -> Self {
         self.host = HostRewrite::Preserve;
         self
     }
@@ -307,37 +308,6 @@ impl From<SocketAddr> for Origin {
     }
 }
 
-/// Reasons a request was rejected.
-///
-/// Returned by [`OriginResolver::resolve`] to indicate why a request was rejected.
-/// The upstream proxy answers with [`Rejection::status`].
-#[derive(StackError)]
-#[non_exhaustive]
-pub enum Rejection {
-    /// Credentials are malformed or failed validation.
-    InvalidCredentials,
-    /// Credentials were valid but have expired.
-    TokenExpired,
-    /// The resolver denied this request.
-    Forbidden,
-    /// The request is invalid.
-    BadRequest,
-}
-
-impl Rejection {
-    /// Returns the status the upstream proxy answers with.
-    ///
-    /// `BadRequest` answers 400 Bad Request, and every other reason 403 Forbidden.
-    pub fn status(&self) -> StatusCode {
-        match self {
-            Self::BadRequest => StatusCode::BAD_REQUEST,
-            Self::InvalidCredentials | Self::TokenExpired | Self::Forbidden => {
-                StatusCode::FORBIDDEN
-            }
-        }
-    }
-}
-
 #[dynosaur(pub(crate) DynOriginResolver = dyn(box) OriginResolver)]
 /// Resolves how to handle proxy requests from remote endpoints.
 ///
@@ -348,14 +318,14 @@ pub trait OriginResolver: Send + Sync {
     /// Resolves how to handle the request from `remote_id`.
     ///
     /// Returns a [`Resolution`] decision (forward to an origin, or respond
-    /// directly) to allow the request, or a [`Rejection`] to reject it. `req`
+    /// directly) to allow the request, or a [`Deny`] to reject it. `req`
     /// arrives without hop-by-hop headers, except `Proxy-Authorization` and
     /// those kept for a supported upgrade or a chunked body.
     fn resolve<'a>(
         &'a self,
         remote_id: EndpointId,
         req: &'a HttpProxyRequest,
-    ) -> impl Future<Output = Result<Resolution, Rejection>> + Send + 'a;
+    ) -> impl Future<Output = Result<Resolution, Deny>> + Send + 'a;
 }
 
 /// An origin resolver that rejects all requests with 403 Forbidden.
@@ -367,8 +337,8 @@ impl OriginResolver for DenyAll {
         &self,
         _remote_id: EndpointId,
         _req: &HttpProxyRequest,
-    ) -> Result<Resolution, Rejection> {
-        Err(Rejection::Forbidden)
+    ) -> Result<Resolution, Deny> {
+        Err(Deny::forbidden("DenyAll rejects every request"))
     }
 }
 
@@ -385,8 +355,8 @@ impl OriginResolver for AcceptAll {
         &self,
         _remote_id: EndpointId,
         req: &HttpProxyRequest,
-    ) -> Result<Resolution, Rejection> {
-        let authority = req.kind.authority().map_err(|_| Rejection::BadRequest)?;
+    ) -> Result<Resolution, Deny> {
+        let authority = req.kind.authority().map_err(Deny::bad_request)?;
         let origin = Origin::new(authority);
         let is_https = matches!(&req.kind, HttpProxyRequestKind::Absolute { target, .. }
             if target.scheme() == Some(&Scheme::HTTPS));

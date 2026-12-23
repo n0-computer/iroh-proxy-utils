@@ -2,6 +2,8 @@ use std::{
     convert::Infallible,
     fmt::Debug,
     io,
+    net::SocketAddr,
+    num::NonZeroUsize,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
@@ -43,12 +45,11 @@ use tokio_util::{
 use tracing::{Instrument, debug, error_span, warn};
 
 pub use self::opts::{
-    Deny, ErrorResponder, HttpProxyOpts, PoolOpts, ProxyMode, RequestHandler, RequestHandlerChain,
+    ErrorResponder, HttpProxyOpts, PoolOpts, ProxyMode, RequestHandler, RequestHandlerChain,
     StaticForwardProxy, StaticReverseProxy,
 };
-pub use crate::parse::SrcAddr;
 use crate::{
-    ALPN, Authority, inc_by_delta,
+    ALPN, Authority, Deny, inc_by_delta,
     parse::{
         HttpRequest, HttpResponse, X_FORWARDED_HOST, filter_hop_by_hop_headers,
         filter_hop_by_hop_request_headers, is_chunked, is_supported_upgrade, list_items,
@@ -156,9 +157,10 @@ impl DownstreamProxy {
     ///
     /// A connection beyond the cap waits in the listen backlog until another
     /// one closes. A CONNECT tunnel or WebSocket keeps its connection open
-    /// until it ends.
-    pub fn with_max_connections(mut self, max: Option<usize>) -> Self {
-        self.connections = max.map(|max| Arc::new(Semaphore::new(max.min(Semaphore::MAX_PERMITS))));
+    /// until it ends. `None` removes the cap.
+    pub fn with_max_connections(mut self, max: Option<NonZeroUsize>) -> Self {
+        self.connections =
+            max.map(|max| Arc::new(Semaphore::new(max.get().min(Semaphore::MAX_PERMITS))));
         self
     }
 
@@ -398,8 +400,8 @@ impl DownstreamProxy {
     ///
     /// Refusals from the upstream, such as 403 Forbidden from its resolver,
     /// arrive as responses with an RFC 9209 `Proxy-Status`.
-    /// [`HttpProxyOpts::proxy_status`] does not apply here, so the caller keeps
-    /// or removes the header.
+    /// [`HttpProxyOpts::with_proxy_status`] does not apply here, so the caller
+    /// keeps or removes the header.
     ///
     /// # Errors
     ///
@@ -809,6 +811,18 @@ impl SplittableStream for tokio::net::UnixStream {
     }
 }
 
+/// Source address for downstream client streams.
+#[derive(derive_more::From, Debug, Clone, derive_more::Display)]
+pub enum SrcAddr {
+    /// A TCP source address.
+    #[display("{_0}")]
+    Tcp(SocketAddr),
+    /// A Unix domain socket source address.
+    #[cfg(unix)]
+    #[display("Unix({_0:?})")]
+    Unix(std::os::unix::net::SocketAddr),
+}
+
 /// Bidirectional QUIC streams for an established tunnel.
 ///
 /// Returned by [`DownstreamProxy::create_tunnel`] after a successful CONNECT
@@ -861,11 +875,9 @@ pub struct ProxyError {
 impl From<Deny> for ProxyError {
     #[track_caller]
     fn from(value: Deny) -> Self {
-        let error_type = match value.code.is_client_error() {
-            true => ProxyErrorType::from_refusal(value.code),
-            false => ProxyErrorType::ProxyInternalError,
-        };
-        ProxyError::with_cause(value.code, error_type, value.reason)
+        let status = value.status();
+        let error_type = ProxyErrorType::from_refusal(status);
+        ProxyError::with_cause(status, error_type, value.into_reason())
     }
 }
 

@@ -1,6 +1,7 @@
 use std::{
     error::Error,
     io,
+    num::NonZeroUsize,
     pin::Pin,
     sync::{
         Arc,
@@ -52,6 +53,7 @@ use crate::{
         set_upgrade, strip_userinfo, upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
+    traits::Prebufferable,
     util::{
         HEADER_SECTION_MAX_LENGTH, Prebuffered, StoppableRead, TrackedIo, finish_or_reset,
         forward_bidi,
@@ -127,8 +129,8 @@ const DEFAULT_MAX_TOTAL_STREAMS: usize = 512;
 /// # Resolution
 ///
 /// All requests pass through an [`OriginResolver`] before processing. Rejected
-/// requests receive the status of their [`Rejection`]. Forwarded headers such
-/// as `X-Forwarded-For` follow [`ForwardedHeaders`], set with
+/// requests receive the status of their [`Deny`](crate::Deny). Forwarded
+/// headers such as `X-Forwarded-For` follow [`ForwardedHeaders`], set with
 /// [`Self::with_forwarded_headers`].
 ///
 /// Each error response the proxy generates carries an RFC 9209 `Proxy-Status`,
@@ -139,7 +141,7 @@ const DEFAULT_MAX_TOTAL_STREAMS: usize = 512;
 /// Implements [`ProtocolHandler`] for use with iroh's [`Router`](iroh::protocol::Router):
 ///
 /// ```ignore
-/// let proxy = UpstreamProxy::new(AcceptAll)?;
+/// let proxy = UpstreamProxy::new(AcceptAll);
 /// let router = Router::builder(endpoint)
 ///     .accept(ALPN, proxy)
 ///     .spawn();
@@ -199,9 +201,9 @@ impl ProtocolHandler for UpstreamProxy {
 
 impl UpstreamProxy {
     /// Creates a new upstream proxy with the provided resolver.
-    pub fn new(auth: impl OriginResolver + 'static) -> Result<Self> {
-        Ok(Self {
-            auth: DynOriginResolver::new_arc(auth),
+    pub fn new(resolver: impl OriginResolver + 'static) -> Self {
+        Self {
+            auth: DynOriginResolver::new_arc(resolver),
             conn_id: Default::default(),
             shutdown: CancellationToken::new(),
             abort: CancellationToken::new(),
@@ -220,7 +222,7 @@ impl UpstreamProxy {
             is_proxy_status_enabled: true,
             max_concurrent_streams: None,
             streams: Arc::new(Semaphore::new(DEFAULT_MAX_TOTAL_STREAMS)),
-        })
+        }
     }
 
     /// Sets how long an origin may take for the response head after the request, 60 s by default.
@@ -286,9 +288,10 @@ impl UpstreamProxy {
     ///
     /// A stream beyond the cap gets `503 Service Unavailable` at once. The cap
     /// also bounds concurrent DNS lookups under pass-through resolvers such as
-    /// [`AcceptAll`]. Defaults to 512.
-    pub fn with_max_total_streams(mut self, count: usize) -> Self {
-        self.streams = Arc::new(Semaphore::new(count.min(Semaphore::MAX_PERMITS)));
+    /// [`AcceptAll`]. Defaults to 512, and `None` removes the cap.
+    pub fn with_max_total_streams(mut self, max: Option<NonZeroUsize>) -> Self {
+        let max = max.map_or(Semaphore::MAX_PERMITS, NonZeroUsize::get);
+        self.streams = Arc::new(Semaphore::new(max.min(Semaphore::MAX_PERMITS)));
         self
     }
 
@@ -496,11 +499,12 @@ impl UpstreamProxy {
                 debug!("request resolved, continue");
                 resolved
             }
-            Err(reason) => {
+            Err(deny) => {
                 metrics.requests_denied.inc();
-                debug!(?reason, "request rejected, abort");
-                let response = HttpResponse::new(reason.status());
-                let error = ProxyErrorType::from_refusal(reason.status());
+                let status = deny.status();
+                debug!(%status, "request rejected, abort: {:#}", deny.reason());
+                let response = HttpResponse::new(status);
+                let error = ProxyErrorType::from_refusal(status);
                 return respond_and_finish(
                     downstream_send,
                     response,
@@ -543,9 +547,9 @@ impl UpstreamProxy {
                 origin
             }
         };
-        // Per-target metrics are keyed by the resolved origin. A pass-through
-        // resolver such as `AcceptAll` lets remotes fill the map to its limit.
-        let req_metrics = outcome.set_target(origin.authority().clone());
+        // A pass-through resolver such as `AcceptAll` lets remotes fill the
+        // per-origin metrics to their limit.
+        let req_metrics = outcome.set_origin(origin.authority().clone());
         req_metrics.bytes_to_origin.inc_by(request_len as u64);
 
         match req.kind {
@@ -594,14 +598,13 @@ impl UpstreamProxy {
             }
             HttpProxyRequestKind::Absolute { method, target } => {
                 let refusal = match (scheme == Scheme::HTTPS, origin.scheme() == Scheme::HTTPS) {
-                    (true, false) => Some("Origin Without TLS"),
-                    (_, true) if !http_client.has_tls() => Some("Origin TLS Not Enabled"),
+                    (true, false) => Some("Origin without TLS"),
+                    (_, true) if !http_client.has_tls() => Some("Origin TLS not enabled"),
                     _ => None,
                 };
                 if let Some(reason) = refusal {
-                    let response = HttpResponse::with_reason(StatusCode::BAD_GATEWAY, reason);
                     let error = ProxyErrorType::ProxyConfigurationError;
-                    respond_and_finish(downstream_send, response, error, is_proxy_status_enabled)
+                    error_response_and_finish(downstream_send, error, is_proxy_status_enabled)
                         .await?;
                     return Err(anyerr!(
                         "{reason} for {}://{}",
@@ -883,7 +886,7 @@ async fn forward_response(
     send: &mut SendStream,
     body_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
-    req_metrics: &TargetMetrics,
+    req_metrics: &OriginMetrics,
     is_proxy_status_enabled: bool,
 ) -> Result<()> {
     let on_upgrade = hyper::upgrade::on(&mut response);
@@ -904,10 +907,8 @@ async fn forward_response(
         }
         Ok(false) => {}
         Err(_) => {
-            let response =
-                HttpResponse::with_reason(StatusCode::BAD_GATEWAY, "Bad Transfer-Encoding");
             let error = ProxyErrorType::HttpProtocolError;
-            respond_and_finish(send, response, error, is_proxy_status_enabled).await?;
+            error_response_and_finish(send, error, is_proxy_status_enabled).await?;
             return Err(anyerr!("Origin sent a transfer coding other than chunked"));
         }
     }
@@ -921,9 +922,8 @@ async fn forward_response(
                 .eq_ignore_ascii_case(protocol.as_bytes())
         }) && switched.next().is_none();
         if !is_requested {
-            let response = HttpResponse::with_reason(StatusCode::BAD_GATEWAY, "Bad Upgrade");
             let error = ProxyErrorType::HttpProtocolError;
-            respond_and_finish(send, response, error, is_proxy_status_enabled).await?;
+            error_response_and_finish(send, error, is_proxy_status_enabled).await?;
             return Err(anyerr!(
                 "Origin switched to another protocol than requested"
             ));
@@ -993,7 +993,7 @@ async fn error_response_and_finish(
     error: ProxyErrorType,
     is_proxy_status_enabled: bool,
 ) -> Result<()> {
-    let response = HttpResponse::with_reason(StatusCode::BAD_GATEWAY, "Origin Is Unreachable");
+    let response = HttpResponse::new(StatusCode::BAD_GATEWAY);
     respond_and_finish(send, response, error, is_proxy_status_enabled).await
 }
 

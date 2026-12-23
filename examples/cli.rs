@@ -8,10 +8,10 @@ use std::{
 use clap::Parser;
 use iroh::{Endpoint, EndpointId, endpoint::presets, protocol::Router};
 use iroh_proxy_utils::{
-    ALPN, Authority, HttpRequest, IROH_DESTINATION_HEADER,
+    ALPN, Authority, Deny, HttpRequest, IROH_DESTINATION_HEADER,
     downstream::{
-        Deny, DownstreamProxy, EndpointAuthority, HttpProxyOpts, ProxyMode, RequestHandler,
-        SrcAddr, StaticForwardProxy, StaticReverseProxy,
+        DownstreamProxy, EndpointAuthority, HttpProxyOpts, ProxyMode, RequestHandler, SrcAddr,
+        StaticForwardProxy, StaticReverseProxy,
     },
     upstream::{AcceptAll, UpstreamProxy},
 };
@@ -228,7 +228,7 @@ async fn cmd_upstream() -> Result<()> {
     let endpoint_id = endpoint.id();
     // A demo only: `AcceptAll` lets every remote reach this host's network.
     let router = Router::builder(endpoint)
-        .accept(ALPN, UpstreamProxy::new(AcceptAll)?)
+        .accept(ALPN, UpstreamProxy::new(AcceptAll))
         .spawn();
     println!("demo upstream endpoint, open to any host: {endpoint_id}");
     tokio::signal::ctrl_c().await?;
@@ -245,7 +245,7 @@ async fn cmd_reverse_proxy(port: u16, upstream: EndpointId, origin: String) -> R
     let addr = listener.local_addr()?;
     let authority = Authority::from_authority_str(&origin)?;
     let destination = EndpointAuthority::new(upstream, authority);
-    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     println!("reverse proxy listening on {addr}");
     tokio::select! {
         res = proxy.forward_tcp_listener(listener, mode) => res?,
@@ -325,7 +325,7 @@ async fn spawn_bench_server(
     let upstream_endpoint = Endpoint::bind(presets::N0).await?;
     let upstream_id = upstream_endpoint.id();
     let router = Router::builder(upstream_endpoint)
-        .accept(ALPN, UpstreamProxy::new(AcceptAll)?)
+        .accept(ALPN, UpstreamProxy::new(AcceptAll))
         .spawn();
     router.endpoint().online().await;
     println!("upstream endpoint: {upstream_id}");
@@ -335,7 +335,7 @@ async fn spawn_bench_server(
     let forward_proxy = DownstreamProxy::new(forward_endpoint.clone(), Default::default());
     let forward_listener = TcpListener::bind(format!("127.0.0.1:{forward_port}")).await?;
     let forward_addr = forward_listener.local_addr()?;
-    let forward_mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let forward_mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     tokio::spawn(async move {
         if let Err(e) = forward_proxy
             .forward_tcp_listener(forward_listener, forward_mode)
@@ -352,7 +352,7 @@ async fn spawn_bench_server(
     let reverse_addr = reverse_listener.local_addr()?;
     let authority = Authority::from_authority_str(&origin_addr.to_string())?;
     let destination = EndpointAuthority::new(upstream_id, authority);
-    let reverse_mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy(destination)));
+    let reverse_mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     tokio::spawn(async move {
         if let Err(e) = reverse_proxy
             .forward_tcp_listener(reverse_listener, reverse_mode)
