@@ -1297,6 +1297,19 @@ async fn test_request_head_limits() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+async fn test_request_peek_parses_a_buffered_head() -> Result {
+    let head = "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
+    let pipelined = head.repeat(2);
+    let mut reader = Prebuffered::new(pipelined.as_bytes(), 8192);
+    HttpRequest::read(&mut reader).await?;
+    assert_eq!(HttpRequest::peek(&mut reader).await?.0, head.len());
+    let mut full = Prebuffered::new(head.as_bytes(), head.len());
+    full.buffer_more().await?;
+    assert_eq!(HttpRequest::peek(&mut full).await?.0, head.len());
+    Ok(())
+}
+
 /// Writes `head` on a new stream to the upstream proxy and returns the response and its body.
 async fn send_raw_to_upstream(
     upstream_id: EndpointId,
@@ -3153,6 +3166,10 @@ async fn test_h2_extended_connect_refused_by_origin() -> Result {
         .anyerr()?;
     let res = sender.send_request(req).await.anyerr()?;
     assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        res.headers().get("proxy-status").unwrap(),
+        "iroh-proxy-downstream; error=http_protocol_error"
+    );
 
     upstream_router.shutdown().await.anyerr()?;
     Ok(())
