@@ -6,7 +6,7 @@ use std::{
     num::NonZeroUsize,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll, ready},
+    task::{Poll, ready},
     time::Duration,
 };
 
@@ -31,7 +31,6 @@ use iroh::{
 use iroh_util::connection_pool::{self, ConnectionPool, ConnectionRef, PoolConnectError};
 use n0_error::{AnyError, Result, StdResultExt, anyerr, stack_error};
 use n0_future::{Stream, TryStreamExt};
-use pin_project::pin_project;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -56,7 +55,6 @@ use crate::{
         response_has_content, set_upgrade, strip_userinfo, upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType},
-    traits::Prebufferable,
     util::{HEADER_SECTION_MAX_LENGTH, Prebuffered, TrackedIo, finish_or_reset, forward_bidi},
 };
 
@@ -141,7 +139,7 @@ impl DownstreamProxy {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "upstream"))]
     pub(crate) fn with_header_read_timeout(mut self, timeout: Duration) -> Self {
         self.header_read_timeout = timeout;
         self
@@ -191,7 +189,7 @@ impl DownstreamProxy {
         if response.status != StatusCode::OK {
             Err(ProxyError::new(
                 Some(response.status),
-                anyerr!("Upstream gateway returned error response"),
+                anyerr!("upstream gateway returned error response"),
             ))
         } else {
             Ok(TunnelClientStreams { send, recv, conn })
@@ -270,7 +268,7 @@ impl DownstreamProxy {
                         .forward_stream(client_addr, stream, &mode, permit)
                         .await
                     {
-                        warn!("Failed to handle connection: {err:#}");
+                        warn!("failed to handle connection: {err:#}");
                     }
                 })
                 .instrument(span),
@@ -324,7 +322,7 @@ impl DownstreamProxy {
                         {
                             Ok(res) => res,
                             Err(err) => {
-                                warn!("Error while forwarding HTTP/2 request: {err:#}");
+                                warn!("error while forwarding HTTP/2 request: {err:#}");
                                 opts.error_response(&err).await
                             }
                         };
@@ -367,7 +365,7 @@ impl DownstreamProxy {
             .await
             .map_err(|_| {
                 let error_type = ProxyErrorType::ConnectionTimeout;
-                let err = anyerr!("Timed out opening a stream");
+                let err = anyerr!("timed out opening a stream");
                 ProxyError::with_cause(StatusCode::GATEWAY_TIMEOUT, error_type, err)
             })?
             .map_err(|err| {
@@ -594,7 +592,7 @@ impl DownstreamProxy {
             } else if is_h2_extended_connect && response.status.is_success() {
                 // An extended CONNECT client reads any 2xx as an open tunnel.
                 return Err(ProxyError::protocol_error(anyerr!(
-                    "Origin answered the upgrade with {}",
+                    "origin answered the upgrade with {}",
                     response.status
                 )));
             }
@@ -621,7 +619,7 @@ impl DownstreamProxy {
                 "received response header from upstream"
             );
             if response.status == StatusCode::SWITCHING_PROTOCOLS {
-                let err = anyerr!("Upstream switched protocols unasked");
+                let err = anyerr!("upstream switched protocols unasked");
                 return Err(ProxyError::protocol_error(err));
             }
             response_to_hyper(response, &request.method, upstream_recv, upload, outcome)
@@ -641,7 +639,7 @@ fn split_request<B: Body>(
     // hyper removes only the chunked framing, so the marker would drop any other coding.
     is_chunked(request.headers()).map_err(|status| {
         let error_type = ProxyErrorType::HttpRequestError;
-        let err = anyerr!("Unsupported Transfer-Encoding");
+        let err = anyerr!("unsupported Transfer-Encoding");
         ProxyError::with_cause(status, error_type, err)
     })?;
     let original_version = request.version();
@@ -720,7 +718,7 @@ fn convert_h2_extended_connect_to_upgrade<B>(request: &mut Request<B>) -> Result
         .and_then(|protocol| HeaderValue::from_str(protocol).ok())
         .ok_or_else(|| {
             let error_type = ProxyErrorType::HttpRequestError;
-            let err = anyerr!("Extended CONNECT to an unsupported protocol");
+            let err = anyerr!("extended CONNECT to an unsupported protocol");
             ProxyError::with_cause(StatusCode::NOT_IMPLEMENTED, error_type, err)
         })?;
     debug!(
@@ -740,7 +738,7 @@ fn set_websocket_key(headers: &mut http::HeaderMap) -> Result<HeaderValue, Proxy
     };
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce)
-        .map_err(|err| internal_error(anyerr!("Failed to make a WebSocket key: {err}")))?;
+        .map_err(|err| internal_error(anyerr!("failed to make a WebSocket key: {err}")))?;
     let key = BASE64.encode(nonce);
     let mut sha1 = sha1_smol::Sha1::new();
     sha1.update(key.as_bytes());
@@ -773,7 +771,7 @@ fn check_websocket_handshake(
     match is_accepted && is_offered {
         true => Ok(()),
         false => {
-            let err = anyerr!("Origin did not complete the WebSocket handshake");
+            let err = anyerr!("origin did not complete the WebSocket handshake");
             Err(ProxyError::protocol_error(err))
         }
     }
@@ -999,66 +997,6 @@ impl Drop for RequestOutcome {
     }
 }
 
-/// A response body stream completing `outcome` at its last byte and ending `upload` on drop.
-#[pin_project]
-#[derive(Debug)]
-struct TrackedStream<S> {
-    #[pin]
-    inner: S,
-    remaining: Option<u64>,
-    outcome: Option<RequestOutcome>,
-    _upload: DropGuard,
-}
-
-impl<S> TrackedStream<S>
-where
-    S: Stream<Item = Result<Bytes, io::Error>> + Send,
-{
-    fn new(inner: S, length: Option<u64>, outcome: RequestOutcome, upload: DropGuard) -> Self {
-        let outcome = match length {
-            Some(0) => {
-                outcome.complete();
-                None
-            }
-            _ => Some(outcome),
-        };
-        Self {
-            inner,
-            remaining: length,
-            outcome,
-            _upload: upload,
-        }
-    }
-}
-
-impl<S> Stream for TrackedStream<S>
-where
-    S: Stream<Item = Result<Bytes, io::Error>> + Send,
-{
-    type Item = S::Item;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.project();
-        let item = ready!(this.inner.poll_next(cx));
-        let is_complete = match &item {
-            None => true,
-            Some(Err(_)) => {
-                this.outcome.take();
-                false
-            }
-            // hyper drops a body unread once `Content-Length` bytes are out.
-            Some(Ok(bytes)) => this.remaining.as_mut().is_some_and(|remaining| {
-                *remaining = remaining.saturating_sub(bytes.len() as u64);
-                *remaining == 0
-            }),
-        };
-        if let Some(outcome) = this.outcome.take_if(|_| is_complete) {
-            outcome.complete();
-        }
-        Poll::Ready(item)
-    }
-}
-
 /// Converts `response` for hyper, with no body.
 fn bodiless_response(response: HttpResponse) -> Response<ResponseBody> {
     let mut hyper_response = Response::new(Empty::new().map_err(infallible_to_io).boxed());
@@ -1085,11 +1023,36 @@ where
         outcome.complete();
         return bodiless_response(response);
     }
-    let length = response
+    let mut remaining: Option<u64> = response
         .headers
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok()?.parse().ok());
-    let stream = TrackedStream::new(ReaderStream::new(body), length, outcome, upload);
+    let mut outcome = Some(outcome);
+    if let Some(outcome) = outcome.take_if(|_| remaining == Some(0)) {
+        outcome.complete();
+    }
+    let mut body = ReaderStream::new(body);
+    let stream = n0_future::stream::poll_fn(move |cx| {
+        // This moves `upload` into the stream, so the upload ends when the body drops.
+        let _upload = &upload;
+        let item = ready!(Pin::new(&mut body).poll_next(cx));
+        let is_complete = match &item {
+            None => true,
+            Some(Err(_)) => {
+                outcome.take();
+                false
+            }
+            // hyper drops a body unread once `Content-Length` bytes are out.
+            Some(Ok(bytes)) => remaining.as_mut().is_some_and(|remaining| {
+                *remaining = remaining.saturating_sub(bytes.len() as u64);
+                *remaining == 0
+            }),
+        };
+        if let Some(outcome) = outcome.take_if(|_| is_complete) {
+            outcome.complete();
+        }
+        Poll::Ready(item)
+    });
     let body = StreamBody::new(stream.map_ok(Frame::data)).boxed();
     bodiless_response(response).map(|_| body)
 }
@@ -1114,15 +1077,14 @@ where
                 debug!("upstream stopped reading the request body");
                 return Ok(());
             }
-            () = cancelled => Err(anyerr!("Request ended before its body")),
+            () = cancelled => Err(anyerr!("request ended before its body")),
         };
         finish_or_reset(&mut send.into_inner(), result)
     });
     cancel.drop_guard()
 }
 
-/// Forwards hyper body to send stream without finishing.
-/// Used for upgrade requests where we may need to continue using the stream.
+/// Writes the data frames of `body` to `send`, and leaves `send` open.
 async fn forward_hyper_body<B>(body: B, send: &mut (impl AsyncWrite + Unpin)) -> Result<()>
 where
     B: Body<Data = Bytes>,
@@ -1163,7 +1125,9 @@ async fn forward_hyper_upgrade(
     Ok(())
 }
 
-async fn read_response(recv: &mut impl Prebufferable) -> Result<HttpResponse, ProxyError> {
+async fn read_response(
+    recv: &mut Prebuffered<impl AsyncRead + Unpin>,
+) -> Result<HttpResponse, ProxyError> {
     HttpResponse::read(recv)
         .await
         .map_err(ProxyError::bad_gateway)

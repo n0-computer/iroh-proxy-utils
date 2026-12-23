@@ -10,7 +10,6 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tracing::trace;
 
 pub(crate) use self::prebuffered::Prebuffered;
-use crate::traits::Prebufferable;
 
 mod prebuffered;
 
@@ -99,28 +98,6 @@ impl<T: Unpin, F: Fn(u64) + Unpin, G: Unpin> TrackedIo<T, F, G> {
             inc: self.inc,
             _guard: Some(guard),
         }
-    }
-}
-
-impl<R: AsyncRead + Unpin + Send, F: Fn(u64) + Unpin + Send, G: Unpin + Send> Prebufferable
-    for TrackedIo<Prebuffered<R>, F, G>
-{
-    fn is_full(&self) -> bool {
-        self.inner.is_full()
-    }
-
-    fn buffer(&self) -> &[u8] {
-        self.inner.buffer()
-    }
-
-    fn discard(&mut self, n: usize) {
-        self.inner.discard(n)
-    }
-
-    async fn buffer_more(&mut self) -> tokio::io::Result<usize> {
-        let n = self.inner.buffer_more().await?;
-        (self.inc)(n as u64);
-        Ok(n)
     }
 }
 

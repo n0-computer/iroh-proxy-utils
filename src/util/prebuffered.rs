@@ -12,8 +12,6 @@ use std::{
 use bytes::{BufMut, BytesMut};
 use tokio::io::{self, AsyncRead, AsyncReadExt, ReadBuf};
 
-use crate::traits::Prebufferable;
-
 /// Initial capacity for the internal buffer.
 const INITIAL_CAPACITY: usize = 4 * 1024;
 
@@ -27,24 +25,6 @@ pub struct Prebuffered<R> {
     max_len: usize,
 }
 
-impl<R: AsyncRead + Unpin + Send> Prebufferable for Prebuffered<R> {
-    fn is_full(&self) -> bool {
-        Prebuffered::is_full(self)
-    }
-
-    fn buffer(&self) -> &[u8] {
-        Prebuffered::buffer(self)
-    }
-
-    fn discard(&mut self, n: usize) {
-        let _ = self.buf.split_to(n.min(self.buf.len()));
-    }
-
-    fn buffer_more(&mut self) -> impl Future<Output = io::Result<usize>> + Send {
-        Prebuffered::buffer_more(self)
-    }
-}
-
 impl<R: AsyncRead + Unpin> Prebuffered<R> {
     /// Creates a new `Prebuffered` wrapper.
     pub(crate) fn new(inner: R, max_len: usize) -> Self {
@@ -55,23 +35,19 @@ impl<R: AsyncRead + Unpin> Prebuffered<R> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn unlimited(inner: R) -> Self {
-        Self::new(inner, usize::MAX)
+    /// Returns whether the buffer has reached its size limit.
+    pub(crate) fn is_full(&self) -> bool {
+        self.buf.len() == self.max_len
     }
 
     /// Returns the unconsumed buffered bytes.
     pub(crate) fn buffer(&self) -> &[u8] {
-        &self.buf[..]
+        &self.buf
     }
 
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.buf.len()
-    }
-
-    pub(crate) fn is_full(&self) -> bool {
-        self.buf.len() == self.max_len
+    /// Discards up to `n` bytes from the front of the buffer.
+    pub(crate) fn discard(&mut self, n: usize) {
+        let _ = self.buf.split_to(n.min(self.buf.len()));
     }
 
     /// Buffers more data from the inner reader.
@@ -89,6 +65,16 @@ impl<R: AsyncRead + Unpin> Prebuffered<R> {
         } else {
             Ok(n)
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unlimited(inner: R) -> Self {
+        Self::new(inner, usize::MAX)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.buf.len()
     }
 
     /// Returns the buffer and the inner reader.
