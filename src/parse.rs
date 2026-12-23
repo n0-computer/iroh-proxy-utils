@@ -287,9 +287,11 @@ impl HttpRequest {
     pub fn try_into_proxy_request(self) -> Result<HttpProxyRequest> {
         let (kind, authority) = match self.method {
             Method::CONNECT => {
-                let target = Authority::from_authority_uri(&self.uri)?;
-                let authority = target.clone();
-                (HttpProxyRequestKind::Tunnel { target }, authority)
+                let authority = Authority::from_authority_uri(&self.uri)?;
+                let kind = HttpProxyRequestKind::Tunnel {
+                    authority: authority.clone(),
+                };
+                (kind, authority)
             }
             _ => {
                 if self.uri.scheme().is_none() || self.uri.authority().is_none() {
@@ -297,8 +299,8 @@ impl HttpRequest {
                 }
                 let authority = Authority::from_absolute_uri(&self.uri)?;
                 let kind = HttpProxyRequestKind::Absolute {
-                    target: self.uri,
                     method: self.method,
+                    uri: self.uri,
                 };
                 (kind, authority)
             }
@@ -354,7 +356,7 @@ impl HttpRequest {
                         self.uri.authority().is_some(),
                         "invalid request target: scheme without authority"
                     );
-                    Ok(HttpRequestKind::Http1Absolute)
+                    Ok(HttpRequestKind::Absolute)
                 } else {
                     Ok(HttpRequestKind::Origin)
                 }
@@ -491,7 +493,7 @@ pub enum HttpRequestKind {
     ///
     /// Only available in HTTP/1, because in HTTP/2 origin-form requests usually
     /// have the authority set as well.
-    Http1Absolute,
+    Absolute,
     /// Request with origin-form target (`/path`).
     Origin,
 }
@@ -505,14 +507,14 @@ pub enum HttpProxyRequestKind {
     /// CONNECT tunnel request with authority-form target.
     Tunnel {
         /// The `host:port` to tunnel to.
-        target: Authority,
+        authority: Authority,
     },
     /// Forward proxy request with absolute-form target.
     Absolute {
-        /// The full target URL.
-        target: Uri,
         /// The HTTP method.
         method: Method,
+        /// The full target URL.
+        uri: Uri,
     },
 }
 
@@ -549,7 +551,7 @@ impl HttpProxyRequest {
     pub fn scheme(&self) -> Option<&Scheme> {
         match &self.kind {
             HttpProxyRequestKind::Tunnel { .. } => None,
-            HttpProxyRequestKind::Absolute { target, .. } => target.scheme(),
+            HttpProxyRequestKind::Absolute { uri, .. } => uri.scheme(),
         }
     }
 
@@ -557,9 +559,9 @@ impl HttpProxyRequest {
     #[cfg(feature = "upstream")]
     pub(crate) fn set_target(&mut self, scheme: Scheme, authority: Authority) -> Result<()> {
         match &mut self.kind {
-            HttpProxyRequestKind::Tunnel { target } => *target = authority.clone(),
-            HttpProxyRequestKind::Absolute { target, .. } => {
-                *target = authority.to_absolute_uri(scheme, target)?;
+            HttpProxyRequestKind::Tunnel { authority: target } => *target = authority.clone(),
+            HttpProxyRequestKind::Absolute { uri, .. } => {
+                *uri = authority.to_absolute_uri(scheme, uri)?;
             }
         }
         self.authority = authority;

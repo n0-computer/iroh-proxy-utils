@@ -502,8 +502,8 @@ impl OriginResolver for RespondWithTarget {
         req: &HttpProxyRequest,
     ) -> Result<Resolution, Deny> {
         let target = match req.kind() {
-            HttpProxyRequestKind::Tunnel { target } => target.to_string(),
-            HttpProxyRequestKind::Absolute { target, .. } => target.to_string(),
+            HttpProxyRequestKind::Tunnel { authority } => authority.to_string(),
+            HttpProxyRequestKind::Absolute { uri, .. } => uri.to_string(),
         };
         let response = http::Response::new(bytes::Bytes::from(target));
         Ok(Resolution::Respond(response))
@@ -4798,10 +4798,10 @@ fn test_set_target_keeps_the_origin_port() -> Result {
     assert_eq!(req.authority().port(), 443);
     req.set_target(Scheme::HTTPS, Authority::new("10.0.0.5".to_owned(), 80)?)?;
     assert_eq!(req.authority().port(), 80);
-    let HttpProxyRequestKind::Absolute { target, .. } = req.kind() else {
+    let HttpProxyRequestKind::Absolute { uri, .. } = req.kind() else {
         n0_error::bail_any!("not an absolute-form request");
     };
-    assert_eq!(*target, Uri::from_static("https://10.0.0.5:80/path"));
+    assert_eq!(*uri, Uri::from_static("https://10.0.0.5:80/path"));
     Ok(())
 }
 

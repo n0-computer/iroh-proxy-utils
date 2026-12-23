@@ -516,10 +516,10 @@ impl UpstreamProxy {
             }
         };
 
-        if let HttpProxyRequestKind::Absolute { method, target } = &req.kind
+        if let HttpProxyRequestKind::Absolute { method, uri } = &req.kind
             && matches!(resolved, Resolution::Forward(_))
             && let Some(answer) =
-                answer_max_forwards(method, target, Version::HTTP_11, &mut req.headers)
+                answer_max_forwards(method, uri, Version::HTTP_11, &mut req.headers)
         {
             resolved = Resolution::Respond(answer);
         }
@@ -562,7 +562,7 @@ impl UpstreamProxy {
         counters.add_to_origin(request_len as u64);
 
         match req.kind {
-            HttpProxyRequestKind::Tunnel { target: authority } => {
+            HttpProxyRequestKind::Tunnel { authority } => {
                 debug!(%authority, "tunnel request: connecting to origin");
                 match connect_origin(&authority).await {
                     Err(err) => {
@@ -601,7 +601,7 @@ impl UpstreamProxy {
                     }
                 }
             }
-            HttpProxyRequestKind::Absolute { method, target } => {
+            HttpProxyRequestKind::Absolute { method, uri } => {
                 let refusal = match (scheme == Scheme::HTTPS, origin.scheme() == Scheme::HTTPS) {
                     (true, false) => Some("origin without TLS"),
                     (_, true) if !http_client.has_tls() => Some("origin TLS not enabled"),
@@ -618,7 +618,7 @@ impl UpstreamProxy {
                         origin.authority()
                     ));
                 }
-                let authority = target.authority().map(strip_userinfo);
+                let authority = uri.authority().map(strip_userinfo);
                 debug!(
                     ?authority,
                     ?protocol,
@@ -654,7 +654,7 @@ impl UpstreamProxy {
                 };
                 let mut request = Request::new(body);
                 *request.method_mut() = method;
-                *request.uri_mut() = target;
+                *request.uri_mut() = uri;
                 *request.headers_mut() = headers;
 
                 let silence = async {

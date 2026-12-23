@@ -487,7 +487,7 @@ impl DownstreamProxy {
         // A forward proxy names itself in the responses it forwards (RFC 9110 Section 7.6.3).
         let is_forward = matches!(
             request.classify(),
-            Ok(HttpRequestKind::Tunnel | HttpRequestKind::Http1Absolute)
+            Ok(HttpRequestKind::Tunnel | HttpRequestKind::Absolute)
         );
         let destination = opts
             .endpoint_resolver
