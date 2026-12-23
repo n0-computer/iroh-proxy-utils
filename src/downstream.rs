@@ -593,7 +593,7 @@ impl DownstreamProxy {
                 response.headers.remove(header::SEC_WEBSOCKET_ACCEPT);
             } else if is_h2_extended_connect && response.status.is_success() {
                 // An extended CONNECT client reads any 2xx as an open tunnel.
-                return Err(ProxyError::bad_gateway(anyerr!(
+                return Err(ProxyError::protocol_error(anyerr!(
                     "origin answered the upgrade with {}",
                     response.status
                 )));

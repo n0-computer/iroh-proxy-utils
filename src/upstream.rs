@@ -578,14 +578,13 @@ impl UpstreamProxy {
             }
             HttpProxyRequestKind::Absolute { method, target } => {
                 let refusal = match (scheme == Scheme::HTTPS, origin.scheme() == Scheme::HTTPS) {
-                    (true, false) => Some("Origin Without TLS"),
-                    (_, true) if !http_client.has_tls() => Some("Origin TLS Not Enabled"),
+                    (true, false) => Some("origin without TLS"),
+                    (_, true) if !http_client.has_tls() => Some("origin TLS not enabled"),
                     _ => None,
                 };
                 if let Some(reason) = refusal {
-                    let response = HttpResponse::with_reason(StatusCode::BAD_GATEWAY, reason);
                     let error = ProxyErrorType::ProxyConfigurationError;
-                    downstream.respond_and_finish(response, error).await?;
+                    downstream.refuse(StatusCode::BAD_GATEWAY, error).await?;
                     return Err(anyerr!(
                         "{reason} for {}://{}",
                         origin.scheme(),
@@ -872,10 +871,8 @@ async fn forward_response(
         }
         Ok(false) => {}
         Err(_) => {
-            let response =
-                HttpResponse::with_reason(StatusCode::BAD_GATEWAY, "Bad Transfer-Encoding");
             let error = ProxyErrorType::HttpProtocolError;
-            downstream.respond_and_finish(response, error).await?;
+            downstream.refuse(StatusCode::BAD_GATEWAY, error).await?;
             return Err(anyerr!("origin sent a transfer coding other than chunked"));
         }
     }
@@ -889,9 +886,8 @@ async fn forward_response(
                 .eq_ignore_ascii_case(protocol.as_bytes())
         }) && switched.next().is_none();
         if !is_requested {
-            let response = HttpResponse::with_reason(StatusCode::BAD_GATEWAY, "Bad Upgrade");
             let error = ProxyErrorType::HttpProtocolError;
-            downstream.respond_and_finish(response, error).await?;
+            downstream.refuse(StatusCode::BAD_GATEWAY, error).await?;
             return Err(anyerr!(
                 "origin switched to another protocol than requested"
             ));

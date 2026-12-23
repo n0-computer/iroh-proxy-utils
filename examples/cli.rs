@@ -335,7 +335,7 @@ async fn spawn_bench_server(
     let forward_proxy = DownstreamProxy::new(forward_endpoint.clone(), Default::default());
     let forward_listener = TcpListener::bind(format!("127.0.0.1:{forward_port}")).await?;
     let forward_addr = forward_listener.local_addr()?;
-    let forward_mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy(upstream_id)));
+    let forward_mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
     tokio::spawn(async move {
         if let Err(e) = forward_proxy
             .forward_tcp_listener(forward_listener, forward_mode)
