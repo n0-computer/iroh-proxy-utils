@@ -19,7 +19,7 @@ use n0_error::{Result, StdResultExt};
 use tokio::net::TcpListener;
 use tracing::{Instrument, debug, error_span, info, info_span, warn};
 
-/// The header naming the upstream endpoint a forward proxy request goes to.
+/// The header carrying the upstream endpoint id of a forward proxy request.
 const IROH_DESTINATION_HEADER: &str = "Iroh-Destination";
 
 #[derive(Parser, Clone)]

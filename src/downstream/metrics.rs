@@ -29,7 +29,7 @@ pub struct DownstreamMetrics {
     pub requests_denied: Counter,
     /// Requests that successfully finished and were proxied upstream.
     pub requests_completed: Counter,
-    /// Accepted requests that failed, as on an upstream or network error.
+    /// Accepted requests ending in an upstream or network error.
     pub requests_failed: Counter,
 
     /// Iroh connections opened to upstream proxies.

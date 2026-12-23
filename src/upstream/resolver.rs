@@ -327,7 +327,7 @@ pub trait OriginResolver: Send + Sync {
     ) -> impl Future<Output = Result<Resolution, Deny>> + Send + 'a;
 }
 
-/// An origin resolver that denies all requests with 403 Forbidden.
+/// An origin resolver denying every request with 403 Forbidden.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DenyAll;
 

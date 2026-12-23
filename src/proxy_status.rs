@@ -13,7 +13,7 @@ pub const DOWNSTREAM_PROXY_NAME: &str = "iroh-proxy-downstream";
 /// The name of the upstream proxy in `Proxy-Status`, an sf-token per RFC 8941 Section 3.3.4.
 pub const UPSTREAM_PROXY_NAME: &str = "iroh-proxy-upstream";
 
-/// The RFC 9209 `Proxy-Status` header, which both proxies add to their error responses.
+/// The RFC 9209 `Proxy-Status` header both proxies add to their error responses.
 pub const PROXY_STATUS: HeaderName = HeaderName::from_static("proxy-status");
 
 /// A failure kind of RFC 9209 Section 2.3.

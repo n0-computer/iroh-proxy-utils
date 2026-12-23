@@ -166,19 +166,17 @@ impl DownstreamProxy {
 
     /// Sets whether forwarded requests keep `X-Forwarded-Host`, on by default.
     ///
-    /// When on, [`Self::send_request`] sets the header, and in HTTP listeners
-    /// the resolver may set it, as [`HttpRequest::set_target`] does. When off,
-    /// the proxy removes it, in listeners after the resolver.
+    /// With `false`, the proxy removes the header, in HTTP listeners after the
+    /// resolver. With `true`, [`Self::send_request`] sets it.
     pub fn with_forwarded_host(mut self, is_enabled: bool) -> Self {
         self.is_host_forwarded = is_enabled;
         self
     }
 
-    /// Sets how long the upstream may take for a response head after the request, unlimited by default.
+    /// Sets how long the upstream may take to send a response head, unlimited by default.
     ///
-    /// The time starts once the request body is sent, and a request past it
-    /// fails with 504 Gateway Timeout. It applies to [`Self::send_request`]
-    /// and to HTTP listeners, but not to tunnels.
+    /// The timer starts once the request body is sent. A late response head
+    /// fails the request with 504 Gateway Timeout. Tunnels have no such limit.
     pub fn with_response_head_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.response_head_timeout = timeout;
         self
@@ -947,7 +945,7 @@ pub enum ClientAddr {
 
 /// A CONNECT tunnel through an upstream proxy, open while this value lives.
 ///
-/// Returned by [`DownstreamProxy::open_tunnel`]. Reads and writes carry the
+/// [`DownstreamProxy::open_tunnel`] opens it. Reads and writes carry the
 /// tunnel's bytes, and a shutdown ends the direction toward the origin.
 #[derive(Debug)]
 pub struct Tunnel {

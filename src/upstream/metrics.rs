@@ -21,9 +21,9 @@ pub struct UpstreamMetrics {
     pub requests_accepted: Counter,
     /// Requests the resolver denied.
     pub requests_denied: Counter,
-    /// Accepted requests that finished.
+    /// Accepted requests finishing without an error.
     pub requests_completed: Counter,
-    /// Accepted requests that failed, as on an origin or network error.
+    /// Accepted requests ending in an origin or network error.
     pub requests_failed: Counter,
     /// Requests to origins past the first 1024, without metrics of their own.
     pub requests_overflowed: Counter,
@@ -42,7 +42,7 @@ pub struct UpstreamMetrics {
 impl UpstreamMetrics {
     /// Returns the number of requests currently in flight.
     ///
-    /// Calculated as `accepted - completed - failed` using saturating arithmetic.
+    /// Uses saturating arithmetic since counters are read non-atomically.
     pub fn active_requests(&self) -> u64 {
         self.requests_accepted
             .get()
@@ -65,14 +65,13 @@ impl UpstreamMetrics {
 
 /// Metrics of each origin an [`UpstreamProxy`](super::UpstreamProxy) forwards to.
 ///
-/// Origins are keyed by the authority the resolver forwarded to. The first
-/// 1024 origins get their own metrics, and requests to later ones count in
-/// [`UpstreamMetrics::requests_overflowed`].
+/// Keys are the authorities the resolver forwards to. Requests to origins past
+/// the first 1024 count only in [`UpstreamMetrics::requests_overflowed`].
 #[derive(Debug, Default)]
 pub struct OriginMetricsMap(RwLock<BTreeMap<Authority, Arc<OriginMetrics>>>);
 
 impl OriginMetricsMap {
-    /// Returns the metrics of `origin`, if any requests were forwarded to it.
+    /// Returns the metrics of `origin`, if it has any.
     pub fn origin(&self, origin: &Authority) -> Option<Arc<OriginMetrics>> {
         let origins = self.0.read().expect("poisoned");
         origins.get(origin).cloned()
@@ -113,19 +112,19 @@ impl OriginMetricsMap {
 pub struct OriginMetrics {
     /// Requests forwarded to this origin.
     pub requests_accepted: Counter,
-    /// Forwarded requests that finished.
+    /// Forwarded requests finishing without an error.
     pub requests_completed: Counter,
-    /// Forwarded requests that failed, as on a connection error or an unreachable origin.
+    /// Forwarded requests ending in an error, such as an unreachable origin.
     pub requests_failed: Counter,
     /// Bytes of requests to this origin, as received over iroh.
     ///
-    /// The count is of the iroh stream, not the origin socket, so header
-    /// rewrites, chunk framing and TLS are left out.
+    /// The count covers the iroh stream only, so header rewrites, chunk
+    /// framing and TLS on the origin socket are left out.
     pub bytes_to_origin: Counter,
     /// Bytes of responses from this origin, as written back over iroh.
     ///
-    /// The count is of the iroh stream, not the origin socket, so header
-    /// rewrites, chunk framing and TLS are left out.
+    /// The count covers the iroh stream only, so header rewrites, chunk
+    /// framing and TLS on the origin socket are left out.
     pub bytes_from_origin: Counter,
 }
 
