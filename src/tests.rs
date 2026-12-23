@@ -3429,6 +3429,33 @@ async fn test_websocket_upgrades_check_the_switched_protocol() -> Result {
 
 #[tokio::test]
 #[traced_test]
+async fn test_websocket_upgrades_check_the_connection_option() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    for (connection, status) in [
+        ("Connection: keep-alive, Upgrade\r\n", StatusCode::OK),
+        ("Connection: keep-alive\r\n", StatusCode::BAD_GATEWAY),
+        ("", StatusCode::BAD_GATEWAY),
+    ] {
+        let (origin_addr, _origin_task) = spawn_canned_origin(
+            move |_, request| {
+                let accept = websocket_accept(request);
+                format!(
+                    "HTTP/1.1 101 Switching Protocols\r\n{connection}\
+                     Upgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                )
+            },
+            Duration::from_secs(1),
+        )
+        .await?;
+        let response = send_h2_websocket_request(upstream_id, origin_addr, "websocket").await?;
+        assert_eq!(response.status(), status, "{connection}");
+    }
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_downstream_joins_h2_cookies() -> Result {
     use bytes::Bytes;
     use hyper::Request;

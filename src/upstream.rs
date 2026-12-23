@@ -49,8 +49,8 @@ use crate::{
     Authority, HttpResponse,
     parse::{
         HttpProxyRequestKind, HttpRequest, filter_hop_by_hop_headers,
-        filter_hop_by_hop_request_headers, is_chunked, list_items, response_has_content,
-        set_upgrade, strip_userinfo, upgrade_protocol,
+        filter_hop_by_hop_request_headers, is_chunked, list_items, lists_upgrade,
+        response_has_content, set_upgrade, strip_userinfo, upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
     traits::Prebufferable,
@@ -885,7 +885,7 @@ async fn forward_response(
         }
     }
     let upgrade = upgrade.filter(|_| head.status == StatusCode::SWITCHING_PROTOCOLS);
-    // The origin's 101 must name the requested protocol (RFC 9110 Section 7.8).
+    // The origin's 101 must name the requested protocol and list `upgrade` (RFC 9110 Section 7.8).
     if let Some((protocol, _)) = &upgrade {
         let mut switched = list_items(&head.headers, header::UPGRADE);
         let is_requested = switched.next().is_some_and(|switched| {
@@ -893,11 +893,11 @@ async fn forward_response(
                 .as_bytes()
                 .eq_ignore_ascii_case(protocol.as_bytes())
         }) && switched.next().is_none();
-        if !is_requested {
+        if !is_requested || !lists_upgrade(&head.headers) {
             let error = ProxyErrorType::HttpProtocolError;
             downstream.refuse(StatusCode::BAD_GATEWAY, error).await?;
             return Err(anyerr!(
-                "origin switched to another protocol than requested"
+                "origin's 101 does not complete the requested upgrade"
             ));
         }
     }

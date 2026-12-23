@@ -799,8 +799,6 @@ pub(crate) fn is_supported_upgrade(protocol: &str) -> bool {
 /// Any other upgrade is an ordinary request.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn upgrade_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
-    let lists_upgrade = list_items(headers, header::CONNECTION)
-        .any(|option| option.eq_ignore_ascii_case("upgrade"));
     // An upgrade's body goes out after the response, and an origin may answer only after it.
     let has_body = headers.contains_key(header::TRANSFER_ENCODING)
         || headers
@@ -810,7 +808,13 @@ pub(crate) fn upgrade_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
     let mut protocols = headers.get_all(header::UPGRADE).iter();
     let protocol = protocols.next().filter(|_| protocols.next().is_none())?;
     let is_supported = protocol.to_str().is_ok_and(is_supported_upgrade);
-    (lists_upgrade && !has_body && is_supported).then(|| protocol.clone())
+    (lists_upgrade(headers) && !has_body && is_supported).then(|| protocol.clone())
+}
+
+/// Returns whether the `Connection` fields of `headers` list the `upgrade` option.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+pub(crate) fn lists_upgrade(headers: &HeaderMap) -> bool {
+    list_items(headers, header::CONNECTION).any(|option| option.eq_ignore_ascii_case("upgrade"))
 }
 
 /// Returns whether `headers` mark a chunked body, the only transfer coding the proxies forward.
