@@ -1,7 +1,7 @@
 use std::{
     error::Error,
     io,
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     pin::Pin,
     sync::{
         Arc,
@@ -96,7 +96,7 @@ type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
 
 // Each stream can hold an origin socket, so this stays well below the common
 // soft limit of 1024 file descriptors.
-const DEFAULT_MAX_TOTAL_STREAMS: usize = 512;
+const DEFAULT_MAX_STREAMS: usize = 512;
 
 /// Proxy that receives iroh streams and forwards them to origin servers.
 ///
@@ -162,7 +162,7 @@ pub struct UpstreamProxy {
     origin_metrics: Arc<OriginMetricsMap>,
     forwarded_headers: Arc<ForwardedHeaders>,
     is_proxy_status_enabled: bool,
-    max_concurrent_streams: Option<u32>,
+    max_streams_per_connection: Option<NonZeroU32>,
     streams: Arc<Semaphore>,
 }
 
@@ -174,8 +174,8 @@ impl ProtocolHandler for UpstreamProxy {
     ) -> std::result::Result<(), iroh::protocol::AcceptError> {
         debug!(remote_id=%connection.remote_id().fmt_short(), "accepted connection");
         self.metrics.iroh_connections_accepted.inc();
-        if let Some(count) = self.max_concurrent_streams {
-            connection.set_max_concurrent_bi_streams(VarInt::from_u32(count));
+        if let Some(max) = self.max_streams_per_connection {
+            connection.set_max_concurrent_bi_streams(VarInt::from_u32(max.get()));
         }
         let res = self
             .handle_connection(connection)
@@ -225,8 +225,8 @@ impl UpstreamProxy {
             origin_metrics: Default::default(),
             forwarded_headers: Default::default(),
             is_proxy_status_enabled: true,
-            max_concurrent_streams: None,
-            streams: Arc::new(Semaphore::new(DEFAULT_MAX_TOTAL_STREAMS)),
+            max_streams_per_connection: None,
+            streams: Arc::new(Semaphore::new(DEFAULT_MAX_STREAMS)),
         }
     }
 
@@ -284,8 +284,8 @@ impl UpstreamProxy {
     /// Service Unavailable` after 10 s. A stream on credit from before the
     /// limit was set gets `503 Service Unavailable` at once. Unset, the
     /// endpoint's transport config applies.
-    pub fn with_max_concurrent_streams(mut self, count: u32) -> Self {
-        self.max_concurrent_streams = Some(count);
+    pub fn with_max_streams_per_connection(mut self, max: NonZeroU32) -> Self {
+        self.max_streams_per_connection = Some(max);
         self
     }
 
@@ -294,7 +294,7 @@ impl UpstreamProxy {
     /// A stream beyond the cap gets `503 Service Unavailable` at once. The cap
     /// also bounds concurrent DNS lookups under pass-through resolvers such as
     /// [`AcceptAll`]. Defaults to 512, and `None` removes the cap.
-    pub fn with_max_total_streams(mut self, max: Option<NonZeroUsize>) -> Self {
+    pub fn with_max_streams(mut self, max: Option<NonZeroUsize>) -> Self {
         let max = max.map_or(Semaphore::MAX_PERMITS, NonZeroUsize::get);
         self.streams = Arc::new(Semaphore::new(max.min(Semaphore::MAX_PERMITS)));
         self
@@ -326,9 +326,9 @@ impl UpstreamProxy {
     async fn handle_connection(&self, connection: Connection) -> Result<()> {
         let remote_id = connection.remote_id();
         // The peer may still hold stream credit from before the limit was set.
-        let connection_streams = self.max_concurrent_streams.map(|count| {
-            let count = usize::try_from(count).unwrap_or(Semaphore::MAX_PERMITS);
-            Arc::new(Semaphore::new(count.min(Semaphore::MAX_PERMITS)))
+        let connection_streams = self.max_streams_per_connection.map(|max| {
+            let max = usize::try_from(max.get()).unwrap_or(Semaphore::MAX_PERMITS);
+            Arc::new(Semaphore::new(max.min(Semaphore::MAX_PERMITS)))
         });
         let mut stream_id = 0;
         loop {

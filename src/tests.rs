@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     net::{Ipv6Addr, SocketAddr},
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     str::FromStr,
     sync::{Arc, OnceLock, Weak},
     time::Duration,
@@ -1942,11 +1942,12 @@ async fn test_downstream_answers_503_without_a_free_stream() -> Result {
 
 #[tokio::test]
 #[traced_test]
-async fn test_upstream_raises_concurrent_streams() -> Result {
+async fn test_upstream_raises_streams_per_connection() -> Result {
     let transport = QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(VarInt::from_u32(1))
         .build();
-    let upstream = UpstreamProxy::new(AcceptAll).with_max_concurrent_streams(2);
+    let upstream =
+        UpstreamProxy::new(AcceptAll).with_max_streams_per_connection(NonZeroU32::new(2).unwrap());
     let router = Router::builder(bind_endpoint_with_transport(transport).await?)
         .accept(ALPN, upstream)
         .spawn();
@@ -1967,8 +1968,8 @@ async fn test_upstream_raises_concurrent_streams() -> Result {
 
 #[tokio::test]
 #[traced_test]
-async fn test_upstream_caps_total_streams() -> Result {
-    let upstream = UpstreamProxy::new(AcceptAll).with_max_total_streams(NonZeroUsize::new(1));
+async fn test_upstream_caps_streams() -> Result {
+    let upstream = UpstreamProxy::new(AcceptAll).with_max_streams(NonZeroUsize::new(1));
     let router = spawn_router(upstream).await?;
     let (echo_addr, _echo_task) = spawn_echo_server().await?;
     let destination = EndpointAuthority::new(router.endpoint().id(), Authority::from(echo_addr));
@@ -2032,7 +2033,7 @@ async fn connect_raw_tunnel(
 #[tokio::test]
 #[traced_test]
 async fn test_upstream_drops_responses_the_downstream_stops() -> Result {
-    let upstream = UpstreamProxy::new(AcceptAll).with_max_total_streams(NonZeroUsize::new(1));
+    let upstream = UpstreamProxy::new(AcceptAll).with_max_streams(NonZeroUsize::new(1));
     let router = spawn_router(upstream).await?;
     let upstream_id = router.endpoint().id();
     let listener = TcpListener::bind("localhost:0").await?;
@@ -2084,7 +2085,7 @@ async fn test_upstream_drops_responses_the_downstream_stops() -> Result {
 #[traced_test]
 async fn test_upstream_drops_requests_the_downstream_stops_before_the_head() -> Result {
     let upstream = UpstreamProxy::new(AcceptAll)
-        .with_max_total_streams(NonZeroUsize::new(1))
+        .with_max_streams(NonZeroUsize::new(1))
         .with_response_head_timeout(None);
     let router = spawn_router(upstream).await?;
     let upstream_id = router.endpoint().id();
@@ -2130,7 +2131,7 @@ async fn test_upstream_drops_requests_the_downstream_stops_before_the_head() -> 
 #[tokio::test]
 #[traced_test]
 async fn test_upstream_ends_tunnels_the_downstream_stops() -> Result {
-    let upstream = UpstreamProxy::new(AcceptAll).with_max_total_streams(NonZeroUsize::new(1));
+    let upstream = UpstreamProxy::new(AcceptAll).with_max_streams(NonZeroUsize::new(1));
     let router = spawn_router(upstream).await?;
     let listener = TcpListener::bind("localhost:0").await?;
     let replying_addr = listener.local_addr()?;
@@ -2296,36 +2297,29 @@ async fn test_upstream_shutdown_resets_cut_off_streams() -> Result {
 
 #[tokio::test]
 #[traced_test]
-async fn test_upstream_enforces_lowered_concurrent_streams() -> Result {
+async fn test_upstream_enforces_lowered_streams_per_connection() -> Result {
     let (echo_addr, _echo_task) = spawn_echo_server().await?;
-    for limit in [0, 1] {
-        let transport = QuicTransportConfig::builder()
-            .max_concurrent_bidi_streams(VarInt::from_u32(3))
-            .build();
-        let upstream = UpstreamProxy::new(AcceptAll).with_max_concurrent_streams(limit);
-        let router = Router::builder(bind_endpoint_with_transport(transport).await?)
-            .accept(ALPN, upstream)
-            .spawn();
-        let upstream_id = router.endpoint().id();
-        let endpoint = bind_endpoint().await?;
-        let connection = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
-        let held = match limit {
-            0 => None,
-            _ => Some(connect_raw_tunnel(&connection, echo_addr).await?),
-        };
-        let (_, _, status) = raw_connect(&connection, echo_addr).await?;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "limit {limit}");
-        if held.is_some() {
-            let other = bind_endpoint().await?;
-            let other_connection = other.connect(upstream_id, ALPN).await.anyerr()?;
-            connect_raw_tunnel(&other_connection, echo_addr).await?;
-            drop(held);
-            connection.close(VarInt::from_u32(0), b"done");
-            let reconnected = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
-            connect_raw_tunnel(&reconnected, echo_addr).await?;
-        }
-        router.shutdown().await.anyerr()?;
-    }
+    let transport = QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(VarInt::from_u32(3))
+        .build();
+    let upstream = UpstreamProxy::new(AcceptAll).with_max_streams_per_connection(NonZeroU32::MIN);
+    let router = Router::builder(bind_endpoint_with_transport(transport).await?)
+        .accept(ALPN, upstream)
+        .spawn();
+    let upstream_id = router.endpoint().id();
+    let endpoint = bind_endpoint().await?;
+    let connection = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
+    let held = connect_raw_tunnel(&connection, echo_addr).await?;
+    let (_, _, status) = raw_connect(&connection, echo_addr).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let other = bind_endpoint().await?;
+    let other_connection = other.connect(upstream_id, ALPN).await.anyerr()?;
+    connect_raw_tunnel(&other_connection, echo_addr).await?;
+    drop(held);
+    connection.close(VarInt::from_u32(0), b"done");
+    let reconnected = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
+    connect_raw_tunnel(&reconnected, echo_addr).await?;
+    router.shutdown().await.anyerr()?;
     Ok(())
 }
 
