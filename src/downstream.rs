@@ -34,7 +34,7 @@ use n0_future::{Stream, TryStreamExt};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
 };
 use tokio_util::{
     future::FutureExt,
@@ -107,6 +107,7 @@ pub struct DownstreamProxy {
     metrics: Arc<DownstreamMetrics>,
     is_host_forwarded: bool,
     header_read_timeout: Duration,
+    response_head_timeout: Option<Duration>,
     connections: Option<Arc<Semaphore>>,
 }
 
@@ -127,6 +128,7 @@ impl DownstreamProxy {
             metrics,
             is_host_forwarded: true,
             header_read_timeout: HEADER_READ_TIMEOUT,
+            response_head_timeout: None,
             connections: None,
         }
     }
@@ -159,6 +161,16 @@ impl DownstreamProxy {
     /// Sets whether [`Self::send_request`] sets `X-Forwarded-Host` or removes it, on by default.
     pub fn with_forwarded_host(mut self, is_enabled: bool) -> Self {
         self.is_host_forwarded = is_enabled;
+        self
+    }
+
+    /// Sets how long the upstream may take for a response head after the request, unlimited by default.
+    ///
+    /// The time starts once the request body is sent, and a request past it
+    /// fails with 504 Gateway Timeout. It applies to [`Self::send_request`]
+    /// and to HTTP listeners, but not to tunnels.
+    pub fn with_response_head_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.response_head_timeout = timeout;
         self
     }
 
@@ -505,6 +517,29 @@ impl DownstreamProxy {
         Ok(response)
     }
 
+    /// Reads the upstream's response head, failing once `sent` resolves and the head timeout passes.
+    async fn read_response_head(
+        &self,
+        recv: &mut Prebuffered<impl AsyncRead + Unpin>,
+        sent: impl Future,
+    ) -> Result<HttpResponse, ProxyError> {
+        let Some(timeout) = self.response_head_timeout else {
+            return read_response(recv).await;
+        };
+        let silence = async {
+            sent.await;
+            tokio::time::sleep(timeout).await;
+        };
+        tokio::select! {
+            response = read_response(recv) => response,
+            () = silence => {
+                let error_type = ProxyErrorType::HttpResponseTimeout;
+                let err = anyerr!("timed out waiting for the upstream's response head");
+                Err(ProxyError::with_cause(StatusCode::GATEWAY_TIMEOUT, error_type, err))
+            }
+        }
+    }
+
     /// Counts an accepted request in the metrics, and returns its outcome.
     fn accept_request(&self, flags: RequestFlags) -> RequestOutcome {
         let RequestFlags {
@@ -601,7 +636,8 @@ impl DownstreamProxy {
         let response = if let Some(upgrade_fut) = upgrade {
             // For upgrade requests: First read the response to see if the upgrade was accepted.
             // Only then forward the request body as upgrade stream.
-            let mut response = read_response(&mut upstream_recv).await?;
+            let response = self.read_response_head(&mut upstream_recv, std::future::ready(()));
+            let mut response = response.await?;
             debug!(status = %response.status, "read connect response");
 
             let is_ok = match is_h2_extended_connect {
@@ -639,14 +675,15 @@ impl DownstreamProxy {
                 });
                 bodiless_response(response)
             } else {
-                let upload = spawn_upload(body, upstream_send);
+                let (upload, _) = spawn_upload(body, upstream_send);
                 response_to_hyper(response, &request.method, upstream_recv, upload, outcome)
             }
         } else {
             // For non-upgrade requests: Forward the body and read the response concurrently.
             // The upload ends with the response, or with this future if it is dropped first.
-            let upload = spawn_upload(body, upstream_send);
-            let mut response = read_response(&mut upstream_recv).await?;
+            let (upload, uploaded) = spawn_upload(body, upstream_send);
+            let response = self.read_response_head(&mut upstream_recv, uploaded);
+            let mut response = response.await?;
             filter_hop_by_hop_request_headers(&mut response.headers, false);
             debug!(
                 status = %response.status,
@@ -1166,7 +1203,12 @@ where
 }
 
 /// Spawns the upload of `body` to `send`, cut off once the returned guard drops.
-fn spawn_upload<B, F, G>(body: B, mut send: TrackedIo<SendStream, F, G>) -> DropGuard
+///
+/// The returned receiver resolves once the upload ends.
+fn spawn_upload<B, F, G>(
+    body: B,
+    mut send: TrackedIo<SendStream, F, G>,
+) -> (DropGuard, oneshot::Receiver<()>)
 where
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -1175,7 +1217,9 @@ where
 {
     let cancel = CancellationToken::new();
     let cancelled = cancel.clone().cancelled_owned();
+    let (uploaded_tx, uploaded) = oneshot::channel();
     spawn(async move {
+        let _uploaded_tx = uploaded_tx;
         // A body pending its next frame would hold the stream after the upstream answered.
         let stopped = send.get_ref().stopped();
         // The stream finishes when dropped, so a cut-off upload resets it.
@@ -1189,7 +1233,7 @@ where
         };
         finish_or_reset(&mut send.into_inner(), result)
     });
-    cancel.drop_guard()
+    (cancel.drop_guard(), uploaded)
 }
 
 /// Writes the data frames of `body` to `send`, and leaves `send` open.

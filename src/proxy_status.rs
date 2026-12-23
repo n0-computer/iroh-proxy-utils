@@ -31,7 +31,6 @@ pub(crate) enum ProxyErrorType {
     HttpProtocolError,
     HttpRequestDenied,
     HttpRequestError,
-    #[cfg(feature = "upstream")]
     HttpResponseTimeout,
     #[cfg(feature = "upstream")]
     HttpResponseTransferCoding,

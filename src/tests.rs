@@ -4089,6 +4089,51 @@ async fn test_cancelled_request_body_never_completes() -> Result {
 
 #[tokio::test]
 #[traced_test]
+async fn test_send_request_times_out_after_the_request() -> Result {
+    let upstream = UpstreamProxy::new(AcceptAll).with_response_head_timeout(None);
+    let router = spawn_router(upstream).await?;
+    let listener = TcpListener::bind("localhost:0").await?;
+    let silent = Authority::from(listener.local_addr()?);
+    let _silent_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut accepted = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            accepted.push(stream);
+        }
+    }));
+    let (echo_addr, _echo_task) = spawn_origin_server_echo_body("origin").await?;
+    let proxy = DownstreamProxy::new(bind_endpoint().await?)
+        .with_response_head_timeout(Some(Duration::from_millis(200)));
+
+    let destination = EndpointAuthority::new(router.endpoint().id(), silent);
+    let request = http::Request::get("/")
+        .body(Empty::<bytes::Bytes>::new())
+        .anyerr()?;
+    let err = proxy
+        .send_request(&destination, request)
+        .timeout(Duration::from_secs(5))
+        .await
+        .anyerr()?
+        .err()
+        .map(|err| err.response_status());
+    assert_eq!(err, Some(Some(StatusCode::GATEWAY_TIMEOUT)));
+
+    let destination = EndpointAuthority::new(router.endpoint().id(), Authority::from(echo_addr));
+    let (tx, rx) = mpsc::channel(1);
+    let upload = tokio::spawn(async move {
+        tx.send(bytes::Bytes::from_static(b"hello")).await.ok();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    });
+    let response = proxy
+        .send_request(&destination, channel_upload(rx)?)
+        .await?;
+    upload.await.anyerr()?;
+    assert_eq!(response.status(), StatusCode::OK);
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_send_request_forwards_bodies_without_framing() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
