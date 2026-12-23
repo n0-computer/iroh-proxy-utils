@@ -15,13 +15,20 @@ Work in progress. API subject to change.
 
 This crate provides two main components for building HTTP proxies that bridge TCP and HTTP over iroh:
 
-* The **DownstreamProxy** accepts TCP connections and forwards them over iroh. Supports both forward proxy mode (client specifies destination via absolute-form requests or HTTP `CONNECT`) and reverse proxy mode (destination extracted from origin-form requests). For all modes, the upstream proxy's iroh endpoint id is either set statically in the proxy configuration, or extracted from the HTTP request. Destination extraction is provided via a trait that must be implemented by user code.
+* The **DownstreamProxy** accepts TCP connections and forwards them over iroh. Supports both forward proxy mode (client specifies destination via absolute-form requests or HTTP `CONNECT`) and reverse proxy mode (destination extracted from origin-form requests). For all modes, an `EndpointResolver` picks the upstream proxy's iroh endpoint id, either a static one from the proxy configuration or one taken from the HTTP request.
 
 * The **UpstreamProxy** implements an iroh `ProtocolHandler` that accepts proxied streams from iroh connections, resolves them with a pluggable `OriginResolver`, and forwards to TCP origins or answers directly. Handles both CONNECT tunneling and absolute-form HTTP requests.
 
 ## Protocol
 
-The downstream and upstream proxy establish iroh connections with the ALPN identifier `iroh-http-proxy/1`. On each connections, the downstream proxy can open any number of bidirectional streams. Each bidirectional stream contains a HTTP/1.1 connection. Each of these may either be a `CONNECT` request to establish a tunnel to an origin from the upstream proxy, or a absolute-form request which is forwarded to its origin by the upstream proxy.
+The downstream and upstream proxy establish iroh connections with the ALPN identifier `iroh-http-proxy/1`. On each connection, the downstream proxy can open any number of bidirectional streams. Each stream carries a single HTTP/1.1 request, and its body streams until the downstream proxy finishes its side of the stream. The request is either a `CONNECT` request for a tunnel from the upstream proxy to an origin, or an absolute-form request the upstream proxy forwards to its origin.
+
+## Features
+
+* `downstream` (default): the `DownstreamProxy`.
+* `upstream` (default): the `UpstreamProxy`, with hyper's client for origin requests.
+* `origin-tls`: TLS to origins, with `OriginTls`. Implies `upstream`.
+* `metrics` (default): counting in the proxies' metrics and in iroh's. Without it, the counters stay at zero unless another crate in the build enables `iroh-metrics/metrics`, as iroh's default features do.
 
 ## License
 

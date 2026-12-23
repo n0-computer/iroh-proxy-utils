@@ -5,20 +5,20 @@ use std::{
 
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 use bytes::Bytes;
-#[cfg(any(feature = "downstream", feature = "upstream"))]
-use http::Response;
 use http::{
-    HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version,
+    HeaderMap, HeaderName, HeaderValue, Method, Version,
     header::{self, AsHeaderName, InvalidHeaderValue},
     uri::{Scheme, Uri},
 };
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+use http::{Response, StatusCode};
 use n0_error::{Result, StackResultExt, StdResultExt, anyerr, ensure_any};
 use tokio::io;
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 #[cfg(feature = "downstream")]
-use crate::downstream::SrcAddr;
+use crate::downstream::ClientAddr;
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 use crate::util::Prebuffered;
 
@@ -63,7 +63,7 @@ pub struct Authority {
 impl FromStr for Authority {
     type Err = n0_error::AnyError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::from_authority_str(s)
+        Self::from_authority_uri(&Uri::from_str(s).std_context("invalid authority")?)
     }
 }
 
@@ -88,7 +88,8 @@ impl Authority {
     /// # Errors
     ///
     /// If `host` is no DNS name, IPv4 literal or IPv6 literal.
-    pub fn new(host: String, port: u16) -> Result<Self> {
+    pub fn new(host: impl Into<String>, port: u16) -> Result<Self> {
+        let host = host.into();
         let bracketed = host
             .strip_prefix('[')
             .and_then(|host| host.strip_suffix(']'));
@@ -156,20 +157,6 @@ impl Authority {
         Self::new(authority.host().to_owned(), port)
     }
 
-    /// Parses an authority-form string (`host:port`).
-    ///
-    /// See [`from_authority_uri`](Self::from_authority_uri) for details.
-    pub fn from_authority_str(s: &str) -> Result<Self> {
-        Self::from_authority_uri(&Uri::from_str(s).std_context("invalid authority string")?)
-    }
-
-    /// Parses an absolute-form URI string.
-    ///
-    /// See [`from_absolute_uri`](Self::from_absolute_uri) for details.
-    pub fn from_absolute_uri_str(s: &str) -> Result<Self> {
-        Self::from_absolute_uri(&Uri::from_str(s).std_context("invalid authority string")?)
-    }
-
     /// Returns the authority of a `scheme` URL, without the scheme's default port.
     pub(crate) fn to_uri_authority(&self, scheme: &Scheme) -> String {
         let is_default = (*scheme == Scheme::HTTP && self.port == 80)
@@ -199,6 +186,7 @@ impl Authority {
 /// Contains the request-line and header section of an HTTP message (RFC 9110 Section 6).
 /// The message body is handled separately via streaming.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct HttpRequest {
     /// HTTP version (e.g., HTTP/1.1, HTTP/2).
     pub version: Version,
@@ -211,7 +199,7 @@ pub struct HttpRequest {
 }
 
 impl HttpRequest {
-    /// Creates a request from hyper request parts.
+    /// Creates a request from the parts of an [`http::Request`].
     pub fn from_parts(parts: http::request::Parts) -> Self {
         Self {
             version: parts.version,
@@ -282,39 +270,34 @@ impl HttpRequest {
     /// # Errors
     ///
     /// Returns an error for origin-form requests (`GET /path`), which lack
-    /// routing information for forward proxies.
+    /// routing information for forward proxies, and for an absolute-form URI
+    /// with neither a port nor an `http` or `https` scheme.
     pub fn try_into_proxy_request(self) -> Result<HttpProxyRequest> {
-        let kind = match self.method {
+        let (kind, authority) = match self.method {
             Method::CONNECT => {
-                let target = Authority::from_authority_uri(&self.uri)?;
-                HttpProxyRequestKind::Tunnel { target }
+                let authority = Authority::from_authority_uri(&self.uri)?;
+                let kind = HttpProxyRequestKind::Tunnel {
+                    authority: authority.clone(),
+                };
+                (kind, authority)
             }
             _ => {
                 if self.uri.scheme().is_none() || self.uri.authority().is_none() {
                     return Err(anyerr!("missing absolute-form request target"));
                 }
-                HttpProxyRequestKind::Absolute {
-                    target: self.uri,
+                let authority = Authority::from_absolute_uri(&self.uri)?;
+                let kind = HttpProxyRequestKind::Absolute {
                     method: self.method,
-                }
+                    uri: self.uri,
+                };
+                (kind, authority)
             }
         };
         Ok(HttpProxyRequest {
-            headers: self.headers,
             kind,
+            headers: self.headers,
+            authority,
         })
-    }
-
-    /// Returns the target host from the request.
-    ///
-    /// For HTTP/2+, extracts from the `:authority` pseudo-header (via URI).
-    /// For HTTP/1.x, extracts from the `Host` header field.
-    pub fn host(&self) -> Option<&str> {
-        if self.version >= Version::HTTP_2 {
-            self.uri.host()
-        } else {
-            self.header_str(http::header::HOST)
-        }
     }
 
     /// Returns a header value as a string, if present and valid UTF-8.
@@ -349,7 +332,7 @@ impl HttpRequest {
                         self.uri.authority().is_some(),
                         "invalid request target: scheme without authority"
                     );
-                    Ok(HttpRequestKind::Http1Absolute)
+                    Ok(HttpRequestKind::Absolute)
                 } else {
                     Ok(HttpRequestKind::Origin)
                 }
@@ -365,31 +348,31 @@ impl HttpRequest {
     /// # Errors
     ///
     /// Returns [`InvalidHeaderValue`] if the address text is not a valid header value.
-    pub fn set_forwarded_for(
+    pub fn append_forwarded_for(
         &mut self,
-        src_addr: SocketAddr,
+        client_addr: SocketAddr,
     ) -> Result<&mut Self, InvalidHeaderValue> {
-        let value = HeaderValue::try_from(src_addr.ip().to_string())?;
+        let value = HeaderValue::try_from(client_addr.ip().to_string())?;
         self.headers.append(X_FORWARDED_FOR, value);
         Ok(self)
     }
 
     /// Appends an `X-Forwarded-For` header with the client address if the source is a TCP address.
     ///
-    /// Does nothing if `src_addr` is [`SrcAddr::Unix`].
+    /// Does nothing if `client_addr` is [`ClientAddr::Unix`].
     ///
     /// # Errors
     ///
-    /// Fails as [`Self::set_forwarded_for`] does.
+    /// Fails as [`Self::append_forwarded_for`] does.
     #[cfg(feature = "downstream")]
-    pub fn set_forwarded_for_if_tcp(
+    pub fn append_forwarded_for_if_tcp(
         &mut self,
-        src_addr: SrcAddr,
+        client_addr: ClientAddr,
     ) -> Result<&mut Self, InvalidHeaderValue> {
-        match src_addr {
-            SrcAddr::Tcp(addr) => self.set_forwarded_for(addr),
+        match client_addr {
+            ClientAddr::Tcp(addr) => self.append_forwarded_for(addr),
             #[cfg(unix)]
-            SrcAddr::Unix(_) => Ok(self),
+            ClientAddr::Unix(_) => Ok(self),
         }
     }
 
@@ -407,7 +390,7 @@ impl HttpRequest {
     /// Appends a `Via` header indicating this proxy (RFC 9110 Section 7.6.3).
     ///
     /// The header value includes the protocol version and the given pseudonym.
-    pub fn set_via(
+    pub fn append_via(
         &mut self,
         pseudonym: impl std::fmt::Display,
     ) -> Result<&mut Self, InvalidHeaderValue> {
@@ -447,16 +430,12 @@ impl HttpRequest {
         Ok(self)
     }
 
-    /// Converts the request to absolute-form with the given authority.
+    /// Converts the request to absolute-form with `scheme` and `authority`.
     ///
-    /// Sets the scheme to HTTP and updates the `Host` header to match.
-    /// Used by reverse proxies to transform origin-form requests.
-    pub fn set_absolute_http_authority(&mut self, authority: Authority) -> Result<&mut Self> {
-        self.set_absolute_authority(Scheme::HTTP, authority)
-    }
-
-    /// Converts the request to absolute-form with `scheme` and `authority`, and updates `Host`.
-    pub(crate) fn set_absolute_authority(
+    /// Keeps the path and query, and sets `Host` and `X-Forwarded-Host` as
+    /// [`Self::set_target`] does. Reverse proxies use it to transform
+    /// origin-form requests.
+    pub fn set_absolute_target(
         &mut self,
         scheme: Scheme,
         authority: Authority,
@@ -478,7 +457,7 @@ impl HttpRequest {
 }
 
 /// Classification of HTTP request target forms (RFC 9112 Section 3.2).
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub enum HttpRequestKind {
     /// CONNECT method with authority-form target (`host:port`).
     Tunnel,
@@ -486,7 +465,7 @@ pub enum HttpRequestKind {
     ///
     /// Only available in HTTP/1, because in HTTP/2 origin-form requests usually
     /// have the authority set as well.
-    Http1Absolute,
+    Absolute,
     /// Request with origin-form target (`/path`).
     Origin,
 }
@@ -495,71 +474,69 @@ pub enum HttpRequestKind {
 ///
 /// Distinguishes between CONNECT tunneling and absolute-form forwarding,
 /// both of which are valid for forward proxies.
-#[derive(Debug, Hash, Eq, PartialEq)]
+#[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub enum HttpProxyRequestKind {
     /// CONNECT tunnel request with authority-form target.
     Tunnel {
         /// The `host:port` to tunnel to.
-        target: Authority,
+        authority: Authority,
     },
     /// Forward proxy request with absolute-form target.
     Absolute {
-        /// The full target URL.
-        target: Uri,
         /// The HTTP method.
         method: Method,
+        /// The full target URL.
+        uri: Uri,
     },
-}
-
-impl HttpProxyRequestKind {
-    /// Returns the [`Authority`] for this request.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the absolute-form URI has neither a port nor an
-    /// `http` or `https` scheme.
-    pub fn authority(&self) -> Result<Authority> {
-        match self {
-            HttpProxyRequestKind::Tunnel { target } => Ok(target.clone()),
-            HttpProxyRequestKind::Absolute { target, .. } => {
-                let target = Authority::from_absolute_uri(target)?;
-                Ok(target)
-            }
-        }
-    }
-
-    /// Returns the scheme of an absolute-form target, or `None` for a tunnel.
-    #[cfg(feature = "upstream")]
-    pub(crate) fn scheme(&self) -> Option<&Scheme> {
-        match self {
-            HttpProxyRequestKind::Tunnel { .. } => None,
-            HttpProxyRequestKind::Absolute { target, .. } => target.scheme(),
-        }
-    }
 }
 
 /// HTTP request suitable for proxy routing decisions.
 ///
-/// Contains the classified request target and headers. The body is
-/// handled separately via streaming.
-#[derive(derive_more::Debug)]
+/// Contains the classified request target, its authority and the headers.
+/// The body is handled separately via streaming.
+#[derive(Debug, Clone)]
 pub struct HttpProxyRequest {
-    /// Classified request target.
-    pub kind: HttpProxyRequestKind,
-    /// Header fields from the request.
-    pub headers: HeaderMap<http::HeaderValue>,
+    pub(crate) kind: HttpProxyRequestKind,
+    pub(crate) headers: HeaderMap,
+    pub(crate) authority: Authority,
 }
 
 impl HttpProxyRequest {
+    /// Returns the classified request target.
+    pub fn kind(&self) -> &HttpProxyRequestKind {
+        &self.kind
+    }
+
+    /// Returns the header fields of the request.
+    pub fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
+    /// Returns the authority the request targets.
+    ///
+    /// An absolute-form target without a port has its scheme's default port.
+    pub fn authority(&self) -> &Authority {
+        &self.authority
+    }
+
+    /// Returns the scheme of an absolute-form target, or `None` for a tunnel.
+    pub fn scheme(&self) -> Option<&Scheme> {
+        match &self.kind {
+            HttpProxyRequestKind::Tunnel { .. } => None,
+            HttpProxyRequestKind::Absolute { uri, .. } => uri.scheme(),
+        }
+    }
+
     /// Rewrites the request target to point at `authority`, and an absolute-form one to `scheme`.
     #[cfg(feature = "upstream")]
     pub(crate) fn set_target(&mut self, scheme: Scheme, authority: Authority) -> Result<()> {
         match &mut self.kind {
-            HttpProxyRequestKind::Tunnel { target } => *target = authority,
-            HttpProxyRequestKind::Absolute { target, .. } => {
-                *target = authority.to_absolute_uri(scheme, target)?;
+            HttpProxyRequestKind::Tunnel { authority: target } => *target = authority.clone(),
+            HttpProxyRequestKind::Absolute { uri, .. } => {
+                *uri = authority.to_absolute_uri(scheme, uri)?;
             }
         }
+        self.authority = authority;
         Ok(())
     }
 }
@@ -568,14 +545,16 @@ impl HttpProxyRequest {
 ///
 /// Contains the status-line and header section of an HTTP response (RFC 9110 Section 6).
 /// The message body is handled separately via streaming.
-#[derive(derive_more::Debug)]
-pub struct HttpResponse {
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+#[derive(Debug)]
+pub(crate) struct HttpResponse {
     /// HTTP status code (e.g., 200, 404, 502).
-    pub status: StatusCode,
+    pub(crate) status: StatusCode,
     /// Reason phrase from the status line, if present.
-    pub reason: Option<String>,
+    #[cfg(feature = "upstream")]
+    pub(crate) reason: Option<String>,
     /// Header fields from the response.
-    pub headers: HeaderMap<http::HeaderValue>,
+    pub(crate) headers: HeaderMap,
 }
 
 #[cfg(feature = "upstream")]
@@ -609,11 +588,9 @@ impl HttpResponse {
         writer.write_all(self.status_line().as_bytes()).await?;
         write_header_section(writer, &self.headers).await
     }
-}
 
-impl HttpResponse {
     /// Returns the reason phrase, falling back to the canonical phrase for the status code.
-    pub fn reason(&self) -> &str {
+    pub(crate) fn reason(&self) -> &str {
         self.reason
             .as_deref()
             .or(self.status.canonical_reason())
@@ -621,17 +598,15 @@ impl HttpResponse {
     }
 
     /// Formats an HTTP/1.1 status line (e.g., `HTTP/1.1 200 OK\r\n`).
-    pub fn status_line(&self) -> String {
+    fn status_line(&self) -> String {
         format!("HTTP/1.1 {} {}\r\n", self.status.as_u16(), self.reason())
     }
+}
 
-    /// Parses a response from a buffer, returning `None` if incomplete.
-    pub fn parse(buf: &[u8]) -> Result<Option<Self>> {
-        Ok(Self::parse_with_len(buf)?.map(|(_len, res)| res))
-    }
-
+#[cfg(feature = "downstream")]
+impl HttpResponse {
     /// Parses a response and the length of its head from a buffer, returning `None` if incomplete.
-    pub fn parse_with_len(buf: &[u8]) -> Result<Option<(usize, Self)>> {
+    fn parse_with_len(buf: &[u8]) -> Result<Option<(usize, Self)>> {
         let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
         let mut res = httparse::Response::new(&mut headers);
         match check_parsed(res.parse(buf), "failed to parse HTTP response")? {
@@ -640,16 +615,13 @@ impl HttpResponse {
                 let code = res.code.context("missing response status code")?;
                 let status =
                     StatusCode::from_u16(code).std_context("invalid response status code")?;
-                let reason = res.reason.map(ToOwned::to_owned);
-                let headers = to_header_map(res.headers);
-                Ok(Some((
-                    header_len,
-                    HttpResponse {
-                        status,
-                        reason,
-                        headers,
-                    },
-                )))
+                let response = HttpResponse {
+                    status,
+                    #[cfg(feature = "upstream")]
+                    reason: res.reason.map(ToOwned::to_owned),
+                    headers: to_header_map(res.headers),
+                };
+                Ok(Some((header_len, response)))
             }
         }
     }
@@ -663,7 +635,6 @@ impl HttpResponse {
     ///
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
     /// or holds more than 100 headers.
-    #[cfg(feature = "downstream")]
     pub(crate) async fn peek(
         reader: &mut Prebuffered<impl AsyncRead + Unpin>,
     ) -> Result<(usize, Self)> {
@@ -679,7 +650,6 @@ impl HttpResponse {
     ///
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
     /// or holds more than 100 headers.
-    #[cfg(feature = "downstream")]
     pub(crate) async fn read(reader: &mut Prebuffered<impl AsyncRead + Unpin>) -> Result<Self> {
         let (len, response) = Self::peek(reader).await?;
         reader.discard(len);

@@ -3,49 +3,44 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use iroh_metrics::Counter;
+use iroh_metrics::{Counter, MetricsGroup};
 
 use crate::Authority;
 
 /// Most origins with their own metrics, as a pass-through resolver lets remotes name any.
 const MAX_ORIGINS: usize = 1024;
 
-/// Aggregate metrics for an [`super::UpstreamProxy`] instance.
+/// Aggregate metrics of an [`UpstreamProxy`](super::UpstreamProxy), across all origins.
 ///
-/// Tracks connection and request counts across all origins, and provides
-/// access to per-origin metrics via [`UpstreamMetrics::get`] and [`UpstreamMetrics::for_each`].
-/// Origins are keyed by the authority the resolver forwarded to. The first
-/// 1024 origins get their own metrics, and requests to later ones count in
-/// [`UpstreamMetrics::overflowed_requests`].
-#[derive(Debug, Default)]
+/// [`OriginMetricsMap`] holds the metrics of each origin.
+#[derive(Debug, MetricsGroup)]
+#[non_exhaustive]
+#[metrics(name = "proxy-upstream", default)]
 pub struct UpstreamMetrics {
-    origins: RwLock<BTreeMap<Authority, Arc<OriginMetrics>>>,
-    pub(super) connections_accepted: Counter,
-    pub(super) connections_completed: Counter,
-    pub(super) requests_accepted: Counter,
-    pub(super) requests_denied: Counter,
-    pub(super) requests_completed: Counter,
-    pub(super) requests_failed: Counter,
-    requests_overflowed: Counter,
+    /// Requests the resolver forwarded or answered.
+    pub requests_accepted: Counter,
+    /// Requests the resolver denied.
+    pub requests_denied: Counter,
+    /// Accepted requests finishing without an error.
+    pub requests_completed: Counter,
+    /// Accepted requests ending in an origin or network error.
+    pub requests_failed: Counter,
+    /// Requests to origins past the first 1024, without metrics of their own.
+    pub requests_overflowed: Counter,
+
+    /// Iroh connections accepted from downstream proxies.
+    pub iroh_connections_accepted: Counter,
+    /// Iroh connections from downstream proxies that closed.
+    pub iroh_connections_closed: Counter,
+
+    /// Bytes of requests to origins, as received over iroh.
+    pub bytes_to_origin: Counter,
+    /// Bytes of responses from origins, as written back over iroh.
+    pub bytes_from_origin: Counter,
 }
 
 impl UpstreamMetrics {
-    /// Returns the number of requests to origins without their own metrics, past the first 1024.
-    pub fn overflowed_requests(&self) -> u64 {
-        self.requests_overflowed.get()
-    }
-
-    /// Returns the total number of denied requests.
-    pub fn denied_requests(&self) -> u64 {
-        self.requests_denied.get()
-    }
-
-    /// Returns the total number of accepted requests.
-    pub fn accepted_requests(&self) -> u64 {
-        self.requests_accepted.get()
-    }
-
-    /// Returns the estimated number of currently in-flight requests.
+    /// Returns the number of requests currently in flight.
     ///
     /// Uses saturating arithmetic since counters are read non-atomically.
     pub fn active_requests(&self) -> u64 {
@@ -55,50 +50,93 @@ impl UpstreamMetrics {
             .saturating_sub(self.requests_failed.get())
     }
 
-    /// Returns the estimated number of currently open iroh connections.
-    ///
-    /// Uses saturating arithmetic since counters are read non-atomically.
-    pub fn active_iroh_connections(&self) -> u64 {
-        self.connections_accepted
-            .get()
-            .saturating_sub(self.connections_completed.get())
-    }
-
-    /// Returns the total number of iroh connections ever accepted.
+    /// Returns the total number of accepted iroh connections.
     pub fn total_iroh_connections(&self) -> u64 {
-        self.connections_accepted.get()
+        self.iroh_connections_accepted.get()
     }
 
-    /// Returns the per-origin metrics for `origin`, if any requests were forwarded to it.
-    pub fn get(&self, origin: &Authority) -> Option<Arc<OriginMetrics>> {
-        let inner = self.origins.read().expect("poisoned");
-        inner.get(origin).cloned()
+    /// Returns the number of currently open iroh connections.
+    pub fn active_iroh_connections(&self) -> u64 {
+        self.iroh_connections_accepted
+            .get()
+            .saturating_sub(self.iroh_connections_closed.get())
     }
+}
 
-    pub(super) fn get_or_insert(&self, origin: Authority) -> Arc<OriginMetrics> {
-        {
-            let inner = self.origins.read().expect("poisoned");
-            if let Some(value) = inner.get(&origin) {
-                return value.clone();
-            }
-        }
-        let mut inner = self.origins.write().expect("poisoned");
-        if inner.len() >= MAX_ORIGINS && !inner.contains_key(&origin) {
-            self.requests_overflowed.inc();
-            return Arc::default();
-        }
-        let value = inner.entry(origin).or_default();
-        value.clone()
+/// Metrics of each origin an [`UpstreamProxy`](super::UpstreamProxy) forwards to.
+///
+/// Keys are the authorities the resolver forwards to. Requests to origins past
+/// the first 1024 count only in [`UpstreamMetrics::requests_overflowed`].
+#[derive(Debug, Default)]
+pub struct OriginMetricsMap(RwLock<BTreeMap<Authority, Arc<OriginMetrics>>>);
+
+impl OriginMetricsMap {
+    /// Returns the metrics of `origin`, if it has any.
+    pub fn origin(&self, origin: &Authority) -> Option<Arc<OriginMetrics>> {
+        let origins = self.0.read().expect("poisoned");
+        origins.get(origin).cloned()
     }
 
     /// Calls `f` for each tracked origin and its metrics.
     ///
-    /// Holds a read lock on the origin map for the duration of the call.
-    pub fn for_each(&self, f: impl Fn(&Authority, &OriginMetrics)) {
-        let inner = self.origins.read().expect("poisoned");
-        for (k, v) in inner.iter() {
-            f(k, v);
+    /// Holds a read lock on the origins for the duration of the call.
+    pub fn for_each_origin(&self, mut f: impl FnMut(&Authority, &OriginMetrics)) {
+        let origins = self.0.read().expect("poisoned");
+        for (origin, metrics) in origins.iter() {
+            f(origin, metrics);
         }
+    }
+
+    /// Returns the metrics of `origin`, or `None` past the limit of origins.
+    fn get_or_insert(&self, origin: Authority) -> Option<Arc<OriginMetrics>> {
+        {
+            let origins = self.0.read().expect("poisoned");
+            if let Some(metrics) = origins.get(&origin) {
+                return Some(metrics.clone());
+            }
+        }
+        let mut origins = self.0.write().expect("poisoned");
+        if origins.len() >= MAX_ORIGINS && !origins.contains_key(&origin) {
+            return None;
+        }
+        Some(origins.entry(origin).or_default().clone())
+    }
+}
+
+/// Request and byte counts of a single origin the upstream proxy forwards to.
+///
+/// Each forwarded request increments `requests_accepted`, and on completion
+/// either `requests_failed` or `requests_completed`.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct OriginMetrics {
+    /// Requests forwarded to this origin.
+    pub requests_accepted: Counter,
+    /// Forwarded requests finishing without an error.
+    pub requests_completed: Counter,
+    /// Forwarded requests ending in an error, such as an unreachable origin.
+    pub requests_failed: Counter,
+    /// Bytes of requests to this origin, as received over iroh.
+    ///
+    /// The count covers the iroh stream only, so header rewrites, chunk
+    /// framing and TLS on the origin socket are left out.
+    pub bytes_to_origin: Counter,
+    /// Bytes of responses from this origin, as written back over iroh.
+    ///
+    /// The count covers the iroh stream only, so header rewrites, chunk
+    /// framing and TLS on the origin socket are left out.
+    pub bytes_from_origin: Counter,
+}
+
+impl OriginMetrics {
+    /// Returns the number of requests to this origin currently in flight.
+    ///
+    /// Uses saturating arithmetic since counters are read non-atomically.
+    pub fn active_requests(&self) -> u64 {
+        self.requests_accepted
+            .get()
+            .saturating_sub(self.requests_completed.get())
+            .saturating_sub(self.requests_failed.get())
     }
 }
 
@@ -121,12 +159,22 @@ impl RequestOutcome {
         }
     }
 
-    /// Counts the request as accepted for `origin`, and returns the metrics of `origin`.
-    pub(super) fn set_origin(&mut self, origin: Authority) -> Arc<OriginMetrics> {
-        let origin = self.metrics.get_or_insert(origin);
+    /// Counts the request as accepted for `origin` in `origins`, and returns its byte counters.
+    pub(super) fn set_origin(
+        &mut self,
+        origins: &OriginMetricsMap,
+        origin: Authority,
+    ) -> ByteCounters {
+        let origin = origins.get_or_insert(origin).unwrap_or_else(|| {
+            self.metrics.requests_overflowed.inc();
+            Arc::default()
+        });
         origin.requests_accepted.inc();
         self.origin = Some(origin.clone());
-        origin
+        ByteCounters {
+            total: self.metrics.clone(),
+            origin,
+        }
     }
 
     /// Counts the request as completed.
@@ -151,75 +199,44 @@ impl Drop for RequestOutcome {
     }
 }
 
-/// Request and byte counts of a single origin the upstream proxy forwards to.
-///
-/// Each forwarded request increments `requests_accepted`, and on completion
-/// either `requests_failed` or `requests_completed`.
-#[derive(Default, Debug)]
-pub struct OriginMetrics {
-    pub(super) requests_accepted: Counter,
-    pub(super) requests_completed: Counter,
-    pub(super) requests_failed: Counter,
-    pub(super) bytes_to_origin: Counter,
-    pub(super) bytes_from_origin: Counter,
+/// The byte counters of a single request, in total and for its origin.
+#[derive(Debug, Clone)]
+pub(super) struct ByteCounters {
+    total: Arc<UpstreamMetrics>,
+    origin: Arc<OriginMetrics>,
 }
 
-impl OriginMetrics {
-    /// Returns the number of requests forwarded to this origin.
-    pub fn accepted_requests(&self) -> u64 {
-        self.requests_accepted.get()
+impl ByteCounters {
+    /// Counts `n` bytes of the request.
+    pub(super) fn add_to_origin(&self, n: u64) {
+        self.total.bytes_to_origin.inc_by(n);
+        self.origin.bytes_to_origin.inc_by(n);
     }
 
-    /// Returns the number of requests that failed (connection error, origin unreachable, etc.).
-    pub fn failed_requests(&self) -> u64 {
-        self.requests_failed.get()
-    }
-
-    /// Returns the estimated number of currently in-flight requests for this origin.
-    ///
-    /// Uses saturating arithmetic since counters are read non-atomically.
-    pub fn active_requests(&self) -> u64 {
-        self.requests_accepted
-            .get()
-            .saturating_sub(self.requests_completed.get())
-            .saturating_sub(self.requests_failed.get())
-    }
-
-    /// Returns the bytes of requests to this origin, as received over iroh.
-    ///
-    /// The count is of the iroh stream, not the origin socket, so header
-    /// rewrites, chunk framing and TLS are left out.
-    pub fn bytes_to_origin(&self) -> u64 {
-        self.bytes_to_origin.get()
-    }
-
-    /// Returns the bytes of responses from this origin, as written back over iroh.
-    ///
-    /// The count is of the iroh stream, not the origin socket, so header
-    /// rewrites, chunk framing and TLS are left out.
-    pub fn bytes_from_origin(&self) -> u64 {
-        self.bytes_from_origin.get()
+    /// Counts `n` bytes of the response.
+    pub(super) fn add_from_origin(&self, n: u64) {
+        self.total.bytes_from_origin.inc_by(n);
+        self.origin.bytes_from_origin.inc_by(n);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_ORIGINS, UpstreamMetrics};
+    use super::{MAX_ORIGINS, OriginMetricsMap};
     use crate::Authority;
 
     #[test]
-    fn test_origins_past_the_limit_count_as_overflow() -> n0_error::Result {
-        let metrics = UpstreamMetrics::default();
-        let origin = |port| Authority::new("localhost".to_owned(), port);
+    fn test_origins_past_the_limit_get_no_metrics() -> n0_error::Result {
+        let origins = OriginMetricsMap::default();
+        let origin = |port| Authority::new("localhost", port);
         let limit = MAX_ORIGINS as u16;
         for port in 0..limit {
-            metrics.get_or_insert(origin(port)?);
+            assert!(origins.get_or_insert(origin(port)?).is_some());
         }
-        metrics.get_or_insert(origin(limit)?);
-        metrics.get_or_insert(origin(0)?);
-        assert!(metrics.get(&origin(limit)?).is_none());
-        assert!(metrics.get(&origin(0)?).is_some());
-        assert_eq!(metrics.overflowed_requests(), 1);
+        assert!(origins.get_or_insert(origin(limit)?).is_none());
+        assert!(origins.get_or_insert(origin(0)?).is_some());
+        assert!(origins.origin(&origin(limit)?).is_none());
+        assert!(origins.origin(&origin(0)?).is_some());
         Ok(())
     }
 }

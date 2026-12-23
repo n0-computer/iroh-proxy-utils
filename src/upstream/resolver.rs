@@ -55,7 +55,7 @@ impl From<Origin> for Resolution {
 /// use iroh_proxy_utils::{Authority, upstream::Origin};
 ///
 /// # fn main() -> n0_error::Result {
-/// let authority = Authority::new("localhost".to_owned(), 3000)?;
+/// let authority = Authority::new("localhost", 3000)?;
 /// let origin = Origin::new(authority).with_host(HeaderValue::from_static("site.example"));
 /// assert_eq!(origin.authority().port(), 3000);
 /// # Ok(())
@@ -82,8 +82,8 @@ impl From<Origin> for Resolution {
 /// use iroh_proxy_utils::{Authority, upstream::Origin};
 ///
 /// # fn main() -> n0_error::Result {
-/// let public = Authority::new("site.example".to_owned(), 443)?;
-/// let origin = Origin::new(Authority::new("localhost".to_owned(), 3000)?)
+/// let public = Authority::new("site.example", 443)?;
+/// let origin = Origin::new(Authority::new("localhost", 3000)?)
 ///     .with_public_url(Scheme::HTTPS, public)
 ///     .with_relative_redirects();
 /// # Ok(())
@@ -97,17 +97,6 @@ pub struct Origin {
     is_tls: bool,
     public_url: Option<(Scheme, Authority)>,
     has_relative_redirects: bool,
-}
-
-/// The `Host` an origin receives.
-#[derive(Debug, Clone)]
-enum HostRewrite {
-    /// The origin's own authority.
-    Origin,
-    /// The authority of the request target.
-    Preserve,
-    /// A fixed value.
-    Literal(HeaderValue),
 }
 
 impl Origin {
@@ -306,6 +295,17 @@ impl From<SocketAddr> for Origin {
     }
 }
 
+/// The `Host` an origin receives.
+#[derive(Debug, Clone)]
+enum HostRewrite {
+    /// The origin's own authority.
+    Origin,
+    /// The authority of the request target.
+    Preserve,
+    /// A fixed value.
+    Literal(HeaderValue),
+}
+
 #[dynosaur(pub(crate) DynOriginResolver = dyn(box) OriginResolver)]
 /// Resolves how to handle proxy requests from remote endpoints.
 ///
@@ -316,7 +316,7 @@ pub trait OriginResolver: Send + Sync {
     /// Resolves how to handle the request from `remote_id`.
     ///
     /// Returns a [`Resolution`] decision (forward to an origin, or respond
-    /// directly) to allow the request, or a [`Deny`] to reject it. `req`
+    /// directly) to allow the request, or a [`Deny`] to deny it. `req`
     /// arrives without hop-by-hop headers, except `Proxy-Authorization` and
     /// those kept for a supported upgrade or a chunked body. The proxy drops
     /// the future once the downstream stops reading or its connection closes.
@@ -327,8 +327,8 @@ pub trait OriginResolver: Send + Sync {
     ) -> impl Future<Output = Result<Resolution, Deny>> + Send + 'a;
 }
 
-/// An origin resolver that rejects all requests with 403 Forbidden.
-#[derive(Debug, Default)]
+/// An origin resolver denying every request with 403 Forbidden.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct DenyAll;
 
 impl OriginResolver for DenyAll {
@@ -337,7 +337,7 @@ impl OriginResolver for DenyAll {
         _remote_id: EndpointId,
         _req: &HttpProxyRequest,
     ) -> Result<Resolution, Deny> {
-        Err(Deny::forbidden("DenyAll rejects every request"))
+        Err(Deny::forbidden("DenyAll denies every request"))
     }
 }
 
@@ -346,7 +346,7 @@ impl OriginResolver for DenyAll {
 /// This reaches any host the upstream can reach, including its local network.
 /// Suitable for testing or when access control is handled elsewhere. An
 /// `https` target goes to an origin [with TLS](Origin::with_tls).
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct AcceptAll;
 
 impl OriginResolver for AcceptAll {
@@ -355,9 +355,8 @@ impl OriginResolver for AcceptAll {
         _remote_id: EndpointId,
         req: &HttpProxyRequest,
     ) -> Result<Resolution, Deny> {
-        let authority = req.kind.authority().map_err(Deny::bad_request)?;
-        let origin = Origin::new(authority);
-        let is_https = req.kind.scheme() == Some(&Scheme::HTTPS);
+        let origin = Origin::new(req.authority().clone());
+        let is_https = req.scheme() == Some(&Scheme::HTTPS);
         match is_https {
             true => Ok(origin.with_tls().into()),
             false => Ok(origin.into()),

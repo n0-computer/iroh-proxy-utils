@@ -1,7 +1,7 @@
 use std::{
     error::Error,
     io,
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     pin::Pin,
     sync::{
         Arc,
@@ -46,16 +46,15 @@ use tower_service::Service;
 use tracing::{Instrument, debug, error_span, instrument, warn};
 
 use crate::{
-    Authority, HttpResponse,
+    Authority,
     parse::{
-        HttpProxyRequestKind, HttpRequest, answer_max_forwards, filter_hop_by_hop_headers,
-        filter_hop_by_hop_request_headers, is_chunked, list_items, lists_upgrade,
-        response_has_content, set_upgrade, strip_userinfo, upgrade_protocol,
+        HttpProxyRequestKind, HttpRequest, HttpResponse, answer_max_forwards,
+        filter_hop_by_hop_headers, filter_hop_by_hop_request_headers, is_chunked, list_items,
+        lists_upgrade, response_has_content, set_upgrade, strip_userinfo, upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
     util::{
-        HEADER_SECTION_MAX_LENGTH, Prebuffered, StoppableRead, TrackedIo, finish_or_reset,
-        forward_bidi, reset_on_error,
+        HEADER_SECTION_MAX_LENGTH, Prebuffered, SendGuard, StoppableRead, TrackedIo, forward_bidi,
     },
 };
 
@@ -65,8 +64,10 @@ mod resolver;
 #[cfg(feature = "origin-tls")]
 mod tls;
 pub use forwarded::ForwardedHeaders;
-pub use metrics::*;
-pub use resolver::*;
+use metrics::{ByteCounters, RequestOutcome};
+pub use metrics::{OriginMetrics, OriginMetricsMap, UpstreamMetrics};
+use resolver::DynOriginResolver;
+pub use resolver::{AcceptAll, DenyAll, Origin, OriginResolver, Resolution};
 #[cfg(feature = "origin-tls")]
 pub use tls::OriginTls;
 
@@ -95,7 +96,7 @@ type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
 
 // Each stream can hold an origin socket, so this stays well below the common
 // soft limit of 1024 file descriptors.
-const DEFAULT_MAX_TOTAL_STREAMS: usize = 512;
+const DEFAULT_MAX_STREAMS: usize = 512;
 
 /// Proxy that receives iroh streams and forwards them to origin servers.
 ///
@@ -130,7 +131,7 @@ const DEFAULT_MAX_TOTAL_STREAMS: usize = 512;
 ///
 /// # Resolution
 ///
-/// All requests pass through an [`OriginResolver`] before processing. Rejected
+/// All requests pass through an [`OriginResolver`] before processing. Denied
 /// requests receive the status of their [`Deny`](crate::Deny). Forwarded
 /// headers such as `X-Forwarded-For` follow [`ForwardedHeaders`], set with
 /// [`Self::with_forwarded_headers`].
@@ -142,11 +143,19 @@ const DEFAULT_MAX_TOTAL_STREAMS: usize = 512;
 ///
 /// Implements [`ProtocolHandler`] for use with iroh's [`Router`](iroh::protocol::Router):
 ///
-/// ```ignore
+/// ```no_run
+/// use iroh::{Endpoint, endpoint::presets, protocol::Router};
+/// use iroh_proxy_utils::{
+///     ALPN,
+///     upstream::{AcceptAll, UpstreamProxy},
+/// };
+///
+/// # async fn run() -> n0_error::Result {
+/// let endpoint = Endpoint::bind(presets::N0).await?;
 /// let proxy = UpstreamProxy::new(AcceptAll);
-/// let router = Router::builder(endpoint)
-///     .accept(ALPN, proxy)
-///     .spawn();
+/// let router = Router::builder(endpoint).accept(ALPN, proxy).spawn();
+/// # Ok(())
+/// # }
 /// ```
 #[derive(derive_more::Debug)]
 pub struct UpstreamProxy {
@@ -158,9 +167,10 @@ pub struct UpstreamProxy {
     tasks: TaskTracker,
     http_client: OriginClient,
     metrics: Arc<UpstreamMetrics>,
+    origin_metrics: Arc<OriginMetricsMap>,
     forwarded_headers: Arc<ForwardedHeaders>,
     is_proxy_status_enabled: bool,
-    max_concurrent_streams: Option<u32>,
+    max_streams_per_connection: Option<NonZeroU32>,
     streams: Arc<Semaphore>,
 }
 
@@ -171,15 +181,15 @@ impl ProtocolHandler for UpstreamProxy {
         connection: Connection,
     ) -> std::result::Result<(), iroh::protocol::AcceptError> {
         debug!(remote_id=%connection.remote_id().fmt_short(), "accepted connection");
-        self.metrics.connections_accepted.inc();
-        if let Some(count) = self.max_concurrent_streams {
-            connection.set_max_concurrent_bi_streams(VarInt::from_u32(count));
+        self.metrics.iroh_connections_accepted.inc();
+        if let Some(max) = self.max_streams_per_connection {
+            connection.set_max_concurrent_bi_streams(VarInt::from_u32(max.get()));
         }
         let res = self
             .handle_connection(connection)
             .await
             .map_err(AcceptError::from_err);
-        self.metrics.connections_completed.inc();
+        self.metrics.iroh_connections_closed.inc();
         res
     }
 
@@ -220,10 +230,11 @@ impl UpstreamProxy {
                 tunnel_idle_timeout: None,
             },
             metrics: Default::default(),
+            origin_metrics: Default::default(),
             forwarded_headers: Default::default(),
             is_proxy_status_enabled: true,
-            max_concurrent_streams: None,
-            streams: Arc::new(Semaphore::new(DEFAULT_MAX_TOTAL_STREAMS)),
+            max_streams_per_connection: None,
+            streams: Arc::new(Semaphore::new(DEFAULT_MAX_STREAMS)),
         }
     }
 
@@ -281,8 +292,8 @@ impl UpstreamProxy {
     /// Service Unavailable` after 10 s. A stream on credit from before the
     /// limit was set gets `503 Service Unavailable` at once. Unset, the
     /// endpoint's transport config applies.
-    pub fn with_max_concurrent_streams(mut self, count: u32) -> Self {
-        self.max_concurrent_streams = Some(count);
+    pub fn with_max_streams_per_connection(mut self, max: NonZeroU32) -> Self {
+        self.max_streams_per_connection = Some(max);
         self
     }
 
@@ -291,7 +302,7 @@ impl UpstreamProxy {
     /// A stream beyond the cap gets `503 Service Unavailable` at once. The cap
     /// also bounds concurrent DNS lookups under pass-through resolvers such as
     /// [`AcceptAll`]. Defaults to 512, and `None` removes the cap.
-    pub fn with_max_total_streams(mut self, max: Option<NonZeroUsize>) -> Self {
+    pub fn with_max_streams(mut self, max: Option<NonZeroUsize>) -> Self {
         let max = max.map_or(Semaphore::MAX_PERMITS, NonZeroUsize::get);
         self.streams = Arc::new(Semaphore::new(max.min(Semaphore::MAX_PERMITS)));
         self
@@ -305,9 +316,14 @@ impl UpstreamProxy {
         self
     }
 
-    /// Returns the metrics tracker for this upstream proxy.
-    pub fn metrics(&self) -> Arc<UpstreamMetrics> {
-        self.metrics.clone()
+    /// Returns the aggregate metrics of this upstream proxy.
+    pub fn metrics(&self) -> &Arc<UpstreamMetrics> {
+        &self.metrics
+    }
+
+    /// Returns the metrics of each origin this upstream proxy forwards to.
+    pub fn origin_metrics(&self) -> &Arc<OriginMetricsMap> {
+        &self.origin_metrics
     }
 
     /// Returns a future that resolves when this upstream proxy begins shutting down.
@@ -318,9 +334,9 @@ impl UpstreamProxy {
     async fn handle_connection(&self, connection: Connection) -> Result<()> {
         let remote_id = connection.remote_id();
         // The peer may still hold stream credit from before the limit was set.
-        let connection_streams = self.max_concurrent_streams.map(|count| {
-            let count = usize::try_from(count).unwrap_or(Semaphore::MAX_PERMITS);
-            Arc::new(Semaphore::new(count.min(Semaphore::MAX_PERMITS)))
+        let connection_streams = self.max_streams_per_connection.map(|max| {
+            let max = usize::try_from(max.get()).unwrap_or(Semaphore::MAX_PERMITS);
+            Arc::new(Semaphore::new(max.min(Semaphore::MAX_PERMITS)))
         });
         let mut stream_id = 0;
         loop {
@@ -358,7 +374,7 @@ impl UpstreamProxy {
             let auth = self.auth.clone();
             let shutdown = self.shutdown.clone();
             let http_client = self.http_client.clone();
-            let metrics = self.metrics.clone();
+            let metrics = (self.metrics.clone(), self.origin_metrics.clone());
             let forwarded_headers = self.forwarded_headers.clone();
             let is_proxy_status_enabled = self.is_proxy_status_enabled;
             // Shutdown ends a task still running after the grace period.
@@ -419,7 +435,7 @@ impl UpstreamProxy {
         remote_id: EndpointId,
         (downstream, downstream_recv): (DownstreamSend<'_>, RecvStream),
         http_client: OriginClient,
-        metrics: Arc<UpstreamMetrics>,
+        (metrics, origin_metrics): (Arc<UpstreamMetrics>, Arc<OriginMetricsMap>),
         forwarded_headers: &ForwardedHeaders,
     ) -> Result<()> {
         let mut downstream_recv = Prebuffered::new(downstream_recv, HEADER_SECTION_MAX_LENGTH);
@@ -450,18 +466,15 @@ impl UpstreamProxy {
         // The headers, userinfo and path may hold credentials, so logs leave them out.
         let authority = req.uri.authority().map(strip_userinfo);
         debug!(method = %req.method, ?authority, "handle request");
-        let target = req.try_into_proxy_request().and_then(|req| {
-            let requested = req.kind.authority()?;
-            Ok((req, requested))
-        });
-        let (mut req, requested) = match target {
-            Ok(target) => target,
+        let mut req = match req.try_into_proxy_request() {
+            Ok(req) => req,
             Err(err) => {
                 debug!("bad request target: {err:#}");
                 let error = ProxyErrorType::HttpRequestError;
                 return downstream.refuse(StatusCode::BAD_REQUEST, error).await;
             }
         };
+        let requested = req.authority.clone();
         let framing = match normalize_content_length(&mut req.headers) {
             Ok(()) => is_chunked(&req.headers).map(|_| ()),
             Err(err) => {
@@ -477,7 +490,7 @@ impl UpstreamProxy {
         let protocol = upgrade_protocol(&req.headers);
         filter_hop_by_hop_request_headers(&mut req.headers, protocol.is_some());
 
-        let scheme = req.kind.scheme().cloned().unwrap_or(Scheme::HTTP);
+        let scheme = req.scheme().cloned().unwrap_or(Scheme::HTTP);
         if scheme != Scheme::HTTP && scheme != Scheme::HTTPS {
             debug!(%scheme, "unsupported scheme");
             let error = ProxyErrorType::HttpRequestError;
@@ -511,10 +524,10 @@ impl UpstreamProxy {
             }
         };
 
-        if let HttpProxyRequestKind::Absolute { method, target } = &req.kind
+        if let HttpProxyRequestKind::Absolute { method, uri } = &req.kind
             && matches!(resolved, Resolution::Forward(_))
             && let Some(answer) =
-                answer_max_forwards(method, target, Version::HTTP_11, &mut req.headers)
+                answer_max_forwards(method, uri, Version::HTTP_11, &mut req.headers)
         {
             resolved = Resolution::Respond(answer);
         }
@@ -553,11 +566,11 @@ impl UpstreamProxy {
         };
         // A pass-through resolver such as `AcceptAll` lets remotes fill the
         // per-origin metrics to their limit.
-        let req_metrics = outcome.set_origin(origin.authority().clone());
-        req_metrics.bytes_to_origin.inc_by(request_len as u64);
+        let counters = outcome.set_origin(&origin_metrics, origin.authority().clone());
+        counters.add_to_origin(request_len as u64);
 
         match req.kind {
-            HttpProxyRequestKind::Tunnel { target: authority } => {
+            HttpProxyRequestKind::Tunnel { authority } => {
                 debug!(%authority, "tunnel request: connecting to origin");
                 match connect_origin(&authority).await {
                     Err(err) => {
@@ -576,12 +589,11 @@ impl UpstreamProxy {
                         let mut origin_recv =
                             StoppableRead::new(origin_recv, downstream.send.stopped());
 
-                        let mut downstream_recv = TrackedIo::new(&mut downstream_recv, |d| {
-                            req_metrics.bytes_to_origin.inc_by(d);
-                        });
-                        let mut downstream_send = TrackedIo::new(&mut *downstream.send, |d| {
-                            req_metrics.bytes_from_origin.inc_by(d);
-                        });
+                        let mut downstream_recv =
+                            TrackedIo::new(&mut downstream_recv, |d| counters.add_to_origin(d));
+                        let send = SendGuard::new(&mut *downstream.send);
+                        let mut downstream_send =
+                            TrackedIo::new(send, |d| counters.add_from_origin(d));
 
                         let res = forward_bidi_until_idle(
                             http_client.tunnel_idle_timeout,
@@ -591,14 +603,19 @@ impl UpstreamProxy {
                             &mut origin_send,
                         )
                         .await;
-                        let (to_origin, from_origin) = reset_on_error(downstream.send, res)?;
+                        if res.is_err() {
+                            // A dropped write half sends FIN, so a cut-off tunnel resets the origin.
+                            origin_send.as_ref().set_zero_linger().ok();
+                            origin_send.forget();
+                        }
+                        let (to_origin, from_origin) = res?;
                         debug!(to_origin, from_origin, "finish");
                         outcome.complete();
                         Ok(())
                     }
                 }
             }
-            HttpProxyRequestKind::Absolute { method, target } => {
+            HttpProxyRequestKind::Absolute { method, uri } => {
                 let refusal = match (scheme == Scheme::HTTPS, origin.scheme() == Scheme::HTTPS) {
                     (true, false) => Some("origin without TLS"),
                     (_, true) if !http_client.has_tls() => Some("origin TLS not enabled"),
@@ -615,7 +632,7 @@ impl UpstreamProxy {
                         origin.authority()
                     ));
                 }
-                let authority = target.authority().map(strip_userinfo);
+                let authority = uri.authority().map(strip_userinfo);
                 debug!(
                     ?authority,
                     ?protocol,
@@ -633,7 +650,7 @@ impl UpstreamProxy {
                         (RequestBody::default(), Some((protocol, downstream_recv)))
                     }
                     None => {
-                        let req_metrics = req_metrics.clone();
+                        let counters = counters.clone();
                         let is_stalled = is_stalled.clone();
                         let timeout = http_client.request_body_timeout;
                         let body = recv_to_stream(downstream_recv, timeout).map(move |res| {
@@ -643,7 +660,7 @@ impl UpstreamProxy {
                                     is_stalled.store(true, Ordering::Relaxed);
                                 }
                             })?;
-                            req_metrics.bytes_to_origin.inc_by(bytes.len() as u64);
+                            counters.add_to_origin(bytes.len() as u64);
                             Ok(Frame::data(bytes))
                         });
                         (StreamBody::new(body).boxed_unsync(), None)
@@ -651,7 +668,7 @@ impl UpstreamProxy {
                 };
                 let mut request = Request::new(body);
                 *request.method_mut() = method;
-                *request.uri_mut() = target;
+                *request.uri_mut() = uri;
                 *request.headers_mut() = headers;
 
                 let silence = async {
@@ -694,7 +711,7 @@ impl UpstreamProxy {
                     downstream,
                     http_client.response_body_timeout,
                     http_client.tunnel_idle_timeout,
-                    &req_metrics,
+                    &counters,
                 )
                 .await;
                 if res.is_ok() {
@@ -875,7 +892,7 @@ async fn forward_response(
     downstream: DownstreamSend<'_>,
     body_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
-    req_metrics: &OriginMetrics,
+    counters: &ByteCounters,
 ) -> Result<()> {
     let on_upgrade = hyper::upgrade::on(&mut response);
     let (parts, mut body) = response.into_parts();
@@ -921,18 +938,15 @@ async fn forward_response(
     debug!(status = %head.status, "received response from origin");
     let send = downstream.send;
     let stopped = send.stopped();
-    let mut tracked = TrackedIo::new(&mut *send, |d| {
-        req_metrics.bytes_from_origin.inc_by(d);
-    });
     if let Some((protocol, recv)) = upgrade {
+        let guard = SendGuard::new(&mut *send);
+        let mut tracked = TrackedIo::new(guard, |d| counters.add_from_origin(d));
         set_upgrade(&mut head.headers, protocol);
         head.write(&mut tracked).await?;
         let upgraded = on_upgrade.await.std_context("origin upgrade failed")?;
         let (origin_recv, mut origin_send) = tokio::io::split(TokioIo::new(upgraded));
         let mut origin_recv = StoppableRead::new(origin_recv, stopped);
-        let mut recv = TrackedIo::new(recv, |d| {
-            req_metrics.bytes_to_origin.inc_by(d);
-        });
+        let mut recv = TrackedIo::new(recv, |d| counters.add_to_origin(d));
         let forwarded = forward_bidi_until_idle(
             idle_timeout,
             &mut recv,
@@ -941,10 +955,11 @@ async fn forward_response(
             &mut origin_send,
         )
         .await;
-        let (to_origin, from_origin) = reset_on_error(send, forwarded)?;
+        let (to_origin, from_origin) = forwarded?;
         debug!(to_origin, from_origin, "upgrade connection finished");
         return Ok(());
     }
+    let mut tracked = TrackedIo::new(&mut *send, |d| counters.add_from_origin(d));
     head.write(&mut tracked).await?;
     let forward = async {
         let mut total = 0;
@@ -962,7 +977,7 @@ async fn forward_response(
             };
             if let Ok(bytes) = frame.anyerr()?.into_data() {
                 total += bytes.len();
-                req_metrics.bytes_from_origin.inc_by(bytes.len() as u64);
+                counters.add_from_origin(bytes.len() as u64);
                 send.write_chunk(bytes).await.anyerr()?;
             }
         }
@@ -976,6 +991,20 @@ async fn forward_response(
     let total = finish_or_reset(send, result)?;
     debug!(response_body_len = total, "finish");
     Ok(())
+}
+
+/// Finishes `send` after `result`, or resets it so a cut-off body does not arrive as complete.
+fn finish_or_reset<T>(send: &mut SendStream, result: Result<T>) -> Result<T> {
+    match result {
+        Ok(value) => {
+            send.finish().anyerr()?;
+            Ok(value)
+        }
+        Err(err) => {
+            send.reset(VarInt::from_u32(0)).ok();
+            Err(err)
+        }
+    }
 }
 
 /// The send stream to a downstream proxy, and whether its error responses carry a `Proxy-Status`.
