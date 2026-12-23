@@ -398,10 +398,10 @@ impl DownstreamProxy {
     /// added.
     ///
     /// A WebSocket handshake, also as an HTTP/2 extended CONNECT, is joined
-    /// with the upstream once the upstream accepts it. Other upgrades go out
-    /// as ordinary requests. The join needs hyper's `OnUpgrade` extension. A
-    /// hyper server sets it when upgrades are enabled. Use
-    /// [`Self::create_tunnel`] for CONNECT tunnels.
+    /// with the upstream once the upstream accepts it. Other upgrades, and
+    /// handshakes with a body, go out as ordinary requests. The join needs
+    /// hyper's `OnUpgrade` extension. A hyper server sets it when upgrades are
+    /// enabled. Use [`Self::create_tunnel`] for CONNECT tunnels.
     ///
     /// Refusals from the upstream, such as 403 Forbidden from its resolver,
     /// arrive as responses with an RFC 9209 `Proxy-Status`.
@@ -658,7 +658,10 @@ fn split_request<B: Body>(
         ProxyError::with_cause(status, error_type, err)
     })?;
     let original_version = request.version();
-    let is_upgrade = upgrade_protocol(request.headers()).is_some();
+    // The headers of a direct request need not frame its body.
+    let body = request.body();
+    let has_body = !body.is_end_stream() && body.size_hint().exact() != Some(0);
+    let is_upgrade = !has_body && upgrade_protocol(request.headers()).is_some();
     if !is_upgrade {
         request.headers_mut().remove(header::UPGRADE);
     }
@@ -1254,7 +1257,7 @@ mod tests {
                 ],
                 streaming_body(),
                 None,
-                None,
+                Some("chunked"),
             ),
             (Method::CONNECT, vec![], streaming_body(), None, None),
         ] {

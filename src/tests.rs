@@ -4194,6 +4194,37 @@ async fn test_send_request_forwards_bodies_without_framing() -> Result {
 
 #[tokio::test]
 #[traced_test]
+async fn test_send_request_forwards_bodies_with_upgrade_headers() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
+    let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
+    let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
+    let full = http_body_util::Full::new(bytes::Bytes::from_static(b"hello")).boxed();
+    let frame = Ok(hyper::body::Frame::data(bytes::Bytes::from_static(
+        b"hello",
+    )));
+    let streaming = http_body_util::StreamBody::new(n0_future::stream::iter([frame])).boxed();
+    for body in [full, streaming] {
+        let request = http::Request::post("/body")
+            .header(http::header::CONNECTION, "upgrade")
+            .header(http::header::UPGRADE, "websocket")
+            .body(body)
+            .anyerr()?;
+        let response = proxy
+            .send_request(&destination, request)
+            .timeout(Duration::from_secs(5))
+            .await
+            .anyerr()?
+            .anyerr()?;
+        let body = response.into_body().collect().await.anyerr()?.to_bytes();
+        assert_eq!(&body[..], b"origin POST /body: hello");
+    }
+    upstream_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_send_request_keeps_an_https_scheme() -> Result {
     let (upstream_router, upstream_id, _) =
         spawn_upstream_proxy_with_auth(RespondWithTarget).await?;
