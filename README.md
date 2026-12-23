@@ -21,7 +21,14 @@ This crate provides two main components for building HTTP proxies that bridge TC
 
 ## Protocol
 
-The downstream and upstream proxy establish iroh connections with the ALPN identifier `iroh-http-proxy/1`. On each connections, the downstream proxy can open any number of bidirectional streams. Each bidirectional stream contains a HTTP/1.1 connection. Each of these may either be a `CONNECT` request to establish a tunnel to an origin from the upstream proxy, or a absolute-form request which is forwarded to its origin by the upstream proxy.
+The downstream and upstream proxy establish iroh connections with the ALPN identifier `iroh-http-proxy/1`. On each connection, the downstream proxy can open any number of bidirectional streams. Each stream carries a single HTTP/1.1 request, and its body streams until the downstream proxy finishes its side of the stream. The request is either a `CONNECT` request for a tunnel from the upstream proxy to an origin, or an absolute-form request the upstream proxy forwards to its origin.
+
+## Features
+
+* `downstream` (default): the `DownstreamProxy`.
+* `upstream` (default): the `UpstreamProxy`, with hyper's client for origin requests.
+* `origin-tls`: TLS to origins, with `OriginTls`. Implies `upstream`.
+* `metrics` (default): counting in the proxies' metrics and in iroh's. Without it, the counters stay at zero unless another crate in the build enables `iroh-metrics/metrics`, as iroh's default features do.
 
 ## License
 
