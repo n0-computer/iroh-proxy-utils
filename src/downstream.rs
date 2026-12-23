@@ -6,7 +6,7 @@ use std::{
     num::NonZeroUsize,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll, ready},
+    task::{Poll, ready},
     time::Duration,
 };
 
@@ -31,7 +31,6 @@ use iroh::{
 use iroh_util::connection_pool::{self, ConnectionPool, ConnectionRef, PoolConnectError};
 use n0_error::{AnyError, Result, StdResultExt, anyerr, stack_error};
 use n0_future::{Stream, TryStreamExt};
-use pin_project::pin_project;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -56,7 +55,6 @@ use crate::{
         response_has_content, set_upgrade, strip_userinfo, upgrade_protocol,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType},
-    traits::Prebufferable,
     util::{
         HEADER_SECTION_MAX_LENGTH, Prebuffered, StoppableRead, TrackedIo, finish_or_reset,
         forward_bidi,
@@ -1022,66 +1020,6 @@ impl Drop for RequestOutcome {
     }
 }
 
-/// A response body stream completing `outcome` at its last byte and ending `upload` on drop.
-#[pin_project]
-#[derive(Debug)]
-struct TrackedStream<S> {
-    #[pin]
-    inner: S,
-    remaining: Option<u64>,
-    outcome: Option<RequestOutcome>,
-    _upload: DropGuard,
-}
-
-impl<S> TrackedStream<S>
-where
-    S: Stream<Item = Result<Bytes, io::Error>> + Send,
-{
-    fn new(inner: S, length: Option<u64>, outcome: RequestOutcome, upload: DropGuard) -> Self {
-        let outcome = match length {
-            Some(0) => {
-                outcome.complete();
-                None
-            }
-            _ => Some(outcome),
-        };
-        Self {
-            inner,
-            remaining: length,
-            outcome,
-            _upload: upload,
-        }
-    }
-}
-
-impl<S> Stream for TrackedStream<S>
-where
-    S: Stream<Item = Result<Bytes, io::Error>> + Send,
-{
-    type Item = S::Item;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.project();
-        let item = ready!(this.inner.poll_next(cx));
-        let is_complete = match &item {
-            None => true,
-            Some(Err(_)) => {
-                this.outcome.take();
-                false
-            }
-            // hyper drops a body unread once `Content-Length` bytes are out.
-            Some(Ok(bytes)) => this.remaining.as_mut().is_some_and(|remaining| {
-                *remaining = remaining.saturating_sub(bytes.len() as u64);
-                *remaining == 0
-            }),
-        };
-        if let Some(outcome) = this.outcome.take_if(|_| is_complete) {
-            outcome.complete();
-        }
-        Poll::Ready(item)
-    }
-}
-
 /// Converts `response` for hyper, with no body.
 fn bodiless_response(response: HttpResponse) -> Response<ResponseBody> {
     let mut hyper_response = Response::new(Empty::new().map_err(infallible_to_io).boxed());
@@ -1108,11 +1046,36 @@ where
         outcome.complete();
         return bodiless_response(response);
     }
-    let length = response
+    let mut remaining: Option<u64> = response
         .headers
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok()?.parse().ok());
-    let stream = TrackedStream::new(ReaderStream::new(body), length, outcome, upload);
+    let mut outcome = Some(outcome);
+    if let Some(outcome) = outcome.take_if(|_| remaining == Some(0)) {
+        outcome.complete();
+    }
+    let mut body = ReaderStream::new(body);
+    let stream = n0_future::stream::poll_fn(move |cx| {
+        // This moves `upload` into the stream, so the upload ends when the body drops.
+        let _upload = &upload;
+        let item = ready!(Pin::new(&mut body).poll_next(cx));
+        let is_complete = match &item {
+            None => true,
+            Some(Err(_)) => {
+                outcome.take();
+                false
+            }
+            // hyper drops a body unread once `Content-Length` bytes are out.
+            Some(Ok(bytes)) => remaining.as_mut().is_some_and(|remaining| {
+                *remaining = remaining.saturating_sub(bytes.len() as u64);
+                *remaining == 0
+            }),
+        };
+        if let Some(outcome) = outcome.take_if(|_| is_complete) {
+            outcome.complete();
+        }
+        Poll::Ready(item)
+    });
     let body = StreamBody::new(stream.map_ok(Frame::data)).boxed();
     bodiless_response(response).map(|_| body)
 }
@@ -1188,7 +1151,9 @@ async fn forward_hyper_upgrade(
     Ok(())
 }
 
-async fn read_response(recv: &mut impl Prebufferable) -> Result<HttpResponse, ProxyError> {
+async fn read_response(
+    recv: &mut Prebuffered<impl AsyncRead + Unpin>,
+) -> Result<HttpResponse, ProxyError> {
     HttpResponse::read(recv)
         .await
         .map_err(ProxyError::bad_gateway)
