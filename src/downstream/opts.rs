@@ -239,6 +239,10 @@ impl RequestHandler for StaticForwardProxy {
 ///
 /// Transforms requests to absolute-form for forwarding to the upstream proxy,
 /// and adds `X-Forwarded-For` and `Via` headers.
+///
+/// Redirects from the origin keep the destination's authority, so a client
+/// following one leaves this proxy. The upstream turns them into paths for an
+/// origin with `Origin::with_relative_redirects`.
 pub struct StaticReverseProxy {
     destination: EndpointAuthority,
     allowed_hosts: Vec<String>,
