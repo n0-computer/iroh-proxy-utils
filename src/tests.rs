@@ -1785,7 +1785,7 @@ async fn test_downstream_answers_with_a_status_and_proxy_status() -> Result {
         (quiet_subdomains, origin_form, 404, None),
         (denying(), GET_REQUEST, 403, up("http_request_denied")),
         (denying().with_proxy_status(false), GET_REQUEST, 403, None),
-        (unknown, GET_REQUEST, 504, own("destination_unavailable")),
+        (unknown, GET_REQUEST, 502, own("destination_unavailable")),
     ];
     for (i, (opts, head, status, expected)) in cases.into_iter().enumerate() {
         let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(ProxyMode::Http(opts)).await?;
@@ -1795,6 +1795,33 @@ async fn test_downstream_answers_with_a_status_and_proxy_status() -> Result {
     }
     upstream_router.shutdown().await.anyerr()?;
     denying_router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn test_downstream_answers_503_without_a_free_stream() -> Result {
+    let transport = QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(VarInt::from_u32(1))
+        .build();
+    let router = Router::builder(bind_endpoint_with_transport(transport).await?)
+        .accept(ALPN, UpstreamProxy::new(AcceptAll))
+        .spawn();
+    let upstream_id = router.endpoint().id();
+    let (echo_addr, _echo_task) = spawn_echo_server().await?;
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
+    let (proxy_addr, _, _proxy_task) = spawn_downstream_proxy(mode).await?;
+    let _tunnel = create_http_connect_tunnel(proxy_addr, echo_addr, None).await?;
+    let head = format!("GET http://{echo_addr}/ HTTP/1.1\r\nHost: {echo_addr}\r\n\r\n");
+    let response = send_raw_to_downstream(proxy_addr, &head).await?;
+    assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+    let retry_after = response.headers.get(http::header::RETRY_AFTER);
+    assert_eq!(retry_after.and_then(|value| value.to_str().ok()), Some("1"));
+    assert_eq!(
+        proxy_status(&response),
+        Some("iroh-proxy-downstream; error=connection_limit_reached")
+    );
+    router.shutdown().await.anyerr()?;
     Ok(())
 }
 
@@ -4777,19 +4804,40 @@ mod tls {
     async fn test_proxy_status_on_tls_failures() -> Result {
         let (tls_origin, _, _tls_task) = spawn_tls_origin().await?;
         let (plain_addr, _plain_task) = spawn_origin_server("plain").await?;
+        let listener = TcpListener::bind("localhost:0").await?;
+        let silent_origin = Authority::new("localhost".to_owned(), listener.local_addr()?.port())?;
+        let _silent_task = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut accepted = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                accepted.push(stream);
+            }
+        }));
         let platform = OriginTls::platform()?;
-        for (origin, tls, expected) in [
+        for (origin, tls, status, expected) in [
             (
                 Origin::new(tls_origin.clone()),
                 Some(platform.clone()),
+                StatusCode::BAD_GATEWAY,
                 "tls_certificate_error",
             ),
             (
                 Origin::from(plain_addr),
-                Some(platform),
+                Some(platform.clone()),
+                StatusCode::BAD_GATEWAY,
                 "tls_protocol_error",
             ),
-            (Origin::new(tls_origin), None, "proxy_configuration_error"),
+            (
+                Origin::new(silent_origin),
+                Some(platform),
+                StatusCode::GATEWAY_TIMEOUT,
+                "connection_timeout",
+            ),
+            (
+                Origin::new(tls_origin),
+                None,
+                StatusCode::BAD_GATEWAY,
+                "proxy_configuration_error",
+            ),
         ] {
             let proxy = UpstreamProxy::new(Remap(origin.with_tls()));
             let proxy = match tls {
@@ -4799,7 +4847,7 @@ mod tls {
             let router = spawn_router(proxy).await?;
             let head = "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
             let (response, _) = send_raw_to_upstream(router.endpoint().id(), head).await?;
-            assert_eq!(response.status, StatusCode::BAD_GATEWAY, "{expected}");
+            assert_eq!(response.status, status, "{expected}");
             let status = format!("iroh-proxy-upstream; error={expected}");
             assert_eq!(proxy_status(&response), Some(status.as_str()));
             router.shutdown().await.anyerr()?;

@@ -11,7 +11,7 @@ use crate::{
     Deny,
     downstream::{EndpointAuthority, ProxyError, ResponseBody, SrcAddr, infallible_to_io},
     parse::{HttpRequest, parse_port},
-    proxy_status::{DOWNSTREAM_PROXY_NAME, PROXY_STATUS},
+    proxy_status::{DOWNSTREAM_PROXY_NAME, PROXY_STATUS, ProxyErrorType},
 };
 
 /// The pseudonym of the downstream proxy in `Via`.
@@ -104,6 +104,8 @@ impl HttpProxyOpts {
     }
 
     /// Returns the response to `err`, with a `Proxy-Status` if enabled and the responder set none.
+    ///
+    /// A 503 at a connection or stream limit also gets `Retry-After: 1`.
     pub(crate) async fn error_response(&self, err: &ProxyError) -> hyper::Response<ResponseBody> {
         let error_responder: &DynErrorResponder = match self.error_responder.as_ref() {
             Some(responder) => responder.as_ref(),
@@ -111,6 +113,13 @@ impl HttpProxyOpts {
         };
         let status = err.response_status().unwrap_or(StatusCode::BAD_GATEWAY);
         let mut response = error_responder.error_response(status).await;
+        // The upstream's own 503s carry the same value.
+        if err.proxy_error_type() == ProxyErrorType::ConnectionLimitReached {
+            response
+                .headers_mut()
+                .entry(header::RETRY_AFTER)
+                .or_insert(HeaderValue::from_static("1"));
+        }
         if self.is_proxy_status_enabled {
             response
                 .headers_mut()

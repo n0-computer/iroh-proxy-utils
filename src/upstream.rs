@@ -73,7 +73,7 @@ pub use tls::OriginTls;
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Time allowed to open a connection to an origin, DNS and TLS included.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 
 /// Time an idle pooled connection to an origin stays open.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -274,10 +274,10 @@ impl UpstreamProxy {
     ///
     /// Each open WebSocket, SSE stream or tunnel holds one, so sites serving
     /// them may want to raise this. The peer gets no stream credit beyond the
-    /// limit, so a downstream proxy waits for a stream and answers `504
-    /// Gateway Timeout` after 10 s. A stream on credit from before the limit
-    /// was set gets `503 Service Unavailable` at once. Unset, the endpoint's
-    /// transport config applies.
+    /// limit, so a downstream proxy waits for a stream and answers `503
+    /// Service Unavailable` after 10 s. A stream on credit from before the
+    /// limit was set gets `503 Service Unavailable` at once. Unset, the
+    /// endpoint's transport config applies.
     pub fn with_max_concurrent_streams(mut self, count: u32) -> Self {
         self.max_concurrent_streams = Some(count);
         self
@@ -548,7 +548,7 @@ impl UpstreamProxy {
                     Err(err) => {
                         warn!("failed to connect to origin server: {err:#}");
                         let error = ProxyErrorType::from_connect_error(&err);
-                        downstream.refuse(StatusCode::BAD_GATEWAY, error).await
+                        downstream.refuse(error.gateway_status(), error).await
                     }
                     Ok(tcp_stream) => {
                         debug!(%authority, "connected to origin");
@@ -666,7 +666,7 @@ impl UpstreamProxy {
                     }
                     Err(err) => {
                         let error = ProxyErrorType::from_client_error(&err);
-                        downstream.refuse(StatusCode::BAD_GATEWAY, error).await?;
+                        downstream.refuse(error.gateway_status(), error).await?;
                         return Err(err).anyerr();
                     }
                 };

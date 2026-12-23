@@ -66,7 +66,7 @@ pub use self::metrics::DownstreamMetrics;
 pub(crate) mod opts;
 
 /// Time allowed to open a stream on a connection to an upstream proxy.
-const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
 /// The GUID a WebSocket key is hashed with, per RFC 6455 Section 1.3.
 const WEBSOCKET_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -181,10 +181,7 @@ impl DownstreamProxy {
         &self,
         destination: &EndpointAuthority,
     ) -> Result<TunnelClientStreams, ProxyError> {
-        let (conn, mut send, recv) = self
-            .connect(destination.endpoint_id)
-            .await
-            .map_err(ProxyError::gateway_timeout)?;
+        let (conn, mut send, recv) = self.connect(destination.endpoint_id).await?;
         send.write_all(destination.authority.to_connect_request().as_bytes())
             .await?;
         let mut recv = Prebuffered::new(recv, HEADER_SECTION_MAX_LENGTH);
@@ -358,9 +355,12 @@ impl DownstreamProxy {
         let conn = self.pool.get_or_connect(destination).await.map_err(|err| {
             let error_type = match err {
                 PoolConnectError::Timeout { .. } => ProxyErrorType::ConnectionTimeout,
+                PoolConnectError::TooManyConnections { .. } => {
+                    ProxyErrorType::ConnectionLimitReached
+                }
                 _ => ProxyErrorType::DestinationUnavailable,
             };
-            ProxyError::with_cause(StatusCode::GATEWAY_TIMEOUT, error_type, anyerr!(err))
+            ProxyError::with_cause(error_type.gateway_status(), error_type, anyerr!(err))
         })?;
         // The upstream limits concurrent streams, so `open_bi` waits while all are in use.
         let (send, recv) = conn
@@ -368,9 +368,9 @@ impl DownstreamProxy {
             .timeout(OPEN_STREAM_TIMEOUT)
             .await
             .map_err(|_| {
-                let error_type = ProxyErrorType::ConnectionTimeout;
-                let err = anyerr!("timed out opening a stream");
-                ProxyError::with_cause(StatusCode::GATEWAY_TIMEOUT, error_type, err)
+                let error_type = ProxyErrorType::ConnectionLimitReached;
+                let err = anyerr!("timed out waiting for a free stream");
+                ProxyError::with_cause(StatusCode::SERVICE_UNAVAILABLE, error_type, err)
             })?
             .map_err(|err| {
                 let error_type = ProxyErrorType::ConnectionTerminated;
@@ -934,7 +934,6 @@ impl ProxyError {
         // Errors from `new` record no cause, so their status stands in for the cause.
         match self.response_status {
             Some(status) if status.is_client_error() => ProxyErrorType::from_refusal(status),
-            Some(StatusCode::GATEWAY_TIMEOUT) => ProxyErrorType::DestinationUnavailable,
             Some(StatusCode::BAD_GATEWAY) | None => ProxyErrorType::ConnectionTerminated,
             Some(_) => ProxyErrorType::ProxyInternalError,
         }
@@ -945,10 +944,6 @@ impl ProxyError {
     fn protocol_error(source: impl Into<AnyError>) -> Self {
         let error_type = ProxyErrorType::HttpProtocolError;
         Self::with_cause(StatusCode::BAD_GATEWAY, error_type, source)
-    }
-
-    fn gateway_timeout(source: impl Into<AnyError>) -> Self {
-        Self::new(Some(StatusCode::GATEWAY_TIMEOUT), source.into())
     }
 
     fn bad_gateway(source: impl Into<AnyError>) -> Self {

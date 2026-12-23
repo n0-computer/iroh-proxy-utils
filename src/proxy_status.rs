@@ -20,7 +20,6 @@ pub(crate) const PROXY_STATUS: HeaderName = HeaderName::from_static("proxy-statu
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[display(rename_all = "snake_case")]
 pub(crate) enum ProxyErrorType {
-    #[cfg(feature = "upstream")]
     ConnectionLimitReached,
     #[cfg(feature = "upstream")]
     ConnectionRefused,
@@ -52,6 +51,18 @@ impl ProxyErrorType {
             StatusCode::BAD_REQUEST => Self::HttpRequestError,
             status if status.is_client_error() => Self::HttpRequestDenied,
             _ => Self::ProxyInternalError,
+        }
+    }
+
+    /// Returns the status of a response to a failure to reach the next hop.
+    ///
+    /// These are the statuses RFC 9209 recommends, except 502 for
+    /// `destination_unavailable`, as nginx answers.
+    pub(crate) fn gateway_status(self) -> StatusCode {
+        match self {
+            Self::ConnectionLimitReached => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ConnectionTimeout => StatusCode::GATEWAY_TIMEOUT,
+            _ => StatusCode::BAD_GATEWAY,
         }
     }
 
