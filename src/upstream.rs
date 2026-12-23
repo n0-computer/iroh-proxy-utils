@@ -458,18 +458,15 @@ impl UpstreamProxy {
         // The headers, userinfo and path may hold credentials, so logs leave them out.
         let authority = req.uri.authority().map(strip_userinfo);
         debug!(method = %req.method, ?authority, "handle request");
-        let target = req.try_into_proxy_request().and_then(|req| {
-            let requested = req.kind.authority()?;
-            Ok((req, requested))
-        });
-        let (mut req, requested) = match target {
-            Ok(target) => target,
+        let mut req = match req.try_into_proxy_request() {
+            Ok(req) => req,
             Err(err) => {
                 debug!("bad request target: {err:#}");
                 let error = ProxyErrorType::HttpRequestError;
                 return downstream.refuse(StatusCode::BAD_REQUEST, error).await;
             }
         };
+        let requested = req.authority.clone();
         let framing = match normalize_content_length(&mut req.headers) {
             Ok(()) => is_chunked(&req.headers).map(|_| ()),
             Err(err) => {
@@ -485,7 +482,7 @@ impl UpstreamProxy {
         let protocol = upgrade_protocol(&req.headers);
         filter_hop_by_hop_request_headers(&mut req.headers, protocol.is_some());
 
-        let scheme = req.kind.scheme().cloned().unwrap_or(Scheme::HTTP);
+        let scheme = req.scheme().cloned().unwrap_or(Scheme::HTTP);
         if scheme != Scheme::HTTP && scheme != Scheme::HTTPS {
             debug!(%scheme, "unsupported scheme");
             let error = ProxyErrorType::HttpRequestError;

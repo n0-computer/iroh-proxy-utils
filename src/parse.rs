@@ -282,26 +282,31 @@ impl HttpRequest {
     /// # Errors
     ///
     /// Returns an error for origin-form requests (`GET /path`), which lack
-    /// routing information for forward proxies.
+    /// routing information for forward proxies, and for an absolute-form URI
+    /// with neither a port nor an `http` or `https` scheme.
     pub fn try_into_proxy_request(self) -> Result<HttpProxyRequest> {
-        let kind = match self.method {
+        let (kind, authority) = match self.method {
             Method::CONNECT => {
                 let target = Authority::from_authority_uri(&self.uri)?;
-                HttpProxyRequestKind::Tunnel { target }
+                let authority = target.clone();
+                (HttpProxyRequestKind::Tunnel { target }, authority)
             }
             _ => {
                 if self.uri.scheme().is_none() || self.uri.authority().is_none() {
                     return Err(anyerr!("missing absolute-form request target"));
                 }
-                HttpProxyRequestKind::Absolute {
+                let authority = Authority::from_absolute_uri(&self.uri)?;
+                let kind = HttpProxyRequestKind::Absolute {
                     target: self.uri,
                     method: self.method,
-                }
+                };
+                (kind, authority)
             }
         };
         Ok(HttpProxyRequest {
-            headers: self.headers,
             kind,
+            headers: self.headers,
+            authority,
         })
     }
 
@@ -495,7 +500,7 @@ pub enum HttpRequestKind {
 ///
 /// Distinguishes between CONNECT tunneling and absolute-form forwarding,
 /// both of which are valid for forward proxies.
-#[derive(Debug, Hash, Eq, PartialEq)]
+#[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub enum HttpProxyRequestKind {
     /// CONNECT tunnel request with authority-form target.
     Tunnel {
@@ -511,55 +516,53 @@ pub enum HttpProxyRequestKind {
     },
 }
 
-impl HttpProxyRequestKind {
-    /// Returns the [`Authority`] for this request.
+/// HTTP request suitable for proxy routing decisions.
+///
+/// Contains the classified request target, its authority and the headers.
+/// The body is handled separately via streaming.
+#[derive(Debug, Clone)]
+pub struct HttpProxyRequest {
+    pub(crate) kind: HttpProxyRequestKind,
+    pub(crate) headers: HeaderMap,
+    pub(crate) authority: Authority,
+}
+
+impl HttpProxyRequest {
+    /// Returns the classified request target.
+    pub fn kind(&self) -> &HttpProxyRequestKind {
+        &self.kind
+    }
+
+    /// Returns the header fields of the request.
+    pub fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
+    /// Returns the authority the request targets.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if the absolute-form URI has neither a port nor an
-    /// `http` or `https` scheme.
-    pub fn authority(&self) -> Result<Authority> {
-        match self {
-            HttpProxyRequestKind::Tunnel { target } => Ok(target.clone()),
-            HttpProxyRequestKind::Absolute { target, .. } => {
-                let target = Authority::from_absolute_uri(target)?;
-                Ok(target)
-            }
-        }
+    /// An absolute-form target without a port has its scheme's default port.
+    pub fn authority(&self) -> &Authority {
+        &self.authority
     }
 
     /// Returns the scheme of an absolute-form target, or `None` for a tunnel.
-    #[cfg(feature = "upstream")]
-    pub(crate) fn scheme(&self) -> Option<&Scheme> {
-        match self {
+    pub fn scheme(&self) -> Option<&Scheme> {
+        match &self.kind {
             HttpProxyRequestKind::Tunnel { .. } => None,
             HttpProxyRequestKind::Absolute { target, .. } => target.scheme(),
         }
     }
-}
 
-/// HTTP request suitable for proxy routing decisions.
-///
-/// Contains the classified request target and headers. The body is
-/// handled separately via streaming.
-#[derive(derive_more::Debug)]
-pub struct HttpProxyRequest {
-    /// Classified request target.
-    pub kind: HttpProxyRequestKind,
-    /// Header fields from the request.
-    pub headers: HeaderMap<http::HeaderValue>,
-}
-
-impl HttpProxyRequest {
     /// Rewrites the request target to point at `authority`, and an absolute-form one to `scheme`.
     #[cfg(feature = "upstream")]
     pub(crate) fn set_target(&mut self, scheme: Scheme, authority: Authority) -> Result<()> {
         match &mut self.kind {
-            HttpProxyRequestKind::Tunnel { target } => *target = authority,
+            HttpProxyRequestKind::Tunnel { target } => *target = authority.clone(),
             HttpProxyRequestKind::Absolute { target, .. } => {
                 *target = authority.to_absolute_uri(scheme, target)?;
             }
         }
+        self.authority = authority;
         Ok(())
     }
 }

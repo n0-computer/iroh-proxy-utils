@@ -359,8 +359,7 @@ impl OriginResolver for AllowEndpoints {
         req: &HttpProxyRequest,
     ) -> Result<Resolution, Deny> {
         if self.0.contains(&remote_id) {
-            let authority = req.kind.authority().map_err(Deny::bad_request)?;
-            Ok(Origin::new(authority).into())
+            Ok(Origin::new(req.authority().clone()).into())
         } else {
             Err(Deny::forbidden("endpoint not allowed"))
         }
@@ -376,11 +375,11 @@ impl OriginResolver for AllowAuthorities {
         _remote_id: EndpointId,
         req: &HttpProxyRequest,
     ) -> Result<Resolution, Deny> {
-        let authority = req.kind.authority().map_err(Deny::bad_request)?;
+        let authority = req.authority();
         let allowed = self.0.contains(&authority.to_string());
         debug!(?allowed, %authority, list=?self.0, "AllowAuthorities::resolve");
         if allowed {
-            Ok(Origin::new(authority).into())
+            Ok(Origin::new(authority.clone()).into())
         } else {
             Err(Deny::forbidden("authority not allowed"))
         }
@@ -502,7 +501,7 @@ impl OriginResolver for RespondWithTarget {
         _remote_id: EndpointId,
         req: &HttpProxyRequest,
     ) -> Result<Resolution, Deny> {
-        let target = match &req.kind {
+        let target = match req.kind() {
             HttpProxyRequestKind::Tunnel { target } => target.to_string(),
             HttpProxyRequestKind::Absolute { target, .. } => target.to_string(),
         };
@@ -4792,15 +4791,17 @@ fn test_forwarded_for_omits_the_port() -> Result {
 
 #[test]
 fn test_set_target_keeps_the_origin_port() -> Result {
-    let mut req = HttpProxyRequest {
-        kind: HttpProxyRequestKind::Absolute {
-            target: Uri::from_static("https://allowed/path"),
-            method: http::Method::GET,
-        },
-        headers: http::HeaderMap::new(),
-    };
+    let request = HttpRequest::parse(b"GET https://allowed/path HTTP/1.1\r\n\r\n")?;
+    let mut req = request
+        .expect("a complete request")
+        .try_into_proxy_request()?;
+    assert_eq!(req.authority().port(), 443);
     req.set_target(Scheme::HTTPS, Authority::new("10.0.0.5".to_owned(), 80)?)?;
-    assert_eq!(req.kind.authority()?.port(), 80);
+    assert_eq!(req.authority().port(), 80);
+    let HttpProxyRequestKind::Absolute { target, .. } = req.kind() else {
+        n0_error::bail_any!("not an absolute-form request");
+    };
+    assert_eq!(*target, Uri::from_static("https://10.0.0.5:80/path"));
     Ok(())
 }
 
@@ -4842,7 +4843,7 @@ mod tls {
             req: &HttpProxyRequest,
         ) -> Result<Resolution, Deny> {
             let origin = Origin::new(self.0.clone());
-            let is_https = req.kind.scheme() == Some(&http::uri::Scheme::HTTPS);
+            let is_https = req.scheme() == Some(&http::uri::Scheme::HTTPS);
             match is_https {
                 true => Ok(origin.with_tls().into()),
                 false => Ok(origin.into()),

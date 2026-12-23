@@ -355,9 +355,8 @@ impl OriginResolver for AcceptAll {
         _remote_id: EndpointId,
         req: &HttpProxyRequest,
     ) -> Result<Resolution, Deny> {
-        let authority = req.kind.authority().map_err(Deny::bad_request)?;
-        let origin = Origin::new(authority);
-        let is_https = req.kind.scheme() == Some(&Scheme::HTTPS);
+        let origin = Origin::new(req.authority().clone());
+        let is_https = req.scheme() == Some(&Scheme::HTTPS);
         match is_https {
             true => Ok(origin.with_tls().into()),
             false => Ok(origin.into()),
