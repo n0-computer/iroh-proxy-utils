@@ -55,6 +55,22 @@ jobs:
           RUSTDOCFLAGS: --cfg docsrs
         run: cargo doc --locked --workspace --all-features --no-deps --document-private-items
 
+  msrv:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          # Keep this at the rust-version in Cargo.toml.
+          toolchain: "1.91"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Cargo check on the MSRV
+        run: cargo check --locked --all-features --all-targets
+
   external_types:
     runs-on: ubuntu-latest
     env:
