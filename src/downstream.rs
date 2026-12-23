@@ -875,9 +875,9 @@ pub struct ProxyError {
 impl From<Deny> for ProxyError {
     #[track_caller]
     fn from(value: Deny) -> Self {
-        let status = value.response_status();
+        let status = value.status();
         let error_type = ProxyErrorType::from_refusal(status);
-        ProxyError::with_cause(status, error_type, value.reason)
+        ProxyError::with_cause(status, error_type, value.into_reason())
     }
 }
 

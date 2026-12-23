@@ -490,8 +490,8 @@ impl UpstreamProxy {
             }
             Err(deny) => {
                 metrics.requests_denied.inc();
-                let status = deny.response_status();
-                debug!(%status, "request rejected, abort: {:#}", deny.reason);
+                let status = deny.status();
+                debug!(%status, "request rejected, abort: {:#}", deny.reason());
                 let error = ProxyErrorType::from_refusal(status);
                 return downstream.refuse(status, error).await;
             }
