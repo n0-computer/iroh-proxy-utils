@@ -1948,9 +1948,9 @@ async fn test_upstream_raises_concurrent_streams() -> Result {
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let destination = EndpointAuthority::new(router.endpoint().id(), Authority::from(echo_addr));
 
-    let _first = proxy.create_tunnel(&destination).await?;
+    let _first = proxy.open_tunnel(&destination).await?;
     proxy
-        .create_tunnel(&destination)
+        .open_tunnel(&destination)
         .timeout(Duration::from_secs(5))
         .await
         .anyerr()??;
@@ -1969,8 +1969,8 @@ async fn test_upstream_caps_total_streams() -> Result {
     let first_proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let second_proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
 
-    let first = first_proxy.create_tunnel(&destination).await?;
-    let refused = second_proxy.create_tunnel(&destination).await;
+    let first = first_proxy.open_tunnel(&destination).await?;
+    let refused = second_proxy.open_tunnel(&destination).await;
     assert_eq!(
         refused.err().and_then(|err| err.response_status()),
         Some(StatusCode::SERVICE_UNAVAILABLE)
@@ -1983,7 +1983,7 @@ async fn test_upstream_caps_total_streams() -> Result {
     );
     drop(first);
     let reopened = async {
-        while second_proxy.create_tunnel(&destination).await.is_err() {
+        while second_proxy.open_tunnel(&destination).await.is_err() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
@@ -2333,13 +2333,12 @@ async fn test_upstream_closes_idle_tunnels() -> Result {
     let destination = EndpointAuthority::new(router.endpoint().id(), Authority::from(echo_addr));
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
 
-    let mut tunnel = proxy.create_tunnel(&destination).await?;
-    tunnel.send.write_all(b"ping").await.anyerr()?;
+    let mut tunnel = proxy.open_tunnel(&destination).await?;
+    tunnel.write_all(b"ping").await?;
     let mut buf = [0u8; 4];
-    tunnel.recv.read_exact(&mut buf).await?;
+    tunnel.read_exact(&mut buf).await?;
     assert_eq!(&buf, b"ping");
     let read = tunnel
-        .recv
         .read(&mut buf)
         .timeout(Duration::from_secs(5))
         .await

@@ -19,8 +19,10 @@ const INITIAL_CAPACITY: usize = 4 * 1024;
 ///
 /// `Prebuffered` allows manual accumulation and inspection of input data
 /// before continuing to read from the underlying reader as normal.
+#[derive(derive_more::Debug)]
 pub struct Prebuffered<R> {
     inner: R,
+    #[debug("{} bytes", buf.len())]
     buf: BytesMut,
     max_len: usize,
 }

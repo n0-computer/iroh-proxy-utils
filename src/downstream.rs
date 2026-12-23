@@ -6,7 +6,7 @@ use std::{
     num::NonZeroUsize,
     pin::Pin,
     sync::Arc,
-    task::{Poll, ready},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 
@@ -32,7 +32,7 @@ use iroh_util::connection_pool::{self, ConnectionPool, ConnectionRef, PoolConnec
 use n0_error::{AnyError, Result, StdResultExt, anyerr, stack_error};
 use n0_future::{Stream, TryStreamExt};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore},
 };
@@ -174,16 +174,13 @@ impl DownstreamProxy {
         &self.metrics
     }
 
-    /// Opens a CONNECT tunnel to the upstream proxy and returns the client streams.
+    /// Opens a CONNECT tunnel through the upstream proxy to the destination's authority.
     ///
     /// # Errors
     ///
     /// Fails if the upstream cannot be reached, or answers with a status other
     /// than 200 OK. [`ProxyError::response_status`] then holds that status.
-    pub async fn create_tunnel(
-        &self,
-        destination: &EndpointAuthority,
-    ) -> Result<TunnelClientStreams, ProxyError> {
+    pub async fn open_tunnel(&self, destination: &EndpointAuthority) -> Result<Tunnel, ProxyError> {
         let (conn, mut send, recv) = self.connect(destination.endpoint_id).await?;
         send.write_all(destination.authority.to_connect_request().as_bytes())
             .await?;
@@ -196,7 +193,7 @@ impl DownstreamProxy {
                 anyerr!("upstream gateway returned error response"),
             ))
         } else {
-            Ok(TunnelClientStreams { send, recv, conn })
+            Ok(Tunnel { send, recv, conn })
         }
     }
 
@@ -299,19 +296,18 @@ impl DownstreamProxy {
                 let outcome = RequestOutcome::accept(self.metrics.clone());
                 self.metrics.requests_accepted_tcp.inc();
                 let (tcp_recv, tcp_send) = stream.split();
-                let mut conn = self.create_tunnel(destination).await?;
-                debug!(endpoint_id=%conn.conn.remote_id().fmt_short(), "tunnel established");
+                let mut tunnel = self.open_tunnel(destination).await?;
+                debug!(endpoint_id=%tunnel.conn.remote_id().fmt_short(), "tunnel established");
                 let metrics = &self.metrics;
                 // A quiet client would hold the tunnel after the upstream stops reading.
-                let tcp_recv = StoppableRead::new(tcp_recv, conn.send.stopped());
+                let tcp_recv = StoppableRead::new(tcp_recv, tunnel.send.stopped());
                 let mut tcp_recv =
                     TrackedIo::new(tcp_recv, inc_by_delta!(metrics, bytes_to_upstream));
                 let mut tcp_send =
                     TrackedIo::new(tcp_send, inc_by_delta!(metrics, bytes_from_upstream));
-                let forwarded =
-                    forward_bidi(&mut tcp_recv, &mut tcp_send, &mut conn.recv, &mut conn.send)
-                        .await;
-                reset_on_error(&mut conn.send, forwarded).map_err(ProxyError::io)?;
+                let (recv, send) = (&mut tunnel.recv, &mut tunnel.send);
+                let forwarded = forward_bidi(&mut tcp_recv, &mut tcp_send, recv, send).await;
+                reset_on_error(&mut tunnel.send, forwarded).map_err(ProxyError::io)?;
                 outcome.complete();
                 Ok(())
             }
@@ -405,7 +401,7 @@ impl DownstreamProxy {
     /// with the upstream once the upstream accepts it. Other upgrades, and
     /// handshakes with a body, go out as ordinary requests. The join needs
     /// hyper's `OnUpgrade` extension. A hyper server sets it when upgrades are
-    /// enabled. Use [`Self::create_tunnel`] for CONNECT tunnels.
+    /// enabled. Use [`Self::open_tunnel`] for CONNECT tunnels.
     ///
     /// Refusals from the upstream, such as 403 Forbidden from its resolver,
     /// arrive as responses with an RFC 9209 `Proxy-Status`.
@@ -858,18 +854,44 @@ pub enum ClientAddr {
     Unix(std::os::unix::net::SocketAddr),
 }
 
-/// Bidirectional QUIC streams for an established tunnel.
+/// A CONNECT tunnel through an upstream proxy, open while this value lives.
 ///
-/// Returned by [`DownstreamProxy::create_tunnel`] after a successful CONNECT
-/// handshake with the upstream proxy. Use these streams for bidirectional
-/// data transfer through the tunnel.
-pub struct TunnelClientStreams {
-    /// Send stream toward the upstream proxy.
-    pub send: SendStream,
-    /// Receive stream from the upstream proxy (with read-ahead buffer).
-    pub recv: Prebuffered<RecvStream>,
-    /// Connection reference that keeps the QUIC connection alive.
-    pub conn: ConnectionRef,
+/// Returned by [`DownstreamProxy::open_tunnel`]. Reads and writes carry the
+/// tunnel's bytes, and a shutdown ends the direction toward the origin.
+#[derive(Debug)]
+pub struct Tunnel {
+    send: SendStream,
+    recv: Prebuffered<RecvStream>,
+    /// The pooled connection, kept open while the tunnel lives.
+    conn: ConnectionRef,
+}
+
+impl AsyncRead for Tunnel {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().recv).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Tunnel {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        AsyncWrite::poll_write(Pin::new(&mut self.get_mut().send), cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().send).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().send).poll_shutdown(cx)
+    }
 }
 
 /// Routing destination combining an iroh endpoint and target authority.
