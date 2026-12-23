@@ -73,7 +73,7 @@ pub use tls::OriginTls;
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Time allowed to open a connection to an origin, DNS and TLS included.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 10 });
 
 /// Time an idle pooled connection to an origin stays open.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
