@@ -3055,6 +3055,10 @@ async fn test_h2_extended_connect_refused_by_origin() -> Result {
         .anyerr()?;
     let res = sender.send_request(req).await.anyerr()?;
     assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        res.headers().get("proxy-status").unwrap(),
+        "iroh-proxy-downstream; error=http_protocol_error"
+    );
 
     upstream_router.shutdown().await.anyerr()?;
     Ok(())
