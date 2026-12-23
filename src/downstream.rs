@@ -158,7 +158,11 @@ impl DownstreamProxy {
         self
     }
 
-    /// Sets whether [`Self::send_request`] sets `X-Forwarded-Host` or removes it, on by default.
+    /// Sets whether forwarded requests keep `X-Forwarded-Host`, on by default.
+    ///
+    /// When on, [`Self::send_request`] sets the header, and in HTTP listeners
+    /// the resolver may set it, as [`HttpRequest::set_target`] does. When off,
+    /// the proxy removes it, in listeners after the resolver.
     pub fn with_forwarded_host(mut self, is_enabled: bool) -> Self {
         self.is_host_forwarded = is_enabled;
         self
@@ -451,7 +455,7 @@ impl DownstreamProxy {
             false => Scheme::HTTP,
         };
         request
-            .set_absolute_authority(scheme, destination.authority.clone())
+            .set_absolute_target(scheme, destination.authority.clone())
             .map_err(|err| {
                 let error_type = ProxyErrorType::HttpRequestError;
                 ProxyError::with_cause(StatusCode::BAD_REQUEST, error_type, err)
@@ -498,6 +502,9 @@ impl DownstreamProxy {
             })?;
         // A client sends `Proxy-Authorization` for this proxy, so it stays here.
         request.headers.remove(header::PROXY_AUTHORIZATION);
+        if !self.is_host_forwarded {
+            request.headers.remove(X_FORWARDED_HOST);
+        }
         let (method, uri) = (&request.method, &request.uri);
         if let Some(answer) =
             answer_max_forwards(method, uri, request.version, &mut request.headers)

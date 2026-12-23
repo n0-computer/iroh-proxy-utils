@@ -443,16 +443,12 @@ impl HttpRequest {
         Ok(self)
     }
 
-    /// Converts the request to absolute-form with the given authority.
+    /// Converts the request to absolute-form with `scheme` and `authority`.
     ///
-    /// Sets the scheme to HTTP and updates the `Host` header to match.
-    /// Used by reverse proxies to transform origin-form requests.
-    pub fn set_absolute_http_authority(&mut self, authority: Authority) -> Result<&mut Self> {
-        self.set_absolute_authority(Scheme::HTTP, authority)
-    }
-
-    /// Converts the request to absolute-form with `scheme` and `authority`, and updates `Host`.
-    pub(crate) fn set_absolute_authority(
+    /// Keeps the path and query, and sets `Host` and `X-Forwarded-Host` as
+    /// [`Self::set_target`] does. Reverse proxies use it to transform
+    /// origin-form requests.
+    pub fn set_absolute_target(
         &mut self,
         scheme: Scheme,
         authority: Authority,

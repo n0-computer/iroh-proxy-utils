@@ -343,7 +343,7 @@ impl EndpointResolver for SubdomainRouter {
             .get(subdomain)
             .cloned()
             .ok_or_else(|| Deny::new(StatusCode::NOT_FOUND, "unknown subdomain"))?;
-        req.set_absolute_http_authority(destination.authority)
+        req.set_absolute_target(Scheme::HTTP, destination.authority)
             .map_err(|err| Deny::new(StatusCode::INTERNAL_SERVER_ERROR, err))?;
         Ok(destination.endpoint_id)
     }
@@ -534,7 +534,7 @@ impl EndpointResolver for RouteTo {
         _client_addr: ClientAddr,
         req: &mut HttpRequest,
     ) -> Result<EndpointId, Deny> {
-        req.set_absolute_http_authority(self.0.authority.clone())?;
+        req.set_absolute_target(Scheme::HTTP, self.0.authority.clone())?;
         Ok(self.0.endpoint_id)
     }
 }
@@ -3833,6 +3833,33 @@ async fn test_downstream_filters_hop_by_hop_headers() -> Result {
 
 #[tokio::test]
 #[traced_test]
+async fn test_listeners_remove_the_forwarded_host_when_off() -> Result {
+    let upstream =
+        UpstreamProxy::new(EchoHeaders).with_forwarded_headers(ForwardedHeaders::PassThrough);
+    let router = spawn_router(upstream).await?;
+    let site = EndpointAuthority::new(
+        router.endpoint().id(),
+        Authority::new("site".to_owned(), 80)?,
+    );
+    let proxy = DownstreamProxy::new(bind_endpoint().await?).with_forwarded_host(false);
+    let listener = TcpListener::bind("localhost:0").await?;
+    let proxy_addr = listener.local_addr()?;
+    let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(site)));
+    let _proxy_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        proxy.forward_tcp_listener(listener, mode).await
+    }));
+    let mut stream = TcpStream::connect(proxy_addr).await?;
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-Host: client\r\n\r\n")
+        .await?;
+    let (_status, body) = read_http_response(&mut stream).await?;
+    assert_eq!(body, b"host,via,x-forwarded-for");
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_resolvers_set_headers_a_client_names_in_connection() -> Result {
     let upstream =
         UpstreamProxy::new(EchoHeaders).with_forwarded_headers(ForwardedHeaders::PassThrough);
@@ -4734,7 +4761,7 @@ fn test_absolute_authority_forwards_the_h2_authority_as_host() -> Result {
         .anyerr()?
         .into_parts();
     let mut req = HttpRequest::from_parts(parts);
-    req.set_absolute_http_authority(Authority::new("example.com".to_owned(), 80)?)?;
+    req.set_absolute_target(Scheme::HTTP, Authority::new("example.com".to_owned(), 80)?)?;
     assert_eq!(req.headers["x-forwarded-host"], "visitor.example");
     assert_eq!(req.headers[http::header::HOST], "example.com");
     Ok(())
@@ -4749,7 +4776,10 @@ fn test_absolute_authority_omits_default_port() -> Result {
     ] {
         let (parts, ()) = http::Request::get("/path").body(()).anyerr()?.into_parts();
         let mut req = HttpRequest::from_parts(parts);
-        req.set_absolute_http_authority(Authority::new("example.com".to_owned(), port)?)?;
+        req.set_absolute_target(
+            Scheme::HTTP,
+            Authority::new("example.com".to_owned(), port)?,
+        )?;
         assert_eq!(req.uri.to_string(), target);
         assert_eq!(req.headers[http::header::HOST], host);
     }

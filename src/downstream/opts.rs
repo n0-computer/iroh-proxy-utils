@@ -1,7 +1,10 @@
 use std::{net::IpAddr, str::FromStr, sync::Arc};
 
 use dynosaur::dynosaur;
-use http::{HeaderValue, Method, StatusCode, Uri, header, uri::Authority};
+use http::{
+    HeaderValue, Method, StatusCode, Uri, header,
+    uri::{Authority, Scheme},
+};
 use http_body_util::BodyExt;
 use iroh::EndpointId;
 use n0_error::Result;
@@ -258,7 +261,7 @@ impl EndpointResolver for StaticReverseProxy {
         check_local_request(req, &self.allowed_hosts)?;
         req.append_forwarded_for_if_tcp(client_addr)?
             .append_via(VIA_PSEUDONYM)?
-            .set_absolute_http_authority(self.destination.authority.clone())
+            .set_absolute_target(Scheme::HTTP, self.destination.authority.clone())
             .map_err(|err| Deny::new(StatusCode::INTERNAL_SERVER_ERROR, err))?;
         Ok(self.destination.endpoint_id)
     }
