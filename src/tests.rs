@@ -397,7 +397,6 @@ impl OriginResolver for Remap {
     }
 }
 
-/// Origin resolver that forwards every request to its target after a delay.
 struct AcceptLater(Duration);
 
 impl OriginResolver for AcceptLater {
@@ -2387,7 +2386,6 @@ async fn test_dropped_tunnels_reset_and_shut_down_tunnels_finish() -> Result {
     Ok(())
 }
 
-/// An upstream handing each stream it accepts to a channel.
 #[derive(Debug, Clone)]
 struct StreamSink(mpsc::Sender<RecvStream>);
 
@@ -2400,7 +2398,6 @@ impl iroh::protocol::ProtocolHandler for StreamSink {
     }
 }
 
-/// A reader failing on every read.
 struct FailingRead;
 
 impl AsyncRead for FailingRead {
@@ -2415,7 +2412,7 @@ impl AsyncRead for FailingRead {
 
 #[tokio::test]
 #[traced_test]
-async fn test_failed_copies_keep_the_direction_that_finished() -> Result {
+async fn test_copy_errors_never_reset_a_shut_down_direction() -> Result {
     let (streams_tx, mut streams) = mpsc::channel(1);
     let router = Router::builder(bind_endpoint().await?)
         .accept(ALPN, StreamSink(streams_tx))
@@ -2954,7 +2951,6 @@ async fn test_resolver_chains_route_forward_and_reverse_requests() -> Result {
     Ok(())
 }
 
-/// Several HTTP/2 forward-proxy requests share a single connection.
 #[tokio::test]
 #[traced_test]
 async fn h2_multiple_connect_requests_single_connection() -> Result<()> {

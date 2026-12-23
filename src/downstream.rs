@@ -956,8 +956,8 @@ pub enum ClientAddr {
 ///
 /// [`DownstreamProxy::open_tunnel`] opens it. Reads and writes carry the
 /// tunnel's bytes, and a shutdown ends the direction toward the origin.
-/// Dropping the tunnel before a shutdown resets it, so a cut-off upload does
-/// not arrive as complete.
+/// A drop before a shutdown resets the tunnel, so a cut-off upload does not
+/// arrive as complete.
 #[derive(Debug)]
 pub struct Tunnel {
     send: SendGuard,
