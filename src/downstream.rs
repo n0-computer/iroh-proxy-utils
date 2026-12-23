@@ -1,6 +1,6 @@
 use std::{
     convert::Infallible,
-    fmt::{Debug, Display},
+    fmt::{self, Debug, Display},
     io,
     net::SocketAddr,
     num::NonZeroUsize,
@@ -29,7 +29,7 @@ use iroh::{
     endpoint::{ConnectionError, RecvStream, SendStream},
 };
 use iroh_util::connection_pool::{self, ConnectionPool, ConnectionRef, PoolConnectError};
-use n0_error::{AnyError, Result, StdResultExt, anyerr, stack_error};
+use n0_error::{AnyError, ErrorRef, Meta, Result, StackError, StdResultExt, anyerr, stack_error};
 use n0_future::{Stream, TryStreamExt};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
@@ -417,7 +417,7 @@ impl DownstreamProxy {
     /// with the destination's authority. An `https` request URI keeps its
     /// scheme, and any other becomes `http`. The upstream's resolver must
     /// forward an `https` request to an origin with `Origin::with_tls`, or it
-    /// gets 502 Bad Gateway.
+    /// gets 500 Internal Server Error.
     ///
     /// `X-Forwarded-Host` gets the original `Host`, or the URI authority
     /// without its userinfo if there is no `Host`. For HTTP/2 the URI
@@ -1033,11 +1033,52 @@ struct ShortEndpointAuthority<'a> {
 }
 
 /// Error from downstream proxy operations.
-#[stack_error(add_meta, derive)]
-pub struct ProxyError {
-    response_status: Option<StatusCode>,
-    #[error(source)]
-    source: AnyError,
+#[derive(derive_more::Debug, derive_more::Display)]
+#[debug("{_0:?}")]
+#[display("{_0}")]
+pub struct ProxyError(ProxyErrorInner);
+
+impl std::error::Error for ProxyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(&self.0)
+    }
+}
+
+impl StackError for ProxyError {
+    fn as_std(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn into_std(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync> {
+        self
+    }
+
+    fn as_dyn(&self) -> &dyn StackError {
+        self
+    }
+
+    fn meta(&self) -> Option<&Meta> {
+        self.0.meta()
+    }
+
+    fn source(&self) -> Option<ErrorRef<'_>> {
+        StackError::source(&self.0)
+    }
+
+    fn fmt_message(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt_message(f)
+    }
+
+    fn is_transparent(&self) -> bool {
+        self.0.is_transparent()
+    }
+}
+
+impl From<ProxyError> for AnyError {
+    #[track_caller]
+    fn from(value: ProxyError) -> Self {
+        AnyError::from_stack(value)
+    }
 }
 
 impl From<Deny> for ProxyError {
@@ -1058,7 +1099,12 @@ impl From<io::Error> for ProxyError {
 impl ProxyError {
     /// Returns the HTTP status code to surface to the client, if any.
     pub fn response_status(&self) -> Option<StatusCode> {
-        self.response_status
+        self.0.response_status
+    }
+
+    #[track_caller]
+    fn new(response_status: Option<StatusCode>, source: AnyError) -> Self {
+        Self(ProxyErrorInner::new(response_status, source))
     }
 
     /// Creates an error answered with `status`, recording `error_type` for `Proxy-Status`.
@@ -1068,19 +1114,17 @@ impl ProxyError {
         error_type: ProxyErrorType,
         source: impl Into<AnyError>,
     ) -> Self {
-        // The derive makes every field of `ProxyError` an argument of the public
-        // `new`, so the cause sits in the source.
         let cause = ProxyErrorCause::new(error_type, source.into());
         Self::new(Some(status), cause.into())
     }
 
     /// Returns the error type the proxy's `Proxy-Status` names.
     fn proxy_error_type(&self) -> ProxyErrorType {
-        if let Some(cause) = self.source.downcast_ref::<ProxyErrorCause>() {
+        if let Some(cause) = self.0.source.downcast_ref::<ProxyErrorCause>() {
             return cause.error_type;
         }
         // Errors from `new` record no cause, so their status stands in for the cause.
-        match self.response_status {
+        match self.0.response_status {
             Some(status) if status.is_client_error() => ProxyErrorType::from_refusal(status),
             Some(StatusCode::BAD_GATEWAY) | None => ProxyErrorType::ConnectionTerminated,
             Some(_) => ProxyErrorType::ProxyInternalError,
@@ -1108,6 +1152,15 @@ impl ProxyError {
     fn io(source: impl Into<AnyError>) -> Self {
         Self::new(None, source.into())
     }
+}
+
+/// The fields of a [`ProxyError`], private so that only the proxy creates one.
+#[stack_error(add_meta, derive)]
+#[error("ProxyError")]
+struct ProxyErrorInner {
+    response_status: Option<StatusCode>,
+    #[error(source)]
+    source: AnyError,
 }
 
 /// The cause of a [`ProxyError`] the proxy creates itself.
