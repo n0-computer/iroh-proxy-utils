@@ -1,4 +1,5 @@
 use std::{
+    io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     str::FromStr,
 };
@@ -9,13 +10,12 @@ use http::{
     uri::{Scheme, Uri},
 };
 use n0_error::{Result, StackResultExt, StdResultExt, anyerr, ensure_any};
-use tokio::io;
-#[cfg(any(feature = "downstream", feature = "upstream"))]
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+#[cfg(test)]
+use tokio::io::AsyncRead;
 
 #[cfg(feature = "downstream")]
 use crate::downstream::SrcAddr;
-#[cfg(any(feature = "downstream", feature = "upstream"))]
+#[cfg(test)]
 use crate::util::Prebuffered;
 
 pub(crate) const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
@@ -25,7 +25,7 @@ pub(crate) const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwa
 const MAX_HEADERS: usize = 100;
 
 /// The upgrade protocols both proxies forward.
-#[cfg(any(feature = "downstream", feature = "upstream"))]
+#[cfg(feature = "downstream")]
 const SUPPORTED_UPGRADE_PROTOCOLS: [&str; 1] = ["websocket"];
 
 /// Hop-by-hop headers that MUST NOT be forwarded by proxies per RFC 9110 Section 7.6.1.
@@ -40,6 +40,16 @@ const HOP_BY_HOP_HEADERS: [HeaderName; 9] = [
     header::PROXY_AUTHORIZATION,
     header::TE,
     header::TRAILER,
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+];
+
+/// The connection-specific fields HTTP/3 forbids, besides a `TE` other than `trailers`.
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+const CONNECTION_SPECIFIC_HEADERS: [HeaderName; 5] = [
+    header::CONNECTION,
+    HeaderName::from_static("keep-alive"),
+    HeaderName::from_static("proxy-connection"),
     header::TRANSFER_ENCODING,
     header::UPGRADE,
 ];
@@ -175,11 +185,6 @@ impl Authority {
             false => self.to_string(),
         }
     }
-
-    #[cfg(feature = "downstream")]
-    pub(crate) fn to_connect_request(&self) -> String {
-        format!("CONNECT {self} HTTP/1.1\r\nHost: {self}\r\n\r\n")
-    }
 }
 
 /// Parsed HTTP request with method, URI, headers, and version.
@@ -241,23 +246,6 @@ impl HttpRequest {
             uri,
             method,
         })
-    }
-
-    /// Reads and parses the request line and header section.
-    ///
-    /// Does not remove the header section from `reader`.
-    /// Returns the length of the header section and the request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
-    /// or holds more than 100 headers.
-    #[cfg(feature = "upstream")]
-    pub(crate) async fn peek(
-        reader: &mut Prebuffered<impl AsyncRead + Unpin>,
-    ) -> Result<(usize, Self)> {
-        let limit = "buffer size limit reached before end of request header section";
-        peek_head(reader, Self::parse_with_len, limit).await
     }
 
     /// Parses a request from a buffer, returning `None` if incomplete.
@@ -455,35 +443,6 @@ impl HttpRequest {
         self.set_target(uri).anyerr()?;
         Ok(self)
     }
-
-    #[cfg(feature = "downstream")]
-    pub(crate) async fn write(
-        &self,
-        writer: &mut (impl AsyncWrite + Send + Unpin),
-    ) -> io::Result<()> {
-        let Self {
-            method,
-            uri,
-            headers,
-            ..
-        } = self;
-        writer.write_all(method.as_str().as_bytes()).await?;
-        writer.write_all(b" ").await?;
-        if let Some(s) = uri.scheme() {
-            writer.write_all(s.as_str().as_bytes()).await?;
-            writer.write_all(b"://").await?;
-        }
-        if let Some(s) = uri.authority() {
-            writer.write_all(s.as_str().as_bytes()).await?;
-        }
-        writer.write_all(uri.path().as_bytes()).await?;
-        if let Some(s) = uri.query() {
-            writer.write_all(b"?").await?;
-            writer.write_all(s.as_bytes()).await?;
-        }
-        writer.write_all(b" HTTP/1.1\r\n").await?;
-        write_header_section(writer, headers).await
-    }
 }
 
 /// Classification of HTTP request target forms (RFC 9112 Section 3.2).
@@ -593,39 +552,6 @@ pub struct HttpResponse {
     pub headers: HeaderMap<http::HeaderValue>,
 }
 
-#[cfg(feature = "upstream")]
-impl HttpResponse {
-    pub(crate) fn new(status: StatusCode) -> Self {
-        Self {
-            status,
-            reason: None,
-            headers: HeaderMap::new(),
-        }
-    }
-
-    pub(crate) fn with_reason(status: StatusCode, reason: impl ToString) -> Self {
-        Self {
-            status,
-            reason: Some(reason.to_string()),
-            headers: HeaderMap::new(),
-        }
-    }
-
-    pub(crate) fn no_body(mut self) -> Self {
-        self.headers
-            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
-        self
-    }
-
-    pub(crate) async fn write(
-        &self,
-        writer: &mut (impl AsyncWrite + Send + Unpin),
-    ) -> io::Result<()> {
-        writer.write_all(self.status_line().as_bytes()).await?;
-        write_header_section(writer, &self.headers).await
-    }
-}
-
 impl HttpResponse {
     /// Returns the reason phrase, falling back to the canonical phrase for the status code.
     pub fn reason(&self) -> &str {
@@ -678,7 +604,7 @@ impl HttpResponse {
     ///
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
     /// or holds more than 100 headers.
-    #[cfg(feature = "downstream")]
+    #[cfg(test)]
     pub(crate) async fn peek(
         reader: &mut Prebuffered<impl AsyncRead + Unpin>,
     ) -> Result<(usize, Self)> {
@@ -694,7 +620,7 @@ impl HttpResponse {
     ///
     /// Returns [`io::ErrorKind::OutOfMemory`] if the header section exceeds the buffer limit
     /// or holds more than 100 headers.
-    #[cfg(feature = "downstream")]
+    #[cfg(test)]
     pub(crate) async fn read(reader: &mut Prebuffered<impl AsyncRead + Unpin>) -> Result<Self> {
         let (len, response) = Self::peek(reader).await?;
         reader.discard(len);
@@ -755,21 +681,6 @@ fn to_header_map(headers: &[httparse::Header]) -> HeaderMap {
     }))
 }
 
-/// Writes `headers` and the empty line ending a header section.
-#[cfg(any(feature = "downstream", feature = "upstream"))]
-async fn write_header_section(
-    writer: &mut (impl AsyncWrite + Send + Unpin),
-    headers: &HeaderMap,
-) -> io::Result<()> {
-    for (name, value) in headers {
-        writer.write_all(name.as_str().as_bytes()).await?;
-        writer.write_all(b": ").await?;
-        writer.write_all(value.as_bytes()).await?;
-        writer.write_all(b"\r\n").await?;
-    }
-    writer.write_all(b"\r\n").await
-}
-
 /// Returns the items of the comma-separated lists in the `name` fields of `headers`.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn list_items(headers: &HeaderMap, name: HeaderName) -> impl Iterator<Item = &str> {
@@ -783,7 +694,7 @@ pub(crate) fn list_items(headers: &HeaderMap, name: HeaderName) -> impl Iterator
 }
 
 /// Returns whether both proxies forward upgrades to `protocol`.
-#[cfg(any(feature = "downstream", feature = "upstream"))]
+#[cfg(feature = "downstream")]
 pub(crate) fn is_supported_upgrade(protocol: &str) -> bool {
     SUPPORTED_UPGRADE_PROTOCOLS
         .iter()
@@ -794,7 +705,7 @@ pub(crate) fn is_supported_upgrade(protocol: &str) -> bool {
 ///
 /// That takes `Connection: upgrade`, a single supported `Upgrade` and no body.
 /// Any other upgrade is an ordinary request.
-#[cfg(any(feature = "downstream", feature = "upstream"))]
+#[cfg(feature = "downstream")]
 pub(crate) fn upgrade_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
     let lists_upgrade = list_items(headers, header::CONNECTION)
         .any(|option| option.eq_ignore_ascii_case("upgrade"));
@@ -870,13 +781,10 @@ pub(crate) fn filter_hop_by_hop_headers(headers: &mut HeaderMap<HeaderValue>) {
 /// Removes the hop-by-hop headers except `Proxy-Authorization`, and `Upgrade` unless `is_upgrade`.
 ///
 /// A proxy calls this on a request it receives, before it sets its own headers.
-/// A chunked body keeps a single `chunked`, since between the proxies it marks
-/// a body ending at FIN.
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub(crate) fn filter_hop_by_hop_request_headers(headers: &mut HeaderMap, is_upgrade: bool) {
-    // Transfer-Encoding overrides Content-Length, and the body ends at FIN upstream.
-    let is_chunked = headers.contains_key(header::TRANSFER_ENCODING);
-    if is_chunked {
+    // Transfer-Encoding overrides Content-Length (RFC 9112 Section 6.3).
+    if headers.contains_key(header::TRANSFER_ENCODING) {
         headers.remove(header::CONTENT_LENGTH);
     }
     let protocol = headers.get(header::UPGRADE).cloned().filter(|_| is_upgrade);
@@ -885,20 +793,50 @@ pub(crate) fn filter_hop_by_hop_request_headers(headers: &mut HeaderMap, is_upgr
     if let Some(proxy_authorization) = proxy_authorization {
         headers.insert(header::PROXY_AUTHORIZATION, proxy_authorization);
     }
-    // hyper drops the body of a GET without a framing header.
-    if is_chunked {
-        headers.insert(
-            header::TRANSFER_ENCODING,
-            HeaderValue::from_static("chunked"),
-        );
-    }
     if let Some(protocol) = protocol {
         set_upgrade(headers, protocol);
     }
 }
 
+/// Removes the connection-specific fields HTTP/3 forbids, per RFC 9114 Section 4.2.
+#[cfg(feature = "downstream")]
+pub(crate) fn remove_connection_specific_fields(headers: &mut HeaderMap) {
+    for name in CONNECTION_SPECIFIC_HEADERS.iter().chain([&header::TE]) {
+        headers.remove(name);
+    }
+}
+
+/// Returns whether `headers` hold a connection-specific field, as an HTTP/3 message must not.
+#[cfg(feature = "upstream")]
+pub(crate) fn has_connection_specific_fields(headers: &HeaderMap) -> bool {
+    let has_te = headers
+        .get_all(header::TE)
+        .iter()
+        .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"trailers"));
+    has_te
+        || CONNECTION_SPECIFIC_HEADERS
+            .iter()
+            .any(|name| headers.contains_key(name))
+}
+
+/// Joins the `cookie` fields of an HTTP/3 request for HTTP/1.1, per RFC 9114 Section 4.2.1.
+#[cfg(feature = "upstream")]
+pub(crate) fn join_cookies(headers: &mut HeaderMap) {
+    let cookies: Vec<&[u8]> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    if cookies.len() < 2 {
+        return;
+    }
+    if let Ok(joined) = HeaderValue::from_bytes(&cookies.join(&b"; "[..])) {
+        headers.insert(header::COOKIE, joined);
+    }
+}
+
 /// Buffers `reader` until `parse` returns a head, and returns the head with its length.
-#[cfg(any(feature = "downstream", feature = "upstream"))]
+#[cfg(test)]
 async fn peek_head<T>(
     reader: &mut Prebuffered<impl AsyncRead + Unpin>,
     parse: impl Fn(&[u8]) -> Result<Option<(usize, T)>>,

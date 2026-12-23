@@ -76,12 +76,6 @@ impl<R: AsyncRead + Unpin> Prebuffered<R> {
     pub(crate) fn len(&self) -> usize {
         self.buf.len()
     }
-
-    /// Returns the buffer and the inner reader.
-    #[cfg(feature = "upstream")]
-    pub(crate) fn into_parts(self) -> (bytes::Bytes, R) {
-        (self.buf.freeze(), self.inner)
-    }
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for Prebuffered<R> {

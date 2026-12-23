@@ -15,11 +15,12 @@
 //!
 //! # Protocol
 //!
-//! Communication between downstream and upstream uses HTTP/1.1 over QUIC bidirectional
-//! streams. The protocol supports:
+//! Communication between downstream and upstream uses HTTP/3 (RFC 9114) on the
+//! iroh connection. The protocol supports:
 //!
-//! - **CONNECT tunneling** (RFC 9110 Section 9.3.6): For opaque TCP tunnels
-//! - **Absolute-form requests** (RFC 9112 Section 3.2.2): For HTTP forward proxying
+//! - **CONNECT tunneling** (RFC 9114 Section 4.4): For opaque TCP tunnels
+//! - **Requests with a scheme and authority**: For HTTP forward and reverse proxying
+//! - **Extended CONNECT** (RFC 9220): For WebSocket
 //!
 //! # Example
 //!
@@ -50,6 +51,8 @@
 pub mod downstream;
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 mod error;
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+mod http3;
 mod parse;
 mod proxy_status;
 /// Upstream proxying from iroh streams to TCP origins.
@@ -57,6 +60,8 @@ mod proxy_status;
 pub mod upstream;
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 mod util;
+#[cfg(any(feature = "downstream", feature = "upstream"))]
+mod websocket;
 
 #[cfg(any(feature = "downstream", feature = "upstream"))]
 pub use error::Deny;
@@ -75,7 +80,7 @@ pub const IROH_DESTINATION_HEADER: &str = "Iroh-Destination";
 ///
 /// Both downstream and upstream proxies must use this ALPN to establish
 /// compatible QUIC connections.
-pub const ALPN: &[u8] = b"iroh-http-proxy/1";
+pub const ALPN: &[u8] = b"iroh-http-proxy-h3/1";
 
 #[cfg(all(test, feature = "downstream", feature = "upstream"))]
 mod tests;

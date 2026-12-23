@@ -12,12 +12,14 @@ use std::{
 };
 
 use bytes::Bytes;
+use h3::{
+    error::ConnectionError as H3ConnectionError, ext::Protocol, quic::ConnectionErrorIncoming,
+};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header, uri::Scheme};
 use http_body_util::{BodyExt, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
     Request, Response,
     body::{Frame, Incoming},
-    ext::ReasonPhrase,
 };
 use hyper_util::{
     client::legacy::{
@@ -28,10 +30,10 @@ use hyper_util::{
 };
 use iroh::{
     EndpointId,
-    endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt},
+    endpoint::{Connection, VarInt},
     protocol::{AcceptError, ProtocolHandler},
 };
-use n0_error::{Result, StackResultExt, StdResultExt, anyerr, bail_any, ensure_any};
+use n0_error::{AnyError, Result, StdResultExt, anyerr, bail_any, ensure_any};
 use n0_future::{
     Stream,
     stream::{self, StreamExt},
@@ -46,17 +48,16 @@ use tower_service::Service;
 use tracing::{Instrument, debug, error_span, instrument, warn};
 
 use crate::{
-    Authority, HttpResponse,
+    Authority,
+    http3::{self, ContentReader, ContentWriter, RecvHalf, StopSignal, StopSignals},
     parse::{
         HttpProxyRequestKind, HttpRequest, filter_hop_by_hop_headers,
-        filter_hop_by_hop_request_headers, is_chunked, list_items, response_has_content,
-        set_upgrade, strip_userinfo, upgrade_protocol,
+        filter_hop_by_hop_request_headers, has_connection_specific_fields, is_chunked,
+        join_cookies, list_items, response_has_content, set_upgrade, strip_userinfo,
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType, UPSTREAM_PROXY_NAME},
-    util::{
-        HEADER_SECTION_MAX_LENGTH, Prebuffered, StoppableRead, TrackedIo, finish_or_reset,
-        forward_bidi,
-    },
+    util::{HEADER_SECTION_MAX_LENGTH, StoppableRead, TrackedIo, forward_bidi},
+    websocket,
 };
 
 mod forwarded;
@@ -89,6 +90,11 @@ const RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Body of the requests sent to origins.
 type RequestBody = UnsyncBoxBody<Bytes, io::Error>;
+
+/// The request stream halves on a connection from a downstream proxy.
+type ServerSend = h3::server::RequestStream<http3::SendStream, Bytes>;
+type ServerRecv = h3::server::RequestStream<http3::RecvStream, Bytes>;
+type RequestResolver = h3::server::RequestResolver<http3::Connection, Bytes>;
 
 // Each stream can hold an origin socket, so this stays well below the common
 // soft limit of 1024 file descriptors.
@@ -319,22 +325,48 @@ impl UpstreamProxy {
             let count = usize::try_from(count).unwrap_or(Semaphore::MAX_PERMITS);
             Arc::new(Semaphore::new(count.min(Semaphore::MAX_PERMITS)))
         });
+        let signals = StopSignals::default();
+        let quic = http3::Connection::new(connection, signals.clone());
+        let mut h3 = h3::server::builder()
+            .enable_extended_connect(true)
+            .send_grease(false)
+            .max_field_section_size(HEADER_SECTION_MAX_LENGTH)
+            .build(quic)
+            .await
+            .std_context("failed to open an HTTP/3 session")?;
         let mut stream_id = 0;
+        let mut is_closing = false;
         loop {
-            let (mut send, recv) = match connection
-                .accept_bi()
-                .with_cancellation_token(&self.shutdown)
-                .await
-            {
-                None => return Ok(()),
-                Some(Ok(streams)) => streams,
-                Some(Err(ConnectionError::ApplicationClosed(_))) => {
+            // h3 closes the connection with the session, so the session outlives its requests.
+            let token = match is_closing {
+                false => &self.shutdown,
+                true => &self.abort,
+            };
+            let resolver = match h3.accept().with_cancellation_token(token).await {
+                None if is_closing => return Ok(()),
+                None => {
+                    // A GOAWAY lets the downstream finish its requests and send no more.
+                    h3.shutdown(0).await.ok();
+                    is_closing = true;
+                    continue;
+                }
+                Some(Ok(Some(resolver))) => resolver,
+                Some(Ok(None)) => return Ok(()),
+                Some(Err(H3ConnectionError::Remote {
+                    0: ConnectionErrorIncoming::ApplicationClose { .. },
+                    ..
+                })) => {
                     debug!("connection closed by downstream remote");
                     return Ok(());
                 }
                 Some(Err(err)) => {
-                    return Err(err).std_context("failed to accept streams");
+                    return Err(err).std_context("failed to accept requests");
                 }
+            };
+            let incoming = IncomingRequest {
+                resolver,
+                signals: signals.clone(),
+                is_proxy_status_enabled: self.is_proxy_status_enabled,
             };
             // A stream is open for the downstream before it is accepted, so waiting
             // for a permit would leave its request hanging.
@@ -344,12 +376,12 @@ impl UpstreamProxy {
                 .transpose();
             let Ok(connection_permit) = connection_permit else {
                 debug!("connection stream limit reached, answering 503");
-                self.refuse_stream(&mut send).await;
+                self.spawn_refusal(incoming);
                 continue;
             };
             let Ok(permit) = self.streams.clone().try_acquire_owned() else {
                 debug!("stream cap reached, answering 503");
-                self.refuse_stream(&mut send).await;
+                self.spawn_refusal(incoming);
                 continue;
             };
             let auth = self.auth.clone();
@@ -357,27 +389,21 @@ impl UpstreamProxy {
             let http_client = self.http_client.clone();
             let metrics = self.metrics.clone();
             let forwarded_headers = self.forwarded_headers.clone();
-            let is_proxy_status_enabled = self.is_proxy_status_enabled;
             // Shutdown ends a task still running after the grace period.
             let abort = self.abort.clone();
             self.tasks.spawn(
                 async move {
                     let _permits = (permit, connection_permit);
-                    let downstream = DownstreamSend {
-                        send: &mut send,
-                        is_proxy_status_enabled,
-                    };
-                    let handled = Self::handle_remote_streams(
+                    let handled = Self::handle_request(
                         auth,
                         remote_id,
-                        (downstream, recv),
+                        incoming,
                         http_client,
                         metrics,
                         &forwarded_headers,
                     );
-                    // The stream finishes when dropped, so a cut-off response resets it.
+                    // An aborted task drops its streams, and the glue resets them.
                     let Some(result) = abort.run_until_cancelled(handled).await else {
-                        send.reset(VarInt::from_u32(0)).ok();
                         debug!("aborted at shutdown");
                         return;
                     };
@@ -395,54 +421,62 @@ impl UpstreamProxy {
         }
     }
 
-    /// Answers a stream over a stream limit with `503 Service Unavailable`.
-    async fn refuse_stream(&self, send: &mut SendStream) {
-        let mut response = HttpResponse::new(StatusCode::SERVICE_UNAVAILABLE);
-        response
-            .headers
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-        let error = ProxyErrorType::ConnectionLimitReached;
-        let downstream = DownstreamSend {
-            send,
-            is_proxy_status_enabled: self.is_proxy_status_enabled,
-        };
-        if let Err(err) = downstream.respond_and_finish(response, error).await {
-            debug!("failed to refuse a stream: {err:#}");
-        }
+    /// Answers a request over a stream limit with `503 Service Unavailable`.
+    fn spawn_refusal(&self, incoming: IncomingRequest) {
+        let abort = self.abort.clone();
+        self.tasks.spawn(async move {
+            let refused = async {
+                let (_request, mut downstream, _recv, _stopped) = incoming.resolve().await?;
+                let mut response = Response::new(());
+                *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                response
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                let error = ProxyErrorType::ConnectionLimitReached;
+                downstream.respond_and_finish(response, error).await
+            };
+            if let Some(Err(err)) = abort.run_until_cancelled(refused).await {
+                debug!("failed to refuse a stream: {err:#}");
+            }
+        });
     }
 
-    async fn handle_remote_streams(
+    async fn handle_request(
         auth: Arc<DynOriginResolver<'static>>,
         remote_id: EndpointId,
-        (downstream, downstream_recv): (DownstreamSend<'_>, RecvStream),
+        incoming: IncomingRequest,
         http_client: OriginClient,
         metrics: Arc<UpstreamMetrics>,
         forwarded_headers: &ForwardedHeaders,
     ) -> Result<()> {
-        let mut downstream_recv = Prebuffered::new(downstream_recv, HEADER_SECTION_MAX_LENGTH);
-        let peeked = HttpRequest::peek(&mut downstream_recv)
-            .timeout(REQUEST_HEAD_TIMEOUT)
-            .await
-            .std_context("timed out reading the request head")?;
-        let (request_len, req) = match peeked {
-            Ok(request) => request,
-            Err(err) => {
-                let is_too_large = err
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|err| err.kind() == io::ErrorKind::OutOfMemory);
-                if is_too_large {
-                    let status = StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE;
-                    let error = ProxyErrorType::HttpRequestError;
-                    downstream.refuse(status, error).await?;
-                }
-                return Err(err);
-            }
-        };
-        downstream_recv.discard(request_len);
+        let (request, mut downstream, downstream_recv, mut stopped) = incoming.resolve().await?;
+        let (parts, ()) = request.into_parts();
+        let protocol = parts.extensions.get::<Protocol>().copied();
+        let mut req = HttpRequest::from_parts(parts);
 
         // The headers, userinfo and path may hold credentials, so logs leave them out.
         let authority = req.uri.authority().map(strip_userinfo);
-        debug!(method = %req.method, ?authority, "handle request");
+        debug!(method = %req.method, ?authority, ?protocol, "handle request");
+        // These make an HTTP/3 request malformed (RFC 9114 Section 4.2).
+        if has_connection_specific_fields(&req.headers) {
+            debug!("request with connection-specific fields");
+            let error = ProxyErrorType::HttpRequestError;
+            return downstream.refuse(StatusCode::BAD_REQUEST, error).await;
+        }
+        // A WebSocket's extended CONNECT is an HTTP/1.1 upgrade toward the origin (RFC 9220).
+        let accept = match protocol {
+            None => None,
+            Some(protocol) if protocol == Protocol::WEBSOCKET => {
+                req.method = Method::GET;
+                set_upgrade(&mut req.headers, HeaderValue::from_static("websocket"));
+                Some(websocket::set_key(&mut req.headers)?)
+            }
+            Some(protocol) => {
+                debug!(?protocol, "unsupported extended CONNECT");
+                let error = ProxyErrorType::HttpRequestError;
+                return downstream.refuse(StatusCode::NOT_IMPLEMENTED, error).await;
+            }
+        };
         let target = req.try_into_proxy_request().and_then(|req| {
             let requested = req.kind.authority()?;
             Ok((req, requested))
@@ -455,20 +489,13 @@ impl UpstreamProxy {
                 return downstream.refuse(StatusCode::BAD_REQUEST, error).await;
             }
         };
-        let framing = match normalize_content_length(&mut req.headers) {
-            Ok(()) => is_chunked(&req.headers).map(|_| ()),
-            Err(err) => {
-                debug!("bad request framing: {err:#}");
-                Err(StatusCode::BAD_REQUEST)
-            }
-        };
-        if let Err(status) = framing {
-            debug!(%status, "refused request framing");
+        if let Err(err) = normalize_content_length(&mut req.headers) {
+            debug!("bad request framing: {err:#}");
             let error = ProxyErrorType::HttpRequestError;
-            return downstream.refuse(status, error).await;
+            return downstream.refuse(StatusCode::BAD_REQUEST, error).await;
         }
-        let protocol = upgrade_protocol(&req.headers);
-        filter_hop_by_hop_request_headers(&mut req.headers, protocol.is_some());
+        filter_hop_by_hop_request_headers(&mut req.headers, accept.is_some());
+        join_cookies(&mut req.headers);
 
         let scheme = req.kind.scheme().cloned().unwrap_or(Scheme::HTTP);
         if scheme != Scheme::HTTP && scheme != Scheme::HTTPS {
@@ -506,15 +533,16 @@ impl UpstreamProxy {
                 };
                 let status = response.status();
                 // No protocol switch or tunnel follows a direct response.
-                if status.is_informational() || (method == Method::CONNECT && status.is_success()) {
+                let is_handoff = status.is_informational()
+                    || ((method == Method::CONNECT || accept.is_some()) && status.is_success());
+                if is_handoff {
                     let error = ProxyErrorType::ProxyConfigurationError;
                     downstream
                         .refuse(StatusCode::INTERNAL_SERVER_ERROR, error)
                         .await?;
                     bail_any!("resolver answered {method} with {status} without a handoff");
                 }
-                write_bytes_response(&method, response, downstream.send).await?;
-                downstream.send.finish().anyerr()?;
+                send_bytes_response(&method, response, &mut downstream.send).await?;
                 outcome.complete();
                 return Ok(());
             }
@@ -531,7 +559,6 @@ impl UpstreamProxy {
         // A pass-through resolver such as `AcceptAll` lets remotes fill the
         // per-origin metrics to their limit.
         let req_metrics = outcome.set_origin(origin.authority().clone());
-        req_metrics.bytes_to_origin.inc_by(request_len as u64);
 
         match req.kind {
             HttpProxyRequestKind::Tunnel { target: authority } => {
@@ -544,19 +571,19 @@ impl UpstreamProxy {
                     }
                     Ok(tcp_stream) => {
                         debug!(%authority, "connected to origin");
-                        HttpResponse::with_reason(StatusCode::OK, "Connection Established")
-                            .write(downstream.send)
+                        let mut send = downstream.send;
+                        send.send_response(Response::new(()))
                             .await
-                            .context("failed to write CONNECT response to downstream")?;
+                            .std_context("failed to send the CONNECT response")?;
                         let (origin_recv, mut origin_send) = tcp_stream.into_split();
                         // A quiet origin would hold the tunnel after the downstream stops reading.
-                        let mut origin_recv =
-                            StoppableRead::new(origin_recv, downstream.send.stopped());
+                        let mut origin_recv = StoppableRead::new(origin_recv, stopped);
 
-                        let mut downstream_recv = TrackedIo::new(&mut downstream_recv, |d| {
-                            req_metrics.bytes_to_origin.inc_by(d);
-                        });
-                        let mut downstream_send = TrackedIo::new(downstream.send, |d| {
+                        let mut downstream_recv =
+                            TrackedIo::new(ContentReader::new(downstream_recv), |d| {
+                                req_metrics.bytes_to_origin.inc_by(d);
+                            });
+                        let mut downstream_send = TrackedIo::new(ContentWriter::new(send), |d| {
                             req_metrics.bytes_from_origin.inc_by(d);
                         });
 
@@ -591,27 +618,53 @@ impl UpstreamProxy {
                     ));
                 }
                 let authority = target.authority().map(strip_userinfo);
+                let is_websocket = accept.is_some();
                 debug!(
                     ?authority,
-                    ?protocol,
-                    "origin request: connecting to origin"
+                    is_websocket, "origin request: connecting to origin"
                 );
-                let headers = req.headers;
+                let mut headers = req.headers;
                 // The origin's response is due once hyper drops the request body.
                 let (body_dropped_tx, body_dropped) = oneshot::channel::<()>();
                 let is_stalled = Arc::new(AtomicBool::new(false));
-                // An upgrade keeps the downstream stream for after the 101, so
+                let stall_timeout = http_client.request_body_timeout;
+                // A WebSocket keeps the downstream stream for after the handshake, so
                 // its request has no body.
-                let (body, upgrade) = match protocol {
-                    Some(protocol) => {
+                let (body, upgrade) = match accept {
+                    Some(accept) => {
                         drop(body_dropped_tx);
-                        (RequestBody::default(), Some((protocol, downstream_recv)))
+                        let upgrade = (accept, headers.clone(), downstream_recv);
+                        (RequestBody::default(), Some(upgrade))
                     }
                     None => {
+                        let mut recv = downstream_recv;
+                        // hyper drops an unframed GET or HEAD body unless it is marked chunked.
+                        let is_unmarked = matches!(method, Method::GET | Method::HEAD)
+                            && !headers.contains_key(header::CONTENT_LENGTH);
+                        let first = match is_unmarked {
+                            true => recv_chunk(&mut recv, stall_timeout).await,
+                            false => Ok(None),
+                        };
+                        let first = match first {
+                            Ok(first) => first,
+                            Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                                let error = ProxyErrorType::HttpRequestError;
+                                downstream
+                                    .refuse(StatusCode::REQUEST_TIMEOUT, error)
+                                    .await?;
+                                return Err(err).std_context("request body stalled");
+                            }
+                            Err(err) => {
+                                return Err(err).std_context("failed to receive the request body");
+                            }
+                        };
+                        if first.is_some() {
+                            let chunked = HeaderValue::from_static("chunked");
+                            headers.insert(header::TRANSFER_ENCODING, chunked);
+                        }
                         let req_metrics = req_metrics.clone();
                         let is_stalled = is_stalled.clone();
-                        let timeout = http_client.request_body_timeout;
-                        let body = recv_to_stream(downstream_recv, timeout).map(move |res| {
+                        let body = recv_to_stream(recv, first, stall_timeout).map(move |res| {
                             let _body_dropped_tx = &body_dropped_tx;
                             let bytes = res.inspect_err(|err| {
                                 if err.kind() == io::ErrorKind::TimedOut {
@@ -637,10 +690,9 @@ impl UpstreamProxy {
                     }
                 };
                 // A quiet origin would hold the request after the downstream stops reading.
-                let stopped = downstream.send.stopped();
                 let response = tokio::select! {
                     response = http_client.request(request) => response,
-                    _ = stopped => bail_any!("downstream stopped reading before the response head"),
+                    () = &mut stopped => bail_any!("downstream stopped before the response head"),
                     () = silence => {
                         let error = ProxyErrorType::HttpResponseTimeout;
                         downstream.refuse(StatusCode::GATEWAY_TIMEOUT, error).await?;
@@ -667,6 +719,7 @@ impl UpstreamProxy {
                     response,
                     upgrade,
                     downstream,
+                    stopped,
                     http_client.response_body_timeout,
                     http_client.tunnel_idle_timeout,
                     &req_metrics,
@@ -678,6 +731,35 @@ impl UpstreamProxy {
                 res
             }
         }
+    }
+}
+
+/// A request from a downstream proxy, before its head arrives.
+struct IncomingRequest {
+    resolver: RequestResolver,
+    signals: StopSignals,
+    is_proxy_status_enabled: bool,
+}
+
+impl IncomingRequest {
+    /// Receives the request head within [`REQUEST_HEAD_TIMEOUT`], and splits the stream.
+    ///
+    /// h3 answers a head over the size limit with 431 itself.
+    async fn resolve(self) -> Result<(Request<()>, Responder, ServerRecv, StopSignal)> {
+        let resolved = self
+            .resolver
+            .resolve_request()
+            .timeout(REQUEST_HEAD_TIMEOUT)
+            .await
+            .std_context("timed out reading the request head")?;
+        let (request, stream) = resolved.std_context("failed to read the request head")?;
+        let stopped = self.signals.take(stream.id());
+        let (send, recv) = stream.split();
+        let responder = Responder {
+            send,
+            is_proxy_status_enabled: self.is_proxy_status_enabled,
+        };
+        Ok((request, responder, recv, stopped))
     }
 }
 
@@ -815,58 +897,58 @@ async fn connect_origin(authority: &Authority) -> io::Result<TcpStream> {
         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
 }
 
-/// Writes an in-memory HTTP response to `method` to the downstream stream.
+/// Sends an in-memory HTTP response to `method` downstream, then finishes the stream.
 ///
 /// Removes hop-by-hop headers and frames the response by its body.
-async fn write_bytes_response(
+async fn send_bytes_response(
     method: &Method,
     response: Response<Bytes>,
-    send: &mut SendStream,
+    send: &mut ServerSend,
 ) -> Result<()> {
     let (parts, body) = response.into_parts();
-    let mut head = HttpResponse::new(parts.status);
-    head.headers = parts.headers;
-    filter_hop_by_hop_headers(&mut head.headers);
+    let mut head = Response::new(());
+    *head.status_mut() = parts.status;
+    *head.headers_mut() = parts.headers;
+    let headers = head.headers_mut();
+    filter_hop_by_hop_headers(headers);
     let has_content = response_has_content(method, parts.status);
     match has_content {
-        true => head
-            .headers
-            .insert(header::CONTENT_LENGTH, HeaderValue::from(body.len())),
-        false => head.headers.remove(header::CONTENT_LENGTH),
+        true => headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len())),
+        false => headers.remove(header::CONTENT_LENGTH),
     };
-    head.write(send).await.anyerr()?;
-    if has_content {
-        send.write_all(&body).await.anyerr()?;
+    send.send_response(head)
+        .await
+        .std_context("failed to send the response head")?;
+    if has_content && !body.is_empty() {
+        send.send_data(body)
+            .await
+            .std_context("failed to send the response body")?;
     }
+    send.finish()
+        .await
+        .std_context("failed to finish the response")?;
     Ok(())
 }
 
-/// Writes the origin's `response` downstream, and forwards `upgrade` over the connection on a 101.
+/// Sends the origin's `response` downstream, and forwards a WebSocket `upgrade` on a 101.
 ///
 /// Otherwise finishes the stream after the body, or resets it if the body fails.
 async fn forward_response(
     mut response: Response<Incoming>,
-    upgrade: Option<(HeaderValue, Prebuffered<RecvStream>)>,
-    downstream: DownstreamSend<'_>,
+    upgrade: Option<(HeaderValue, HeaderMap, ServerRecv)>,
+    mut downstream: Responder,
+    mut stopped: StopSignal,
     body_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
     req_metrics: &OriginMetrics,
 ) -> Result<()> {
     let on_upgrade = hyper::upgrade::on(&mut response);
     let (parts, mut body) = response.into_parts();
-    let reason = parts
-        .extensions
-        .get::<ReasonPhrase>()
-        .map(|reason| String::from_utf8_lossy(reason.as_bytes()).into_owned());
-    let mut head = HttpResponse {
-        status: parts.status,
-        reason,
-        headers: parts.headers,
-    };
+    let (status, mut headers) = (parts.status, parts.headers);
     // hyper decodes only `chunked`, and frames by it over `Content-Length` (RFC 9112 Section 6.3).
-    match is_chunked(&head.headers) {
+    match is_chunked(&headers) {
         Ok(true) => {
-            head.headers.remove(header::CONTENT_LENGTH);
+            headers.remove(header::CONTENT_LENGTH);
         }
         Ok(false) => {}
         Err(_) => {
@@ -875,43 +957,57 @@ async fn forward_response(
             return Err(anyerr!("origin sent a transfer coding other than chunked"));
         }
     }
-    let upgrade = upgrade.filter(|_| head.status == StatusCode::SWITCHING_PROTOCOLS);
-    // The origin's 101 must name the requested protocol (RFC 9110 Section 7.8).
-    if let Some((protocol, _)) = &upgrade {
-        let mut switched = list_items(&head.headers, header::UPGRADE);
-        let is_requested = switched.next().is_some_and(|switched| {
-            switched
-                .as_bytes()
-                .eq_ignore_ascii_case(protocol.as_bytes())
-        }) && switched.next().is_none();
-        if !is_requested {
-            let error = ProxyErrorType::HttpProtocolError;
-            downstream.refuse(StatusCode::BAD_GATEWAY, error).await?;
-            return Err(anyerr!(
-                "origin switched to another protocol than requested"
-            ));
+    let is_switch = status == StatusCode::SWITCHING_PROTOCOLS;
+    let handshake = match &upgrade {
+        // The origin's 101 must name the requested protocol (RFC 9110 Section 7.8).
+        Some((accept, request_headers, _)) if is_switch => {
+            let mut switched = list_items(&headers, header::UPGRADE);
+            let is_websocket = switched
+                .next()
+                .is_some_and(|protocol| protocol.eq_ignore_ascii_case("websocket"))
+                && switched.next().is_none();
+            match is_websocket {
+                true => websocket::check_handshake(request_headers, &headers, accept),
+                false => Err(anyerr!(
+                    "origin switched to another protocol than requested"
+                )),
+            }
         }
+        // Over HTTP/3, a 2xx would open the WebSocket without the origin's handshake.
+        Some(_) if status.is_success() => Err(anyerr!("origin answered a WebSocket with {status}")),
+        // HTTP/3 has no protocol switch (RFC 9114 Section 4.5).
+        None if status.is_informational() => Err(anyerr!("origin answered with {status}")),
+        _ => Ok(()),
+    };
+    if let Err(err) = handshake {
+        let error = ProxyErrorType::HttpProtocolError;
+        downstream.refuse(StatusCode::BAD_GATEWAY, error).await?;
+        return Err(err);
     }
-    filter_hop_by_hop_headers(&mut head.headers);
-    debug!(status = %head.status, "received response from origin");
-    let send = downstream.send;
-    let stopped = send.stopped();
-    let mut tracked = TrackedIo::new(&mut *send, |d| {
-        req_metrics.bytes_from_origin.inc_by(d);
-    });
-    if let Some((protocol, recv)) = upgrade {
-        set_upgrade(&mut head.headers, protocol);
-        head.write(&mut tracked).await?;
+    filter_hop_by_hop_headers(&mut headers);
+    debug!(%status, "received response from origin");
+    let mut send = downstream.send;
+    if let Some((_, _, recv)) = upgrade.filter(|_| is_switch) {
+        // The extended CONNECT opens with a 200, and each hop checks its own handshake.
+        headers.remove(header::SEC_WEBSOCKET_ACCEPT);
+        let mut head = Response::new(());
+        *head.headers_mut() = headers;
+        send.send_response(head)
+            .await
+            .std_context("failed to send the response head")?;
         let upgraded = on_upgrade.await.std_context("origin upgrade failed")?;
         let (origin_recv, mut origin_send) = tokio::io::split(TokioIo::new(upgraded));
         let mut origin_recv = StoppableRead::new(origin_recv, stopped);
-        let mut recv = TrackedIo::new(recv, |d| {
+        let mut recv = TrackedIo::new(ContentReader::new(recv), |d| {
             req_metrics.bytes_to_origin.inc_by(d);
+        });
+        let mut send = TrackedIo::new(ContentWriter::new(send), |d| {
+            req_metrics.bytes_from_origin.inc_by(d);
         });
         let (to_origin, from_origin) = forward_bidi_until_idle(
             idle_timeout,
             &mut recv,
-            &mut tracked,
+            &mut send,
             &mut origin_recv,
             &mut origin_send,
         )
@@ -919,7 +1015,12 @@ async fn forward_response(
         debug!(to_origin, from_origin, "upgrade connection finished");
         return Ok(());
     }
-    head.write(&mut tracked).await?;
+    let mut head = Response::new(());
+    *head.status_mut() = status;
+    *head.headers_mut() = headers;
+    send.send_response(head)
+        .await
+        .std_context("failed to send the response head")?;
     let forward = async {
         let mut total = 0;
         loop {
@@ -937,52 +1038,58 @@ async fn forward_response(
             if let Ok(bytes) = frame.anyerr()?.into_data() {
                 total += bytes.len();
                 req_metrics.bytes_from_origin.inc_by(bytes.len() as u64);
-                send.write_chunk(bytes).await.anyerr()?;
+                send.send_data(bytes)
+                    .await
+                    .std_context("failed to send the response body")?;
             }
         }
-        Ok(total)
+        send.finish()
+            .await
+            .std_context("failed to finish the response")?;
+        Ok::<_, AnyError>(total)
     };
     // A quiet origin would hold the body after the downstream stops reading.
-    let result = tokio::select! {
-        result = forward => result,
-        _ = stopped => Err(anyerr!("downstream stopped reading the response")),
+    let total = tokio::select! {
+        result = forward => result?,
+        () = &mut stopped => bail_any!("downstream stopped reading the response"),
     };
-    let total = finish_or_reset(send, result)?;
     debug!(response_body_len = total, "finish");
     Ok(())
 }
 
-/// The send stream to a downstream proxy, and whether its error responses carry a `Proxy-Status`.
-struct DownstreamSend<'a> {
-    send: &'a mut SendStream,
+/// A downstream's response stream, and whether its error responses carry a `Proxy-Status`.
+struct Responder {
+    send: ServerSend,
     is_proxy_status_enabled: bool,
 }
 
-impl DownstreamSend<'_> {
-    /// Writes a bodiless `status` with the `Proxy-Status` of `error`, then finishes the stream.
-    async fn refuse(self, status: StatusCode, error: ProxyErrorType) -> Result<()> {
-        let response = HttpResponse::new(status);
+impl Responder {
+    /// Sends a bodiless `status` with the `Proxy-Status` of `error`, then finishes the stream.
+    async fn refuse(&mut self, status: StatusCode, error: ProxyErrorType) -> Result<()> {
+        let mut response = Response::new(());
+        *response.status_mut() = status;
         self.respond_and_finish(response, error).await
     }
 
-    /// Writes a bodiless `response` with the `Proxy-Status` of `error`, then finishes the stream.
+    /// Sends a bodiless `response` with the `Proxy-Status` of `error`, then finishes the stream.
     async fn respond_and_finish(
-        self,
-        mut response: HttpResponse,
+        &mut self,
+        mut response: Response<()>,
         error: ProxyErrorType,
     ) -> Result<()> {
+        let headers = response.headers_mut();
         if self.is_proxy_status_enabled {
-            response
-                .headers
-                .insert(PROXY_STATUS, error.header_value(UPSTREAM_PROXY_NAME));
+            headers.insert(PROXY_STATUS, error.header_value(UPSTREAM_PROXY_NAME));
         }
-        response
-            .no_body()
-            .write(self.send)
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        self.send
+            .send_response(response)
             .await
-            .inspect_err(|err| warn!("failed to write response to downstream: {err:#}"))
-            .ok();
-        self.send.finish().anyerr()?;
+            .std_context("failed to send a response")?;
+        self.send
+            .finish()
+            .await
+            .std_context("failed to finish a response")?;
         Ok(())
     }
 }
@@ -1019,29 +1126,35 @@ fn normalize_content_length(headers: &mut HeaderMap<HeaderValue>) -> Result<()> 
     Ok(())
 }
 
-/// Converts a [`Prebuffered`] recv stream into a stream of [`Bytes`].
+/// Receives the next chunk of request content, failing once it stalls for `stall_timeout`.
+async fn recv_chunk(
+    recv: &mut ServerRecv,
+    stall_timeout: Option<Duration>,
+) -> io::Result<Option<Bytes>> {
+    let chunk = std::future::poll_fn(|cx| recv.poll_chunk(cx));
+    let chunk = match stall_timeout {
+        Some(timeout) => chunk
+            .timeout(timeout)
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?,
+        None => chunk.await,
+    };
+    chunk.map_err(io::Error::other)
+}
+
+/// Converts the request content on `recv` into a stream of [`Bytes`], starting with `first`.
 ///
 /// A read that stalls for `stall_timeout` fails.
 fn recv_to_stream(
-    recv: Prebuffered<RecvStream>,
+    recv: ServerRecv,
+    first: Option<Bytes>,
     stall_timeout: Option<Duration>,
 ) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
-    let (init, recv) = recv.into_parts();
-    let state = (Some(init), recv, stall_timeout);
-    stream::unfold(state, async |(mut init, mut recv, stall_timeout)| {
-        let item = match init.take() {
-            Some(init) => Ok(init),
-            None => {
-                let read = async { recv.read_chunk(8192).await.map_err(io::Error::from) };
-                let chunk = match stall_timeout {
-                    Some(timeout) => read
-                        .timeout(timeout)
-                        .await
-                        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
-                    None => read.await,
-                };
-                chunk.transpose()?
-            }
+    let state = (first, recv, stall_timeout);
+    stream::unfold(state, async |(mut first, mut recv, stall_timeout)| {
+        let item = match first.take() {
+            Some(first) => Ok(first),
+            None => recv_chunk(&mut recv, stall_timeout).await.transpose()?,
         };
         Some((item, (None, recv, stall_timeout)))
     })

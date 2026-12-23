@@ -7,15 +7,14 @@ use std::{
     time::Duration,
 };
 
+use bytes::Buf;
 use http::{StatusCode, Uri, uri::Scheme};
 use http_body_util::{BodyExt, Empty};
 use hyper_util::rt::TokioExecutor;
 use iroh::{
     Endpoint, EndpointId,
     address_lookup::MemoryLookup,
-    endpoint::{
-        BindError, Connection, QuicTransportConfig, RecvStream, SendStream, VarInt, presets,
-    },
+    endpoint::{BindError, Connection, QuicTransportConfig, VarInt, presets},
     protocol::Router,
 };
 use n0_error::{AnyError, Result, StdResultExt, stack_error};
@@ -37,6 +36,7 @@ use crate::{
         RequestHandler, SrcAddr,
         opts::{RequestHandlerChain, StaticForwardProxy, StaticReverseProxy},
     },
+    http3::{ContentReader, ContentWriter},
     upstream::{
         AcceptAll, DenyAll, ForwardedHeaders, Origin, OriginResolver, Resolution, UpstreamMetrics,
         UpstreamProxy,
@@ -1089,9 +1089,8 @@ async fn test_unsupported_upgrades_are_ordinary_requests() -> Result {
             "POST http://{origin_addr}/up HTTP/1.1\r\nHost: {origin_addr}\r\n{upgrade}\
              Content-Length: 5\r\n\r\nhello"
         );
-        let (response, body) = send_raw_to_upstream(upstream_id, &head).await?;
-        assert_eq!(response.status, StatusCode::OK, "{upgrade}");
-        assert_eq!(body, b"origin POST /up: hello", "{upgrade}");
+        let (response, _) = send_raw_to_upstream(upstream_id, &head).await?;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{upgrade}");
     }
     upstream_router.shutdown().await.anyerr()?;
     Ok(())
@@ -1199,31 +1198,91 @@ async fn test_request_head_limits() -> Result {
     Ok(())
 }
 
-#[tokio::test]
-async fn test_request_peek_parses_a_buffered_head() -> Result {
-    let head = "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n";
-    for max_len in [8192, head.len()] {
-        let mut reader = Prebuffered::new(head.as_bytes(), max_len);
-        HttpRequest::peek(&mut reader).await?;
-        assert_eq!(HttpRequest::peek(&mut reader).await?.0, head.len());
-    }
-    Ok(())
+type H3Send = h3::client::RequestStream<crate::http3::SendStream, bytes::Bytes>;
+type H3Recv = h3::client::RequestStream<crate::http3::RecvStream, bytes::Bytes>;
+type H3Requests = h3::client::SendRequest<crate::http3::Opener, bytes::Bytes>;
+
+async fn h3_session(connection: &Connection) -> Result<H3Requests> {
+    let quic = crate::http3::Connection::new(connection.clone(), Default::default());
+    let (mut driver, requests) = h3::client::builder()
+        .enable_extended_connect(true)
+        .send_grease(false)
+        .build(quic)
+        .await
+        .anyerr()?;
+    tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+    Ok(requests)
 }
 
-/// Writes `head` on a new stream to the upstream proxy and returns the response and its body.
+/// Sends the HTTP/1.1 request in `raw` over HTTP/3, with the rest of `raw` as content.
+///
+/// A WebSocket upgrade becomes an extended CONNECT. The send half stays open.
+async fn send_h3_request(requests: &H3Requests, raw: &str) -> Result<(H3Send, H3Recv)> {
+    let (len, request) = HttpRequest::parse_with_len(raw.as_bytes())?
+        .ok_or_else(|| n0_error::anyerr!("incomplete request head"))?;
+    let HttpRequest {
+        mut headers,
+        uri,
+        method,
+        ..
+    } = request;
+    headers.remove(http::header::HOST);
+    let builder = match crate::parse::upgrade_protocol(&headers) {
+        Some(_) => {
+            for name in [
+                http::header::CONNECTION,
+                http::header::UPGRADE,
+                http::header::SEC_WEBSOCKET_KEY,
+            ] {
+                headers.remove(name);
+            }
+            http::Request::builder()
+                .method(http::Method::CONNECT)
+                .extension(h3::ext::Protocol::WEBSOCKET)
+        }
+        None => http::Request::builder().method(method),
+    };
+    let mut request = builder.uri(uri).body(()).anyerr()?;
+    *request.headers_mut() = headers;
+    let stream = requests.clone().send_request(request).await.anyerr()?;
+    let (mut send, recv) = stream.split();
+    let content = &raw.as_bytes()[len..];
+    if !content.is_empty() {
+        let content = bytes::Bytes::copy_from_slice(content);
+        send.send_data(content).await.anyerr()?;
+    }
+    Ok((send, recv))
+}
+
+async fn recv_h3_response(recv: &mut H3Recv) -> Result<HttpResponse> {
+    let (parts, ()) = recv.recv_response().await.anyerr()?.into_parts();
+    Ok(HttpResponse {
+        status: parts.status,
+        reason: None,
+        headers: parts.headers,
+    })
+}
+
+async fn recv_h3_content(recv: &mut H3Recv) -> Result<Vec<u8>> {
+    let mut content = Vec::new();
+    while let Some(mut chunk) = recv.recv_data().await.anyerr()? {
+        content.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+    }
+    Ok(content)
+}
+
+/// Sends the HTTP/1.1 request in `head` over HTTP/3, and returns the response and its body.
 async fn send_raw_to_upstream(
     upstream_id: EndpointId,
     head: &str,
 ) -> Result<(HttpResponse, Vec<u8>)> {
     let endpoint = bind_endpoint().await?;
     let connection = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
-    let (mut send, recv) = connection.open_bi().await.anyerr()?;
-    send.write_all(head.as_bytes()).await.anyerr()?;
-    send.finish().anyerr()?;
-    let mut recv = Prebuffered::new(recv, 8192);
-    let response = HttpResponse::read(&mut recv).await?;
-    let mut body = Vec::new();
-    recv.read_to_end(&mut body).await?;
+    let requests = h3_session(&connection).await?;
+    let (mut send, mut recv) = send_h3_request(&requests, head).await?;
+    send.finish().await.anyerr()?;
+    let response = recv_h3_response(&mut recv).await?;
+    let body = recv_h3_content(&mut recv).await?;
     Ok((response, body))
 }
 
@@ -1276,10 +1335,13 @@ async fn test_refused_upgrades_forward_their_response() -> Result {
 #[traced_test]
 async fn test_upgrade_skips_interim_responses() -> Result {
     let (origin_addr, _origin_task) = spawn_canned_origin(
-        |_, _| {
-            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\n\
-             HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n"
-                .to_owned()
+        |_, request| {
+            format!(
+                "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\n\
+                 HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\
+                 Sec-WebSocket-Accept: {}\r\n\r\n",
+                websocket_accept(request)
+            )
         },
         Duration::ZERO,
     )
@@ -1292,7 +1354,7 @@ async fn test_upgrade_skips_interim_responses() -> Result {
         .timeout(Duration::from_secs(5))
         .await
         .anyerr()??;
-    assert_eq!(response.status, StatusCode::SWITCHING_PROTOCOLS);
+    assert_eq!(response.status, StatusCode::OK);
     router.shutdown().await.anyerr()?;
     Ok(())
 }
@@ -1375,29 +1437,23 @@ async fn test_request_body_timeout_cuts_stalled_uploads_only() -> Result {
         .connect(router.endpoint().id(), ALPN)
         .await
         .anyerr()?;
-    let head = format!(
-        "POST http://{origin_addr}/upload HTTP/1.1\r\nHost: {origin_addr}\r\nTransfer-Encoding: chunked\r\n\r\n"
-    );
+    let requests = h3_session(&connection).await?;
+    let head = format!("POST http://{origin_addr}/upload HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n");
 
-    let (mut send, recv) = connection.open_bi().await.anyerr()?;
-    send.write_all(head.as_bytes()).await.anyerr()?;
+    let (mut send, mut recv) = send_h3_request(&requests, &head).await?;
     for _ in 0..5 {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        send.write_all(b"x").await.anyerr()?;
+        let chunk = bytes::Bytes::from_static(b"x");
+        send.send_data(chunk).await.anyerr()?;
     }
-    send.finish().anyerr()?;
-    let mut recv = Prebuffered::new(recv, 8192);
-    let response = HttpResponse::read(&mut recv).await?;
+    send.finish().await.anyerr()?;
+    let response = recv_h3_response(&mut recv).await?;
     assert_eq!(response.status, StatusCode::OK);
-    let mut body = Vec::new();
-    recv.read_to_end(&mut body).await?;
+    let body = recv_h3_content(&mut recv).await?;
     assert_eq!(body, b"origin POST /upload: xxxxx");
 
-    let (mut send, recv) = connection.open_bi().await.anyerr()?;
-    send.write_all(head.as_bytes()).await.anyerr()?;
-    send.write_all(b"x").await.anyerr()?;
-    let mut recv = Prebuffered::new(recv, 8192);
-    let response = HttpResponse::read(&mut recv)
+    let (send, mut recv) = send_h3_request(&requests, &format!("{head}x")).await?;
+    let response = recv_h3_response(&mut recv)
         .timeout(Duration::from_secs(5))
         .await
         .anyerr()??;
@@ -1454,9 +1510,7 @@ async fn test_upstream_checks_origin_transfer_codings() -> Result {
 async fn test_chunked_get_reaches_the_origin_with_its_body() -> Result {
     let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
     let (origin_addr, _origin_task) = spawn_origin_server_echo_body("origin").await?;
-    let head = format!(
-        "GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\nTransfer-Encoding: chunked\r\n\r\nhello"
-    );
+    let head = format!("GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n\r\nhello");
     let (response, body) = send_raw_to_upstream(upstream_id, &head).await?;
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(body, b"origin GET /: hello");
@@ -1497,12 +1551,14 @@ async fn test_proxies_refuse_request_transfer_codings() -> Result {
         stream.write_all(request.as_bytes()).await?;
         let (status, body) = read_http_response(&mut stream).await?;
         assert_eq!(status, expected.as_u16(), "downstream {codings}");
-        let (response, upstream_body) =
-            send_raw_to_upstream(upstream_id, &format!("{head}hello")).await?;
-        assert_eq!(response.status, expected, "upstream {codings}");
+        let (response, _) = send_raw_to_upstream(upstream_id, &format!("{head}hello")).await?;
+        assert_eq!(
+            response.status,
+            StatusCode::BAD_REQUEST,
+            "upstream {codings}"
+        );
         if expected == StatusCode::OK {
             assert_eq!(body, b"origin POST /: hello");
-            assert_eq!(upstream_body, b"origin POST /: hello");
         }
     }
     upstream_router.shutdown().await.anyerr()?;
@@ -1852,27 +1908,25 @@ async fn test_upstream_caps_total_streams() -> Result {
     Ok(())
 }
 
-/// Writes a CONNECT to `target` on a new stream, and returns the stream and the response status.
+/// Sends a CONNECT to `target` on a new stream, and returns the stream and the response status.
 async fn raw_connect(
-    connection: &Connection,
+    requests: &H3Requests,
     target: SocketAddr,
-) -> Result<(SendStream, Prebuffered<RecvStream>, StatusCode)> {
+) -> Result<(ContentWriter<H3Send>, ContentReader<H3Recv>, StatusCode)> {
     let head = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
-    let (mut send, recv) = connection.open_bi().await.anyerr()?;
-    send.write_all(head.as_bytes()).await.anyerr()?;
-    let mut recv = Prebuffered::new(recv, 8192);
-    let status = HttpResponse::read(&mut recv).await?.status;
-    Ok((send, recv, status))
+    let (send, mut recv) = send_h3_request(requests, &head).await?;
+    let status = recv_h3_response(&mut recv).await?.status;
+    Ok((ContentWriter::new(send), ContentReader::new(recv), status))
 }
 
 /// Opens a CONNECT tunnel to `target`, retrying for 5 s while the upstream refuses it.
 async fn connect_raw_tunnel(
-    connection: &Connection,
+    requests: &H3Requests,
     target: SocketAddr,
-) -> Result<(SendStream, Prebuffered<RecvStream>)> {
+) -> Result<(ContentWriter<H3Send>, ContentReader<H3Recv>)> {
     let open = async {
         loop {
-            let (send, recv, status) = raw_connect(connection, target).await?;
+            let (send, recv, status) = raw_connect(requests, target).await?;
             if status == StatusCode::OK {
                 return Ok((send, recv));
             }
@@ -1905,12 +1959,11 @@ async fn test_upstream_drops_responses_the_downstream_stops() -> Result {
 
     let endpoint = bind_endpoint().await?;
     let connection = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
-    let (mut send, recv) = connection.open_bi().await.anyerr()?;
+    let requests = h3_session(&connection).await?;
     let head = format!("GET http://{quiet_addr}/events HTTP/1.1\r\nHost: {quiet_addr}\r\n\r\n");
-    send.write_all(head.as_bytes()).await.anyerr()?;
-    send.finish().anyerr()?;
-    let mut recv = Prebuffered::new(recv, 8192);
-    assert_eq!(HttpResponse::read(&mut recv).await?.status, StatusCode::OK);
+    let (mut send, mut recv) = send_h3_request(&requests, &head).await?;
+    send.finish().await.anyerr()?;
+    assert_eq!(recv_h3_response(&mut recv).await?.status, StatusCode::OK);
     drop(recv);
     closed_rx
         .timeout(Duration::from_secs(5))
@@ -1957,10 +2010,10 @@ async fn test_upstream_drops_requests_the_downstream_stops_before_the_head() -> 
 
     let endpoint = bind_endpoint().await?;
     let connection = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
-    let (mut send, recv) = connection.open_bi().await.anyerr()?;
+    let requests = h3_session(&connection).await?;
     let head = format!("GET http://{silent_addr}/poll HTTP/1.1\r\nHost: {silent_addr}\r\n\r\n");
-    send.write_all(head.as_bytes()).await.anyerr()?;
-    send.finish().anyerr()?;
+    let (mut send, recv) = send_h3_request(&requests, &head).await?;
+    send.finish().await.anyerr()?;
     received_rx
         .timeout(Duration::from_secs(5))
         .await
@@ -2008,16 +2061,17 @@ async fn test_upstream_ends_tunnels_the_downstream_stops() -> Result {
         .await
         .anyerr()?;
 
-    let (mut send, mut recv) = connect_raw_tunnel(&connection, replying_addr).await?;
-    send.write_all(b"ping").await.anyerr()?;
-    send.finish().anyerr()?;
+    let requests = h3_session(&connection).await?;
+    let (mut send, mut recv) = connect_raw_tunnel(&requests, replying_addr).await?;
+    send.write_all(b"ping").await?;
+    send.shutdown().await?;
     let mut reply = Vec::new();
     recv.read_to_end(&mut reply).await?;
     assert_eq!(reply, b"ping");
 
-    let quiet = connect_raw_tunnel(&connection, quiet_addr).await?;
+    let quiet = connect_raw_tunnel(&requests, quiet_addr).await?;
     drop(quiet);
-    connect_raw_tunnel(&connection, replying_addr).await?;
+    connect_raw_tunnel(&requests, replying_addr).await?;
 
     drop(connection);
     router.shutdown().await.anyerr()?;
@@ -2035,10 +2089,8 @@ async fn test_upstream_shutdown_drops_stuck_streams() -> Result {
         .connect(router.endpoint().id(), ALPN)
         .await
         .anyerr()?;
-    let (mut send, _recv) = connection.open_bi().await.anyerr()?;
-    send.write_all(b"GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n")
-        .await
-        .anyerr()?;
+    let requests = h3_session(&connection).await?;
+    let _stream = send_h3_request(&requests, GET_REQUEST).await?;
     let stalled = async {
         while Arc::strong_count(&held) < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2074,32 +2126,27 @@ async fn test_upstream_shutdown_resets_cut_off_streams() -> Result {
     let endpoint = bind_endpoint().await?;
     let connection = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
 
-    let (mut upload, upload_recv) = connection.open_bi().await.anyerr()?;
-    let head = format!(
-        "POST http://{early_addr}/ HTTP/1.1\r\nHost: {early_addr}\r\nTransfer-Encoding: chunked\r\n\r\n"
-    );
-    upload.write_all(head.as_bytes()).await.anyerr()?;
-    let mut upload_recv = Prebuffered::new(upload_recv, 8192);
+    let requests = h3_session(&connection).await?;
+
+    let head = format!("POST http://{early_addr}/ HTTP/1.1\r\nHost: {early_addr}\r\n\r\n");
+    let (upload, mut upload_recv) = send_h3_request(&requests, &head).await?;
     assert_eq!(
-        HttpResponse::read(&mut upload_recv).await?.status,
+        recv_h3_response(&mut upload_recv).await?.status,
         StatusCode::OK
     );
 
-    let (mut send, recv) = connection.open_bi().await.anyerr()?;
     let head = format!("GET http://{chunked_addr}/ HTTP/1.1\r\nHost: {chunked_addr}\r\n\r\n");
-    send.write_all(head.as_bytes()).await.anyerr()?;
-    send.finish().anyerr()?;
-    let mut download = Prebuffered::new(recv, 8192);
-    assert_eq!(
-        HttpResponse::read(&mut download).await?.status,
-        StatusCode::OK
-    );
+    let (mut send, mut recv) = send_h3_request(&requests, &head).await?;
+    send.finish().await.anyerr()?;
+    assert_eq!(recv_h3_response(&mut recv).await?.status, StatusCode::OK);
+    let mut download = ContentReader::new(recv);
     let mut buf = [0u8; 5];
     download.read_exact(&mut buf).await?;
     assert_eq!(&buf, b"hello");
 
-    let (mut tunnel_send, mut tunnel_recv) = connect_raw_tunnel(&connection, quiet_addr).await?;
-    tunnel_send.write_all(b"ping").await.anyerr()?;
+    let (mut tunnel_send, mut tunnel_recv) = connect_raw_tunnel(&requests, quiet_addr).await?;
+    tunnel_send.write_all(b"ping").await?;
+    tunnel_send.flush().await?;
     let mut buf = [0u8; 4];
     tunnel_recv.read_exact(&mut buf).await?;
     assert_eq!(&buf, b"pong");
@@ -2132,20 +2179,21 @@ async fn test_upstream_enforces_lowered_concurrent_streams() -> Result {
         let upstream_id = router.endpoint().id();
         let endpoint = bind_endpoint().await?;
         let connection = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
+        let requests = h3_session(&connection).await?;
         let held = match limit {
             0 => None,
-            _ => Some(connect_raw_tunnel(&connection, echo_addr).await?),
+            _ => Some(connect_raw_tunnel(&requests, echo_addr).await?),
         };
-        let (_, _, status) = raw_connect(&connection, echo_addr).await?;
+        let (_, _, status) = raw_connect(&requests, echo_addr).await?;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "limit {limit}");
         if held.is_some() {
             let other = bind_endpoint().await?;
             let other_connection = other.connect(upstream_id, ALPN).await.anyerr()?;
-            connect_raw_tunnel(&other_connection, echo_addr).await?;
+            connect_raw_tunnel(&h3_session(&other_connection).await?, echo_addr).await?;
             drop(held);
             connection.close(VarInt::from_u32(0), b"done");
             let reconnected = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
-            connect_raw_tunnel(&reconnected, echo_addr).await?;
+            connect_raw_tunnel(&h3_session(&reconnected).await?, echo_addr).await?;
         }
         router.shutdown().await.anyerr()?;
     }
@@ -2805,7 +2853,7 @@ async fn test_h2_extended_connect_refused_by_origin() -> Result {
     assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(
         res.headers().get("proxy-status").unwrap(),
-        "iroh-proxy-downstream; error=http_protocol_error"
+        "iroh-proxy-upstream; error=http_protocol_error"
     );
 
     upstream_router.shutdown().await.anyerr()?;
@@ -3492,36 +3540,24 @@ async fn test_send_request_sets_a_forwarded_host_named_in_connection() -> Result
 
 #[tokio::test]
 #[traced_test]
-async fn test_upstream_sets_headers_a_remote_names_in_connection() -> Result {
-    let listener = TcpListener::bind("localhost:0").await?;
-    let origin_addr = listener.local_addr()?;
-    let _origin_task =
-        AbortOnDropHandle::new(tokio::spawn(origin_server::run_echo_headers(listener)));
-    let public = Authority::new("public.example".to_owned(), 443)?;
-    let origin = Origin::from(origin_addr)
-        .with_host(http::HeaderValue::from_static("public.example"))
-        .with_public_url(Scheme::HTTPS, public)
-        .with_header(
-            http::HeaderName::from_static("x-trusted"),
-            http::HeaderValue::from_static("1"),
-        );
-    let (router, upstream_id, _) = spawn_upstream_proxy_with_auth(Remap(origin)).await?;
-    let head = "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\nConnection: host, \
-                forwarded, x-forwarded-for, x-forwarded-host, x-forwarded-proto, x-trusted\r\n\r\n";
-    let (response, body) = send_raw_to_upstream(upstream_id, head).await?;
-    assert_eq!(response.status, StatusCode::OK);
-    let headers: HashMap<_, _> = String::from_utf8_lossy(&body)
-        .lines()
-        .filter_map(|line| line.split_once(": "))
-        .map(|(name, value)| (name.to_owned(), value.to_owned()))
-        .collect();
-    assert_eq!(headers["host"], "public.example");
-    assert_eq!(headers["x-forwarded-host"], "public.example");
-    assert_eq!(headers["x-forwarded-proto"], "https");
-    assert_eq!(headers["x-trusted"], "1");
-    assert!(headers.contains_key("x-forwarded-for"));
-    assert!(headers["forwarded"].starts_with("for="));
-    router.shutdown().await.anyerr()?;
+async fn test_upstream_refuses_connection_specific_fields() -> Result {
+    let (upstream_router, upstream_id) = spawn_upstream_proxy().await?;
+    let (origin_addr, _origin_task) = spawn_origin_server("origin").await?;
+    for (field, expected) in [
+        ("Connection: x-forwarded-for\r\n", StatusCode::BAD_REQUEST),
+        ("Keep-Alive: timeout=5\r\n", StatusCode::BAD_REQUEST),
+        ("Proxy-Connection: keep-alive\r\n", StatusCode::BAD_REQUEST),
+        ("Transfer-Encoding: chunked\r\n", StatusCode::BAD_REQUEST),
+        ("Upgrade: websocket\r\n", StatusCode::BAD_REQUEST),
+        ("TE: gzip\r\n", StatusCode::BAD_REQUEST),
+        ("TE: trailers\r\n", StatusCode::OK),
+    ] {
+        let head =
+            format!("GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\n{field}\r\n");
+        let (response, _) = send_raw_to_upstream(upstream_id, &head).await?;
+        assert_eq!(response.status, expected, "{field}");
+    }
+    upstream_router.shutdown().await.anyerr()?;
     Ok(())
 }
 
@@ -3560,10 +3596,11 @@ async fn test_unasked_protocol_switch_gets_502() -> Result {
     let destination = EndpointAuthority::new(upstream_id, Authority::from(origin_addr));
     let proxy = DownstreamProxy::new(bind_endpoint().await?, Default::default());
     let request = http::Request::get("/").body(Empty::new()).anyerr()?;
-    let refused = proxy.send_request(&destination, request).await;
+    let response = proxy.send_request(&destination, request).await.anyerr()?;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(
-        refused.err().and_then(|err| err.response_status()),
-        Some(StatusCode::BAD_GATEWAY)
+        response.headers().get("proxy-status").unwrap(),
+        "iroh-proxy-upstream; error=http_protocol_error"
     );
     upstream_router.shutdown().await.anyerr()?;
     Ok(())
@@ -5057,11 +5094,9 @@ mod metrics {
         let (router, upstream_id, metrics) = spawn_upstream_proxy_with_auth(RespondLater).await?;
         let endpoint = bind_endpoint().await?;
         let connection = endpoint.connect(upstream_id, ALPN).await.anyerr()?;
-        let (mut send, recv) = connection.open_bi().await.anyerr()?;
-        send.write_all(b"GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n\r\n")
-            .await
-            .anyerr()?;
-        send.finish().anyerr()?;
+        let requests = h3_session(&connection).await?;
+        let (mut send, recv) = send_h3_request(&requests, GET_REQUEST).await?;
+        send.finish().await.anyerr()?;
         drop(recv);
         let accepted = async {
             while metrics.accepted_requests() == 0 {

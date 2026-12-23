@@ -21,7 +21,7 @@ This crate provides two main components for building HTTP proxies that bridge TC
 
 ## Protocol
 
-The downstream and upstream proxy establish iroh connections with the ALPN identifier `iroh-http-proxy/1`. On each connections, the downstream proxy can open any number of bidirectional streams. Each bidirectional stream contains a HTTP/1.1 connection. Each of these may either be a `CONNECT` request to establish a tunnel to an origin from the upstream proxy, or a absolute-form request which is forwarded to its origin by the upstream proxy.
+The downstream and upstream proxy establish iroh connections with the ALPN identifier `iroh-http-proxy-h3/1`, and speak HTTP/3 (RFC 9114) on them. Each request is a `CONNECT` to establish a tunnel to an origin from the upstream proxy, an extended `CONNECT` (RFC 9220) for a WebSocket, or a request with a scheme and authority, which the upstream proxy forwards to its origin over HTTP/1.1.
 
 ## License
 
