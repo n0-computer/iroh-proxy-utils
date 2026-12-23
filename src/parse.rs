@@ -63,7 +63,7 @@ pub struct Authority {
 impl FromStr for Authority {
     type Err = n0_error::AnyError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::from_authority_str(s)
+        Self::from_authority_uri(&Uri::from_str(s).std_context("invalid authority")?)
     }
 }
 
@@ -88,7 +88,8 @@ impl Authority {
     /// # Errors
     ///
     /// If `host` is no DNS name, IPv4 literal or IPv6 literal.
-    pub fn new(host: String, port: u16) -> Result<Self> {
+    pub fn new(host: impl Into<String>, port: u16) -> Result<Self> {
+        let host = host.into();
         let bracketed = host
             .strip_prefix('[')
             .and_then(|host| host.strip_suffix(']'));
@@ -154,20 +155,6 @@ impl Authority {
             },
         };
         Self::new(authority.host().to_owned(), port)
-    }
-
-    /// Parses an authority-form string (`host:port`).
-    ///
-    /// See [`from_authority_uri`](Self::from_authority_uri) for details.
-    pub fn from_authority_str(s: &str) -> Result<Self> {
-        Self::from_authority_uri(&Uri::from_str(s).std_context("invalid authority string")?)
-    }
-
-    /// Parses an absolute-form URI string.
-    ///
-    /// See [`from_absolute_uri`](Self::from_absolute_uri) for details.
-    pub fn from_absolute_uri_str(s: &str) -> Result<Self> {
-        Self::from_absolute_uri(&Uri::from_str(s).std_context("invalid authority string")?)
     }
 
     /// Returns the authority of a `scheme` URL, without the scheme's default port.

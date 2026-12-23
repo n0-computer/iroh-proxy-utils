@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn test_origins_past_the_limit_get_no_metrics() -> n0_error::Result {
         let origins = OriginMetricsMap::default();
-        let origin = |port| Authority::new("localhost".to_owned(), port);
+        let origin = |port| Authority::new("localhost", port);
         let limit = MAX_ORIGINS as u16;
         for port in 0..limit {
             assert!(origins.get_or_insert(origin(port)?).is_some());

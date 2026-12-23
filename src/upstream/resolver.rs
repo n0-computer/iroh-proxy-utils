@@ -55,7 +55,7 @@ impl From<Origin> for Resolution {
 /// use iroh_proxy_utils::{Authority, upstream::Origin};
 ///
 /// # fn main() -> n0_error::Result {
-/// let authority = Authority::new("localhost".to_owned(), 3000)?;
+/// let authority = Authority::new("localhost", 3000)?;
 /// let origin = Origin::new(authority).with_host(HeaderValue::from_static("site.example"));
 /// assert_eq!(origin.authority().port(), 3000);
 /// # Ok(())
@@ -82,8 +82,8 @@ impl From<Origin> for Resolution {
 /// use iroh_proxy_utils::{Authority, upstream::Origin};
 ///
 /// # fn main() -> n0_error::Result {
-/// let public = Authority::new("site.example".to_owned(), 443)?;
-/// let origin = Origin::new(Authority::new("localhost".to_owned(), 3000)?)
+/// let public = Authority::new("site.example", 443)?;
+/// let origin = Origin::new(Authority::new("localhost", 3000)?)
 ///     .with_public_url(Scheme::HTTPS, public)
 ///     .with_relative_redirects();
 /// # Ok(())
