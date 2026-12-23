@@ -1,12 +1,13 @@
-//! The refusal of a request, shared by both proxies.
+//! The denial of a request, shared by both proxies.
 
 use http::{StatusCode, header::InvalidHeaderValue};
 use n0_error::AnyError;
 
-/// Request rejection with HTTP status code and reason.
+/// Request denial with HTTP status code and reason.
 ///
-/// A `RequestHandler` or `OriginResolver` returns it to reject a request. The
+/// An `EndpointResolver` or `OriginResolver` returns it to deny a request. The
 /// proxy answers with the status, or 500 for a status other than 4xx or 5xx.
+#[derive(Debug)]
 pub struct Deny {
     status: StatusCode,
     reason: AnyError,
@@ -45,11 +46,11 @@ impl Deny {
         }
     }
 
-    /// Creates a 400 Bad Request denial of a request the handler does not route.
+    /// Creates a 400 Bad Request denial of a request the resolver does not route.
     ///
-    /// A [`RequestHandlerChain`] tries its next handler after this denial alone.
+    /// An [`EndpointResolverChain`] tries its next resolver after this denial alone.
     ///
-    /// [`RequestHandlerChain`]: crate::downstream::RequestHandlerChain
+    /// [`EndpointResolverChain`]: crate::downstream::EndpointResolverChain
     #[cfg(feature = "downstream")]
     pub fn no_match(reason: impl Into<AnyError>) -> Self {
         Self {

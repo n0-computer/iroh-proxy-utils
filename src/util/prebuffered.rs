@@ -12,8 +12,6 @@ use std::{
 use bytes::{BufMut, BytesMut};
 use tokio::io::{self, AsyncRead, AsyncReadExt, ReadBuf};
 
-use crate::traits::Prebufferable;
-
 /// Initial capacity for the internal buffer.
 const INITIAL_CAPACITY: usize = 4 * 1024;
 
@@ -21,26 +19,41 @@ const INITIAL_CAPACITY: usize = 4 * 1024;
 ///
 /// `Prebuffered` allows manual accumulation and inspection of input data
 /// before continuing to read from the underlying reader as normal.
+#[derive(derive_more::Debug)]
 pub struct Prebuffered<R> {
     inner: R,
+    #[debug("{} bytes", buf.len())]
     buf: BytesMut,
     max_len: usize,
 }
 
-impl<R: AsyncRead + Unpin + Send> Prebufferable for Prebuffered<R> {
-    fn is_full(&self) -> bool {
+impl<R: AsyncRead + Unpin> Prebuffered<R> {
+    /// Creates a new `Prebuffered` wrapper.
+    pub(crate) fn new(inner: R, max_len: usize) -> Self {
+        Self {
+            inner,
+            buf: BytesMut::with_capacity(INITIAL_CAPACITY),
+            max_len,
+        }
+    }
+
+    /// Returns whether the buffer has reached its size limit.
+    pub(crate) fn is_full(&self) -> bool {
         self.buf.len() == self.max_len
     }
 
-    fn buffer(&self) -> &[u8] {
+    /// Returns the unconsumed buffered bytes.
+    pub(crate) fn buffer(&self) -> &[u8] {
         &self.buf
     }
 
-    fn discard(&mut self, n: usize) {
+    /// Discards up to `n` bytes from the front of the buffer.
+    pub(crate) fn discard(&mut self, n: usize) {
         let _ = self.buf.split_to(n.min(self.buf.len()));
     }
 
-    async fn buffer_more(&mut self) -> io::Result<usize> {
+    /// Buffers more data from the inner reader.
+    pub(crate) async fn buffer_more(&mut self) -> io::Result<usize> {
         let max = self.max_len.saturating_sub(self.buf.len());
         let n = (&mut self.inner)
             .take(max as u64)
@@ -53,17 +66,6 @@ impl<R: AsyncRead + Unpin + Send> Prebufferable for Prebuffered<R> {
             ))
         } else {
             Ok(n)
-        }
-    }
-}
-
-impl<R: AsyncRead + Unpin> Prebuffered<R> {
-    /// Creates a new `Prebuffered` wrapper.
-    pub(crate) fn new(inner: R, max_len: usize) -> Self {
-        Self {
-            inner,
-            buf: BytesMut::with_capacity(INITIAL_CAPACITY),
-            max_len,
         }
     }
 

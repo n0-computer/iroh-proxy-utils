@@ -43,6 +43,11 @@ impl OriginTls {
     /// This trusts what the operating system trusts, such as the CA of `mkcert`.
     /// The crypto provider is the process default if one is installed, else
     /// [`iroh::tls::default_provider`].
+    ///
+    /// # Errors
+    ///
+    /// If the platform's certificate verifier fails to load, or the crypto
+    /// provider supports no safe TLS version.
     pub fn platform() -> Result<Self> {
         let provider = CryptoProvider::get_default()
             .cloned()

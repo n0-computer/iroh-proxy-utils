@@ -8,9 +8,9 @@ use std::{
 use clap::Parser;
 use iroh::{Endpoint, EndpointId, endpoint::presets, protocol::Router};
 use iroh_proxy_utils::{
-    ALPN, Authority, Deny, HttpRequest, IROH_DESTINATION_HEADER,
+    ALPN, Authority, Deny, HttpRequest,
     downstream::{
-        DownstreamProxy, EndpointAuthority, HttpProxyOpts, ProxyMode, RequestHandler, SrcAddr,
+        ClientAddr, DownstreamProxy, EndpointAuthority, EndpointResolver, HttpProxyOpts, ProxyMode,
         StaticForwardProxy, StaticReverseProxy,
     },
     upstream::{AcceptAll, UpstreamProxy},
@@ -18,6 +18,9 @@ use iroh_proxy_utils::{
 use n0_error::{Result, StdResultExt};
 use tokio::net::TcpListener;
 use tracing::{Instrument, debug, error_span, info, info_span, warn};
+
+/// The header carrying the upstream endpoint id of a forward proxy request.
+const IROH_DESTINATION_HEADER: &str = "Iroh-Destination";
 
 #[derive(Parser, Clone)]
 struct BenchOpts {
@@ -240,10 +243,10 @@ async fn cmd_upstream() -> Result<()> {
 
 async fn cmd_reverse_proxy(port: u16, upstream: EndpointId, origin: String) -> Result<()> {
     let endpoint = Endpoint::bind(presets::N0).await?;
-    let proxy = DownstreamProxy::new(endpoint, Default::default());
+    let proxy = DownstreamProxy::new(endpoint);
     let listener = TcpListener::bind(format!("127.0.0.1:{port}")).await?;
     let addr = listener.local_addr()?;
-    let authority = Authority::from_authority_str(&origin)?;
+    let authority: Authority = origin.parse()?;
     let destination = EndpointAuthority::new(upstream, authority);
     let mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     println!("reverse proxy listening on {addr}");
@@ -259,10 +262,10 @@ async fn cmd_reverse_proxy(port: u16, upstream: EndpointId, origin: String) -> R
 
 struct HeaderResolver;
 
-impl RequestHandler for HeaderResolver {
-    async fn handle_request(
+impl EndpointResolver for HeaderResolver {
+    async fn resolve(
         &self,
-        src_addr: SrcAddr,
+        client_addr: ClientAddr,
         req: &mut HttpRequest,
     ) -> Result<EndpointId, Deny> {
         let header = req
@@ -274,14 +277,14 @@ impl RequestHandler for HeaderResolver {
             .std_context("invalid iroh-destination header")
             .map_err(Deny::bad_request)?;
         let destination = EndpointId::from_str(header_str).map_err(Deny::bad_request)?;
-        req.set_forwarded_for_if_tcp(src_addr)?;
+        req.append_forwarded_for_if_tcp(client_addr)?;
         Ok(destination)
     }
 }
 
 async fn cmd_forward_proxy(port: u16) -> Result<()> {
     let endpoint = Endpoint::bind(presets::N0).await?;
-    let proxy = DownstreamProxy::new(endpoint, Default::default());
+    let proxy = DownstreamProxy::new(endpoint);
     let listener = TcpListener::bind(format!("127.0.0.1:{port}")).await?;
     let addr = listener.local_addr()?;
     let mode = ProxyMode::Http(HttpProxyOpts::new(HeaderResolver));
@@ -330,9 +333,9 @@ async fn spawn_bench_server(
     router.endpoint().online().await;
     println!("upstream endpoint: {upstream_id}");
 
-    // 3. Forward proxy with ForwardProxyMode::Static
+    // 3. Forward proxy with StaticForwardProxy
     let forward_endpoint = Endpoint::bind(presets::N0).await?;
-    let forward_proxy = DownstreamProxy::new(forward_endpoint.clone(), Default::default());
+    let forward_proxy = DownstreamProxy::new(forward_endpoint.clone());
     let forward_listener = TcpListener::bind(format!("127.0.0.1:{forward_port}")).await?;
     let forward_addr = forward_listener.local_addr()?;
     let forward_mode = ProxyMode::Http(HttpProxyOpts::new(StaticForwardProxy::new(upstream_id)));
@@ -346,11 +349,11 @@ async fn spawn_bench_server(
     });
     println!("forward proxy listening on {forward_addr}");
 
-    // 4. Reverse proxy with ReverseProxyMode::Static
-    let reverse_proxy = DownstreamProxy::new(forward_endpoint, Default::default());
+    // 4. Reverse proxy with StaticReverseProxy
+    let reverse_proxy = DownstreamProxy::new(forward_endpoint);
     let reverse_listener = TcpListener::bind(format!("127.0.0.1:{reverse_port}")).await?;
     let reverse_addr = reverse_listener.local_addr()?;
-    let authority = Authority::from_authority_str(&origin_addr.to_string())?;
+    let authority = Authority::from(origin_addr);
     let destination = EndpointAuthority::new(upstream_id, authority);
     let reverse_mode = ProxyMode::Http(HttpProxyOpts::new(StaticReverseProxy::new(destination)));
     tokio::spawn(async move {

@@ -20,8 +20,9 @@ const CLIENT_HEADERS: [HeaderName; 3] = [
 /// Handling of `Forwarded`, `X-Forwarded-*` and `X-Real-IP` from remote endpoints.
 ///
 /// A remote endpoint appears as `X-Forwarded-For: 100::<first 8 bytes of its
-/// id>`, in the RFC 6666 discard prefix, and as `Forwarded: for="_<its id>"`. Unless headers pass through, only the upstream and trusted endpoints
-/// add addresses in `100::/64`, so origins can trust that range as proxies.
+/// id>`, in the RFC 6666 discard prefix, and as `Forwarded: for="_<its id>"`.
+/// Unless headers pass through, only the upstream and trusted endpoints add
+/// addresses in `100::/64`, so origins can trust that range as proxies.
 ///
 /// Headers a resolver sets with [`Origin::with_public_url`] and
 /// [`Origin::with_header`] apply after this policy.
