@@ -56,8 +56,8 @@ use crate::{
     },
     proxy_status::{PROXY_STATUS, ProxyErrorType},
     util::{
-        HEADER_SECTION_MAX_LENGTH, Prebuffered, StoppableRead, TrackedIo, finish_or_reset,
-        forward_bidi, reset_on_error,
+        HEADER_SECTION_MAX_LENGTH, Prebuffered, SendGuard, StoppableRead, TrackedIo,
+        finish_or_reset, forward_bidi, reset_on_error,
     },
 };
 
@@ -218,6 +218,7 @@ impl DownstreamProxy {
                 anyerr!("upstream gateway returned error response"),
             ))
         } else {
+            let send = SendGuard::new(send);
             Ok(Tunnel { send, recv, conn })
         }
     }
@@ -331,8 +332,9 @@ impl DownstreamProxy {
                 let mut tcp_send =
                     TrackedIo::new(tcp_send, inc_by_delta!(metrics, bytes_from_upstream));
                 let (recv, send) = (&mut tunnel.recv, &mut tunnel.send);
-                let forwarded = forward_bidi(&mut tcp_recv, &mut tcp_send, recv, send).await;
-                reset_on_error(&mut tunnel.send, forwarded).map_err(ProxyError::io)?;
+                forward_bidi(&mut tcp_recv, &mut tcp_send, recv, send)
+                    .await
+                    .map_err(ProxyError::io)?;
                 outcome.complete();
                 Ok(())
             }
@@ -949,9 +951,11 @@ pub enum ClientAddr {
 ///
 /// [`DownstreamProxy::open_tunnel`] opens it. Reads and writes carry the
 /// tunnel's bytes, and a shutdown ends the direction toward the origin.
+/// Dropping the tunnel before a shutdown resets it, so a cut-off upload does
+/// not arrive as complete.
 #[derive(Debug)]
 pub struct Tunnel {
-    send: SendStream,
+    send: SendGuard,
     recv: Prebuffered<RecvStream>,
     /// The pooled connection, kept open while the tunnel lives.
     conn: ConnectionRef,

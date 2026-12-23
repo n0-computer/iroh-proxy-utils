@@ -2327,6 +2327,39 @@ async fn test_upstream_enforces_lowered_streams_per_connection() -> Result {
 
 #[tokio::test]
 #[traced_test]
+async fn test_dropped_tunnels_reset_and_shut_down_tunnels_finish() -> Result {
+    let router = spawn_router(UpstreamProxy::new(AcceptAll)).await?;
+    let listener = TcpListener::bind("localhost:0").await?;
+    let origin_addr = listener.local_addr()?;
+    let (ends_tx, mut ends) = mpsc::channel(1);
+    let _origin_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut upload = Vec::new();
+            let ended = stream.read_to_end(&mut upload).await;
+            ends_tx.send((ended.is_ok(), upload)).await.ok();
+        }
+    }));
+    let destination = EndpointAuthority::new(router.endpoint().id(), Authority::from(origin_addr));
+    let proxy = DownstreamProxy::new(bind_endpoint().await?);
+
+    let mut tunnel = proxy.open_tunnel(&destination).await?;
+    tunnel.write_all(b"partial").await?;
+    drop(tunnel);
+    let ended = ends.recv().timeout(Duration::from_secs(5)).await.anyerr()?;
+    assert!(ended.is_some_and(|(is_clean, _)| !is_clean));
+
+    let mut tunnel = proxy.open_tunnel(&destination).await?;
+    tunnel.write_all(b"complete").await?;
+    tunnel.shutdown().await?;
+    let ended = ends.recv().timeout(Duration::from_secs(5)).await.anyerr()?;
+    assert_eq!(ended, Some((true, b"complete".to_vec())));
+
+    router.shutdown().await.anyerr()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
 async fn test_upstream_closes_idle_tunnels() -> Result {
     let upstream =
         UpstreamProxy::new(AcceptAll).with_tunnel_idle_timeout(Some(Duration::from_millis(100)));

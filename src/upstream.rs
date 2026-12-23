@@ -603,6 +603,11 @@ impl UpstreamProxy {
                             &mut origin_send,
                         )
                         .await;
+                        if res.is_err() {
+                            // A dropped write half sends FIN, so a cut-off tunnel resets the origin.
+                            origin_send.as_ref().set_zero_linger().ok();
+                            origin_send.forget();
+                        }
                         let (to_origin, from_origin) = reset_on_error(downstream.send, res)?;
                         debug!(to_origin, from_origin, "finish");
                         outcome.complete();

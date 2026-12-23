@@ -1,7 +1,9 @@
 use std::{
+    borrow::BorrowMut,
     io,
+    ops::Deref,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use iroh::endpoint::{SendStream, VarInt};
@@ -29,6 +31,61 @@ pub(crate) fn finish_or_reset<T>(send: &mut SendStream, result: Result<T>) -> Re
         Err(err) => {
             send.reset(VarInt::from_u32(0)).ok();
             Err(err)
+        }
+    }
+}
+
+/// A send stream reset on drop unless shut down, so a cut-off stream does not arrive as complete.
+#[derive(Debug)]
+pub(crate) struct SendGuard<S: BorrowMut<SendStream> = SendStream> {
+    send: S,
+    is_finished: bool,
+}
+
+impl<S: BorrowMut<SendStream>> SendGuard<S> {
+    pub(crate) fn new(send: S) -> Self {
+        Self {
+            send,
+            is_finished: false,
+        }
+    }
+}
+
+impl<S: BorrowMut<SendStream>> Deref for SendGuard<S> {
+    type Target = SendStream;
+
+    fn deref(&self) -> &SendStream {
+        self.send.borrow()
+    }
+}
+
+impl<S: BorrowMut<SendStream> + Unpin> AsyncWrite for SendGuard<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        AsyncWrite::poll_write(Pin::new(self.get_mut().send.borrow_mut()), cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self.get_mut().send.borrow_mut()).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let result = ready!(Pin::new(this.send.borrow_mut()).poll_shutdown(cx));
+        if result.is_ok() {
+            this.is_finished = true;
+        }
+        Poll::Ready(result)
+    }
+}
+
+impl<S: BorrowMut<SendStream>> Drop for SendGuard<S> {
+    fn drop(&mut self) {
+        if !self.is_finished {
+            self.send.borrow_mut().reset(VarInt::from_u32(0)).ok();
         }
     }
 }
